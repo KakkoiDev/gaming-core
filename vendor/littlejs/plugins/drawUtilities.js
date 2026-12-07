@@ -61,17 +61,21 @@ function drawNineSlice(pos, size, startTile, color, borderSize, additiveColor, e
         extraSpace = 0; // see through, the overlap that hides a seam would draw twice and show brighter
     // setup nine slice tiles - startTile is the top-left of a 3x3 tile block,
     // so the center tile is one tile down and right from it, stepping over
-    // the padding around each tile the way tile() lays out the grid
+    // the padding around each tile the way tile() lays out the grid, a packed sheet's too, which keeps its image's
+    // layout, and an atlas's group of nine frames, packed as a 3 by 3 block
     const step = startTile.size.add(vec2(startTile.padding*2));
+    const piece = (col, row)=> startTile.offset(step.multiply(vec2(col, row)));
     if (screenSpace && !angle)
     {
         // on whole pixels, the pieces in the screen's rows and columns of the block
-        drawSliceSnapped(pos, size, borderSize, (col, row)=>
-            [startTile.offset(step.multiply(vec2(col, row))), 0], color, additiveColor, useWebGL, context);
+        drawSliceSnapped(pos, size, borderSize, (col, row)=> [piece(col, row), 0], color, additiveColor, useWebGL,
+            context);
         return;
     }
-    borderSize = min(borderSize, abs(size.x)/2, abs(size.y)/2); // a box too small for two borders splits between them
-    const centerTile = startTile.offset(step);
+    // a negative size draws the box of its positive one, as the snapped screen path does
+    size = vec2(abs(size.x), abs(size.y));
+    borderSize = min(borderSize, size.x/2, size.y/2); // a box too small for two borders splits between them
+    const centerTile = piece(1, 1);
     const centerSize = size.add(vec2(extraSpace-borderSize*2));
     const cornerSize = vec2(borderSize);
     const cornerOffset = size.scale(.5).subtract(cornerSize.scale(.5));
@@ -86,7 +90,7 @@ function drawNineSlice(pos, size, startTile, color, borderSize, additiveColor, e
         const horizontal = i%2;
         const sidePos = cornerOffset.multiply(vec2(horizontal?i===1?1:-1:0, horizontal?0:i?-1:1));
         const sideSize = vec2(horizontal ? borderSize : centerSize.x, horizontal ? centerSize.y : borderSize);
-        const sideTile = centerTile.offset(step.multiply(vec2(i===1?1:i===3?-1:0,i===0?-flip:i===2?flip:0)))
+        const sideTile = piece(1 + (i===1?1:i===3?-1:0), 1 + (i===0?-flip:i===2?flip:0));
         drawTile(pos.add(sidePos.rotate(rotateAngle)), sideSize, sideTile, color, angle, false, additiveColor, useWebGL, screenSpace, context);
     }
     for (let i=4; i--;)
@@ -95,7 +99,7 @@ function drawNineSlice(pos, size, startTile, color, borderSize, additiveColor, e
         const flipX = i>1;
         const flipY = i && i<3;
         const cornerPos = cornerOffset.multiply(vec2(flipX?-1:1, flipY?-1:1));
-        const cornerTile = centerTile.offset(step.multiply(vec2(flipX?-1:1,flipY?flip:-flip)));
+        const cornerTile = piece(1 + (flipX?-1:1), 1 + (flipY?flip:-flip));
         drawTile(pos.add(cornerPos.rotate(rotateAngle)), cornerSize, cornerTile, color, angle, false, additiveColor, useWebGL, screenSpace, context);
     }
 }
@@ -164,7 +168,9 @@ function drawThreeSlice(pos, size, startTile, color, borderSize, additiveColor, 
         }, color, additiveColor, useWebGL, context);
         return;
     }
-    borderSize = min(borderSize, abs(size.x)/2, abs(size.y)/2); // a box too small for two borders splits between them
+    // a negative size draws the box of its positive one, as the snapped screen path does
+    size = vec2(abs(size.x), abs(size.y));
+    borderSize = min(borderSize, size.x/2, size.y/2); // a box too small for two borders splits between them
     const centerSize = size.add(vec2(extraSpace-borderSize*2));
     const cornerSize = vec2(borderSize);
     const cornerOffset = size.scale(.5).subtract(cornerSize.scale(.5));

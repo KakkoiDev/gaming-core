@@ -78,7 +78,7 @@ def init_genre(genre,output):
     output.parent.mkdir(parents=True,exist_ok=True)
     stage=Path(tempfile.mkdtemp(prefix='.gaming-core-',dir=output.parent))
     try:
-        copies={'js/littlejs.js':(source/'dist/littlejs.js','LittleJS-AI dist/littlejs.js 1.27.0 (MIT)'),
+        copies={'js/littlejs.js':(source/'dist/littlejs.js','LittleJS-AI dist/littlejs.js 1.31.0 (MIT)'),
                 'js/gc-input.js':(STARTERS/'input.js','gaming-core starters/input.js (MIT)')}
         for path in sorted(KIT.rglob('*')):
             if path.is_file(): copies[str(path.relative_to(KIT))]=(path,f'gaming-core starters/kit/{path.relative_to(KIT)} (MIT; styles/game.css is the designer\'s GameKit stylesheet)')
@@ -91,7 +91,7 @@ def init_genre(genre,output):
         for name,origin in [('LICENSE-littlejs-ai.txt',source/'LICENSE'),('LICENSE-littlejs.txt',ROOT/'vendor/littlejs/LICENSE'),('COPYRIGHT-littlejs.txt',ROOT/'vendor/littlejs/COPYRIGHT.txt'),('LICENSE-gaming-core.txt',ROOT/'LICENSE')]: shutil.copyfile(origin,stage/name)
         scripts=['js/littlejs.js','js/gc-input.js','js/messages.js','js/input.js','js/menu.js','js/kit.js','game.js']
         (stage/'build.json').write_text(json.dumps({'title':meta['title'],'name':kebab(output.name),'engine':'js/littlejs.js','sources':scripts[1:]},indent=2)+'\n')
-        provenance={'schema':'gaming-core.scaffold/1','preset':genre,'kind':'genre','game_id':kebab(output.name),'card':meta.get('card'),'upstream':lock['sources'][0]['revision'],'engine_version':'1.27.0','engine_sha256':sha(stage/'js/littlejs.js'),
+        provenance={'schema':'gaming-core.scaffold/1','preset':genre,'kind':'genre','game_id':kebab(output.name),'card':meta.get('card'),'upstream':lock['sources'][0]['revision'],'engine_version':'1.31.0','engine_sha256':sha(stage/'js/littlejs.js'),
             'integration_status':'starter-only; not a verified consumer','fonts':'static/fonts.css is a placeholder (Silkscreen and DotGothic16 not vendored)',
             'local_files':{name:{'origin':origin,'sha256':sha(stage/name)} for name,(_,origin) in copies.items()}}
         (stage/'gaming-core.json').write_text(json.dumps(provenance,indent=2)+'\n')
@@ -100,14 +100,14 @@ def init_genre(genre,output):
             'Controls go through js/gc-input.js (gaming-core input, saved under <game-id>.input); texts are keys in js/messages.js and game.js, English and Japanese.\n'
             'static/fonts.css is a placeholder until the pixel fonts are fetched with your yes. Keep all license/provenance files.\n')
         (stage/'AGENTS.md').write_text(f'This game was scaffolded from the gaming-core {genre} starter. Read its recipe (gaming-core {meta.get("recipe","recipes/genres.md")}) first.\n'
-            'Keep classic script order and LittleJS 1.27.0. Do not add a CDN. Read input with inputUpdate() once per tick; add actions in GAME_ACTIONS.\n'
+            'Keep classic script order and LittleJS 1.31.0. Do not add a CDN. Read input with inputUpdate() once per tick; add actions in GAME_ACTIONS.\n'
             'Words, menus and numbers are HTML from js/kit.js, never drawn on the canvas. Add texts in both languages.\n'
             'Play the game in a browser (move, score, win or lose) before claiming success.\n')
         if output.exists(): raise ValueError('Output created concurrently')
         stage.rename(output)
     finally:
         if stage.exists(): shutil.rmtree(stage)
-    return {'directory':str(output),'entry':'index.html','preset':genre,'kind':'genre','engine':'LittleJS 1.27.0','browser_verified':False}
+    return {'directory':str(output),'entry':'index.html','preset':genre,'kind':'genre','engine':'LittleJS 1.31.0','browser_verified':False}
 
 
 def init(preset,output):
@@ -141,7 +141,7 @@ def init(preset,output):
         for name,origin in [('LICENSE-littlejs-ai.txt',source/'LICENSE'),('LICENSE-littlejs.txt',ROOT/'vendor/littlejs/LICENSE'),('COPYRIGHT-littlejs.txt',ROOT/'vendor/littlejs/COPYRIGHT.txt'),('LICENSE-gaming-core.txt',ROOT/'LICENSE')]: shutil.copyfile(origin,stage/name)
         build=json.loads((stage/'build.json').read_text());build['engine']='dist/littlejs.js';build['sources']=['input.js','game.js']
         (stage/'build.json').write_text(json.dumps(build,indent=2)+'\n')
-        provenance={'schema':'gaming-core.scaffold/1','preset':preset,'upstream':lock['sources'][0]['revision'],'engine_version':'1.27.0','engine_sha256':hashlib.sha256((stage/'dist/littlejs.js').read_bytes()).hexdigest(),'integration_status':'starter-only; not a verified consumer','local_files':{name:{'origin':origin,'sha256':hashlib.sha256((stage/name).read_bytes()).hexdigest()} for name,origin in [('input.js','gaming-core starters/input.js (MIT)'),('game.js',f'gaming-core starters/{preset}/game.js, adapted from LittleJS-AI examples/{preset} (MIT)')]}}
+        provenance={'schema':'gaming-core.scaffold/1','preset':preset,'upstream':lock['sources'][0]['revision'],'engine_version':'1.31.0','engine_sha256':hashlib.sha256((stage/'dist/littlejs.js').read_bytes()).hexdigest(),'integration_status':'starter-only; not a verified consumer','local_files':{name:{'origin':origin,'sha256':hashlib.sha256((stage/name).read_bytes()).hexdigest()} for name,origin in [('input.js','gaming-core starters/input.js (MIT)'),('game.js',f'gaming-core starters/{preset}/game.js, adapted from LittleJS-AI examples/{preset} (MIT)')]}}
         (stage/'gaming-core.json').write_text(json.dumps(provenance,indent=2)+'\n')
         (stage/'README.md').write_text('# Local LittleJS starter\n\nOpen index.html or serve this folder locally. Engine is pinned and local.\nEdit game.js; keep classic script order (engine, input.js, game.js). No npm install is needed to play.\nControls: input.js maps keyboard, mouse and gamepad to named actions; see gaming-core recipes/input-actions.md.\nThe retained build.json is upstream metadata, not a shipped build command.\nKeep all license/provenance files when copying or publishing.\n')
         (stage/'AGENTS.md').write_text('Use the pinned gaming-core recipe library and LittleJS-AI reference for this engine.\nKeep classic script globals and the existing engine version. Do not add a CDN.\nRead controls once per frame with gcInput.update() from input.js; add actions with gcInput.init.\nInspect controls, gameplay and console in a browser before claiming success.\n')
@@ -149,7 +149,7 @@ def init(preset,output):
         stage.rename(output)
     finally:
         if stage.exists(): shutil.rmtree(stage)
-    return {'directory':str(output),'entry':'index.html','preset':preset,'engine':'LittleJS 1.27.0','browser_verified':False}
+    return {'directory':str(output),'entry':'index.html','preset':preset,'engine':'LittleJS 1.31.0','browser_verified':False}
 
 
 def main():

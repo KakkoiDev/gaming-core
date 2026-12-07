@@ -29,6 +29,7 @@ function ASSERT          (){}
 function LOG             (){}
 function debugInit       (){}
 function debugUpdate     (){}
+function debugKeysActive (){ return false; }
 function debugRender     (){}
 function debugRect       (){}
 function debugPoly       (){}
@@ -41,6 +42,7 @@ function debugClear      (){}
 function debugScreenshot (){}
 function debugShowErrors(){}
 function setDebugOverlay(){}
+function debugShaderUniformName(){}
 function debugProtectConstant(o){ return Object.freeze(o); } // a color constant stays as it is, in release too
 
 // the tweakables and the level editor are debug only
@@ -53,7 +55,7 @@ function tweakEngineDefaults(){}
 const editorEdit2DRelease =
 {
     map: undefined, layer: undefined, hover: undefined, get objects() { return []; }, get selection() { return new Set; },
-    paint(){ return false; }, changeObjects(){ return false; }, strokeEnd(){}, strokeCancel(){}, bulk(){},
+    paint(){ return false; }, changeObjects(){ return false; }, setProperty(){}, strokeEnd(){}, strokeCancel(){}, bulk(){},
     undo(){ return false; }, toJSON(){ return ''; },
 };
 class LevelEditor
@@ -77,6 +79,7 @@ function editorMapRestore(map){ return map; }
 function editorMapLoaded(){}
 function editorJSONFetched(){}
 function editorPreRender(){}
+function editorRenderPost(){}
 function editorObjectMade(){}
 
 // the input capture of the free camera and the 3D editor
@@ -96,3 +99,4 @@ function editor3DCameraBegin(){}
 function editor3DCameraEnd(){}
 function editor3DLevelLoaded(){}
 function editor3DObjectMade(){}
+function editor3DLevelMade(){}

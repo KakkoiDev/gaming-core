@@ -24,11 +24,15 @@
  * - setCollision takes the same flags as in 2D, but the solid collision happens in 3D against size3D
  * - The solid box turns with rotation3D, so a turned wall or a ramp collides as it looks; resting on one no steeper
  *   than groundAngle stands there
- * - Its tile and raycast halves are 2D only so they default off here, and a child sits solid collision out
+ * - Its tile and raycast halves are 2D only, collideLevel collides with the 3D level instead: the height maps, voxel
+ *   maps and mesh colliders; a child sits solid collision out
  * - A sync2D object collides in 2D instead, which needs the 2D size set as well as size3D
  * - setMesh swaps the mesh and frees the old one, for text and terrain that get built again
- * - addChild attaches the 3D transform, and pos3D becomes an offset from the parent; attach keeps the child where
- *   it is and works the offset out, and removeChild leaves it where it was in the world
+ * - addChild attaches the 3D transform, and a child's pos3D, rotation3D and scale3D are then relative to its parent,
+ *   as in three.js and Godot; this differs from 2D, where a child's pos and angle stay in world space and localPos
+ *   and localAngle hold the offset; getWorldPos3D, getWorldRotation3D and getMatrix give a child's world transform,
+ *   and setWorldPos3D and setWorldRotation3D put it at a world position or rotation
+ * - attach keeps the child where it is and works the offset out, and removeChild leaves it where it was in the world
  * - The 2D offset arguments of addChild do nothing here, set the child's pos3D
  * @extends EngineObject
  * @memberof Render3D
@@ -61,12 +65,14 @@ class EngineObject3D extends EngineObject
         ASSERT(!mesh || mesh instanceof Mesh, 'mesh must be a Mesh or undefined');
         this.mass = 0; // static: no 2D physics, and no 3D gravity until a mass is set
 
-        /** @property {Vector3} - World space position, local to the parent when attached to an EngineObject3D */
+        /** @property {Vector3} - Position in world space, or relative to the parent while attached to an
+         *  EngineObject3D, unlike a 2D child's pos, which stays in world space; getWorldPos3D gives a child's world
+         *  position */
         this.pos3D = pos3D.copy();
-        /** @property {Vector3} - Rotation vec3(pitch, yaw, roll) in radians, local to the parent when attached to an
-         *  EngineObject3D */
+        /** @property {Vector3} - Rotation vec3(pitch, yaw, roll) in radians, relative to the parent while attached to
+         *  an EngineObject3D, like pos3D */
         this.rotation3D = vec3();
-        /** @property {Vector3} - Scale, local to the parent when attached to an EngineObject3D */
+        /** @property {Vector3} - Scale, relative to the parent while attached to an EngineObject3D, like pos3D */
         this.scale3D = vec3(1);
         /** @property {Vector3} - Added to pos3D each frame by the engine before update, like the 2D velocity, no super
          *  call needed; damping and render3D.gravity act on it once the object has a mass */
@@ -76,12 +82,12 @@ class EngineObject3D extends EngineObject
         /** @property {Mesh|undefined} - Mesh to draw
          *  @type {Mesh|undefined} */
         this.mesh = mesh;
+        // a shared mesh measured since it last changed is not walked again for each object made from it
+        const bounds = mesh && mesh.vertexCount ? !mesh.dirty && mesh.bounds || mesh.getBounds() : undefined;
         /** @property {Vector3} - Size for solid collision and the collect and callback helpers, and of the sprite when
          *  there is a tileInfo and no mesh; starts at the size of the mesh's box, or 1 with no mesh, and setMesh leaves
          *  it as it is; the box is centered on pos3D, so center() a mesh whose origin is not its middle, like a model
          *  standing on its feet, or set size3D; scale3D and any parent's scale grow it, so drawing and picking agree */
-        // a shared mesh measured since it last changed is not walked again for each object made from it
-        const bounds = mesh && mesh.points.length ? !mesh.dirty && mesh.bounds || mesh.getBounds() : undefined;
         this.size3D = bounds ? bounds.max.subtract(bounds.min) : vec3(1);
         /** @property {number} - Diameter of a soft shadow drawn under the object on render3D.softShadowHeight, 0 for
          *  none; scale3D and a parent's scale grow it, so set it once for the unscaled object */
@@ -107,19 +113,20 @@ class EngineObject3D extends EngineObject
         /** @property {number} - The highlight's exponent, how small and sharp it is: 4 is broad like rubber, 16 the
          *  default, 100 sharp like polished metal; shows only with specular above 0 */
         this.shininess = 16;
-        /** @property {TextureInfo|undefined} - A normal map that bends the surface at each texel so it catches the
-         *  light like bumps and grooves, green pointing up the image as OpenGL and glTF have it; read at the color
-         *  texture's coordinates, see normalMapFromHeight to make one in code
-         *  @type {TextureInfo|undefined} */
+        /** @property {TextureInfo|TileInfo|undefined} - A normal map that bends the surface at each texel so it
+         *  catches the light like bumps and grooves, green pointing up the image as OpenGL and glTF have it; read at
+         *  the color texture's coordinates, see normalMapFromHeight to make one in code; a TileInfo is its whole texture
+         *  @type {TextureInfo|TileInfo|undefined} */
         this.normalMap = undefined;
         /** @property {number} - How strongly the normal map bends the surface, 0 turns it off, as glTF's scale */
         this.normalScale = 1;
         /** @property {number} - How much it reflects the sky, 0 none and 1 a mirror of it; the edges seen at a
          *  glancing angle reflect more either way, as water and glass do */
         this.reflectivity = 0;
-        /** @property {TextureInfo|undefined} - A texture of where it glows, added on top of the lit surface so it
-         *  shows in the dark, like lit windows; read at the color texture's coordinates
-         *  @type {TextureInfo|undefined} */
+        /** @property {TextureInfo|TileInfo|undefined} - A texture of where it glows, added on top of the lit surface
+         *  so it shows in the dark, like lit windows; read at the color texture's coordinates; a TileInfo is its whole
+         *  texture
+         *  @type {TextureInfo|TileInfo|undefined} */
         this.emissiveMap = undefined;
         /** @property {Color} - Multiplies the emissive map, as glTF's emissiveFactor */
         this.emissiveMapColor = WHITE;
@@ -135,11 +142,18 @@ class EngineObject3D extends EngineObject
          *  around corners */
         this.collideAsSphere3D = false;
         /** @property {number} - The steepest slope it stands on, in radians from level, PI/4 by default: resting on
-         *  a solid within this of flat sets groundObject and holds it still, steeper it slides down */
+         *  a solid within this of flat sets groundObject and holds it still, steeper it slides down; on a MeshCollider
+         *  or HeightMap a face steeper than this and than 45 degrees, rising past its step, stops a move into it, a
+         *  gentler one or a curb lower than its step is walked up */
         this.groundAngle = PI / 4;
         /** @property {boolean} - Darkened by the shadow map when render3D.shadows is on */
         this.receiveShadow = true;
-        /** @property {boolean|undefined} - Draw this object over the 2D scene, undefined uses render3D.renderAfter2D
+        /** @property {boolean} - A sprite or particle lit as a ball bulging toward the camera, bright on the side
+         *  toward each light, in place of the same all over; a normal map takes its place */
+        this.roundLighting = false;
+        /** @property {boolean|undefined} - Draw this object over the 2D scene, undefined uses render3D.renderAfter2D;
+         *  one that differs from render3D.renderAfter2D draws in a pass of its own: it casts and gets no shadows, is not
+         *  in sceneDepth or a cube capture, and is not depth tested against the objects of the main pass
          *  @type {boolean|undefined} */
         this.renderAfter2D = undefined;
         /** @property {Matrix4|undefined} - The transform from its parent, used in place of pos3D, rotation3D and
@@ -181,15 +195,19 @@ class EngineObject3D extends EngineObject
         // object's is the 2D physics'
         const ground = this.groundObject;
         this.sync2D || (this.groundObject = undefined);
+        render3DGroundLast.set(this, ground);
+        // what stood on what is found again each pass, the last pass's let go, a level gone with it
+        render3DRiders.pass === engineObjectsUpdateCount ||
+            (render3DRiders.pass = engineObjectsUpdateCount, render3DRiders.map.clear());
         // each axis within objectMaxSpeed, as in 2D, after gravity so no move is past it; with the push back to the
-        // side it came from, a move that overlaps a solid at all is stopped on its side, so a fast object goes through
-        // only one thinner than its move less its own size, as in 2D, while neither is turned; only for what collides,
+        // side it came from, a move that overlaps a solid at all is stopped on its side, turned or not, so a fast
+        // object goes through only one thinner than its move less its own size, as in 2D; only for what collides,
         // anything else moves as fast as it is told
         // nothing of collision while setEnablePhysicsSolver is off, as in 2D, the game moves them its own way
         const solve = enablePhysicsSolver && !this.sync2D;
         const cap = this.clampSpeed && solve && (this.collideSolidObjects || this.collideLevel && this.mass) ?
             objectMaxSpeed : undefined; // 0 holds it still, as in 2D
-        // a moving object keeps out of the level, the height maps and voxel maps, from where it was before it moved,
+        // a moving object keeps out of the level, the height maps, voxel maps and mesh colliders, from where it was,
         // and a solid it hits sends it back to the side it came from
         const oldPos = (this.collideLevel || this.collideSolidObjects) && this.mass && !this.sync2D ?
             this.pos3D.copy() : undefined;
@@ -207,7 +225,13 @@ class EngineObject3D extends EngineObject
         oldPos && this.collideLevel && solve && render3DCollideLevel(this, oldPos, ground);
         // the engine only runs this for objects that own where they are, a child rides along with its parent
         if (this.collideSolidObjects && solve)
+        {
             render3DCollideSolid(this);
+            // walking down a ramp of a turned solid box, it follows the box down, as the level shapes do theirs, but
+            // not once a pair callback attached it, destroyed it or turned its collision off, as the settles do not
+            oldPos && !this.groundObject && !this.parent && !this.destroyed && this.collideSolidObjects &&
+                render3DFollowSolid(this, ground, oldPos);
+        }
     }
 
     /** Move a child by its own velocities, bring a sync2D object's pos3D up to its 2D pos, then update the children,
@@ -237,12 +261,26 @@ class EngineObject3D extends EngineObject
 
     /** Set how this object collides, the same flags as in 2D
      *  - Solid collision happens in 3D here, against size3D boxes or spheres; a child sits it out
-     *  - The boxes turn with rotation3D, against height maps and voxel maps an object is still its upright box
+     *  - The boxes turn with rotation3D; against height maps and voxel maps an object is still its upright box, and
+     *    against a MeshCollider a capsule
      *  - A sync2D object collides in 2D instead, against the 2D size, so set that as well as size3D
+     *  - A stack of objects with mass at rest holds in any list order: one on something that stands meets it as
+     *    fixed, and one pushed up lifts what stands on it; but each is resolved in turn, once a frame, so listed from
+     *    the top down a stack's boxes keep a small speed down, and a game that zeroes the speed of what stands sinks
+     *    it a little a level, as can a stack made touching on its first frames; more than two or three high wants
+     *    a full physics engine, as Box2D is in 2D; two that both move trade momentum by their masses; a row pushed
+     *    into a wall, a player shoving two crates, is the same: the pusher ends a frame a little inside the crate it
+     *    pushes, in some list orders against a solid wall, in every order against a MeshCollider or VoxelMap wall
+     *  - A door or a lift that closes a gap on a body, against a fixed solid or the level, can not hold it in less room
+     *    than it has: between a still wall and a door that moves it ends in the door, never in the wall, and a gap closed
+     *    all the way, or a lift into a ceiling, can squeeze it into the floor or through; leave a body room
+     *  - A body made inside fixed solids is pushed out of each in turn, so one made deep inside a wall of two boxes
+     *    side by side can stay inside one of them; place bodies clear of the level's solids
      *  @param {boolean} [collideSolidObjects] - Take part in solid collision
      *  @param {boolean} [isSolid] - Block other objects, a pair where neither one blocks passes through;
      *    blocking needs collideSolidObjects, so isSolid on its own is not allowed
-     *  @param {boolean} [collideLevel] - Collide with the level, the height maps and voxel maps, or the 2D tile layers
+     *  @param {boolean} [collideLevel] - Collide with the level, the height maps, voxel maps and mesh colliders, or
+     *    the 2D tile layers
      *    for a sync2D object
      *  @param {boolean} [collideRaycast] - Raycasts, 2D only; 3D has render3D.pick and engineObjectsRaycast3D */
     setCollision(collideSolidObjects=true, isSolid=true, collideLevel=true, collideRaycast=false)
@@ -257,6 +295,44 @@ class EngineObject3D extends EngineObject
     /** Returns the world position
      *  @return {Vector3} */
     getWorldPos3D() { return render3DObjectMatrix(this).getTranslation(); }
+
+    /** Move the object so its world position is pos, setting pos3D, which on a child is relative to the parent
+     *  - Exact whatever the parent's turn and scale; a child with a localMatrix has the matrix moved instead
+     *  @param {Vector3} pos */
+    setWorldPos3D(pos)
+    {
+        ASSERT(isVector3(pos), 'setWorldPos3D: pos must be a vec3', pos);
+        const parent = this.parent instanceof EngineObject3D ? this.parent : undefined;
+        const local = parent ? render3DObjectMatrix(parent).copy().invert().transformPoint(pos) : pos.copy();
+        if (this.localMatrix)
+            this.localMatrix.m[12] = local.x, this.localMatrix.m[13] = local.y, this.localMatrix.m[14] = local.z;
+        else
+            this.pos3D = local;
+    }
+
+    /** Returns the rotation in the world as vec3(pitch, yaw, roll), the parent's included on a child
+     *  - Under a parent scaled unevenly a turned child is sheared, which no rotation is exactly, so it is the nearest
+     *  @return {Vector3} */
+    getWorldRotation3D() { return render3DObjectMatrix(this).getRotation(); }
+
+    /** Turn the object so its rotation in the world is rotation, setting rotation3D, which on a child is relative to
+     *  the parent; it stays where it is
+     *  - Exact unless the parent, or one above it, is scaled unevenly, the same limit as attach
+     *  - A child with a localMatrix has the matrix built again from its position and scale with the new turn
+     *  @param {Vector3} rotation - vec3(pitch, yaw, roll) in radians */
+    setWorldRotation3D(rotation)
+    {
+        ASSERT(isVector3(rotation), 'setWorldRotation3D: rotation must be a vec3', rotation);
+        const parent = this.parent instanceof EngineObject3D ? this.parent : undefined;
+        // the parent's turn undone, then the one wanted
+        const local = parent ? buildMatrix(undefined, render3DObjectMatrix(parent).getRotation()).invert()
+            .multiply(buildMatrix(undefined, rotation)).getRotation() : rotation.copy();
+        const matrix = this.localMatrix;
+        if (matrix)
+            this.localMatrix = buildMatrix(matrix.getTranslation(), local, matrix.getScale());
+        else
+            this.rotation3D = local;
+    }
 
     /** Returns the direction the object faces, its -Z axis in the world
      *  @return {Vector3} */
@@ -289,6 +365,8 @@ class EngineObject3D extends EngineObject
     }
 
     /** Turn the object so its -Z axis points at a world space target, sets pitch and yaw and clears roll
+     *  - It sets rotation3D, which a localMatrix overrides, so an object placed by its localMatrix, as a loaded
+     *    model's parts are, does not turn; aim one of those by its matrix, or by a parent it rides on
      *  @param {Vector3} target */
     lookAt(target)
     {
@@ -300,16 +378,20 @@ class EngineObject3D extends EngineObject
 
     /** Attaches a child, its pos3D, rotation3D and scale3D taken as the offset from this one; returns child for chaining
      *  - The 2D offset arguments do nothing for an EngineObject3D child, set its pos3D
-     *  @param {EngineObject} child
+     *  @template {EngineObject} T
+     *  @param {T} child
      *  @param {Vector2} [localPos]
      *  @param {number} [localAngle]
-     *  @return {EngineObject} The child object attached */
+     *  @return {T} The child object attached */
     addChild(child, localPos, localAngle)
     {
+        // a 3D child's offset is its pos3D, rotation3D and scale3D, set after, or attach, which keeps where it is
+        ASSERT(!isVector3(localPos), "addChild takes a 2D offset, set a 3D child's pos3D after, or use attach");
+        if (engineObjectAttachRefused(this, child)) return child; // left as it was, as attach leaves it
         // addChild brings the child's transform up to date, which is not a step: it already moved this pass as
         // a root, or moves in the next one, so it must not move by its velocity again here
         if (child instanceof EngineObject3D)
-            child.movePass = engineObjectsUpdateCount;
+            child.movePass = engineObjectsUpdateCount, render3DGroundLast.delete(child); // and stood on nothing
         return super.addChild(child, localPos, localAngle);
     }
 
@@ -317,12 +399,14 @@ class EngineObject3D extends EngineObject
      *  parent to keep its world transform, where addChild takes them as the offset; returns child for chaining
      *  - A parent scaled unevenly and a child turned under it make a shear, which those three values cannot hold,
      *    so the child comes out as close as they can get; a uniform scale is exact
-     *  @param {EngineObject} child
-     *  @return {EngineObject} The child object attached */
+     *  @template {EngineObject} T
+     *  @param {T} child
+     *  @return {T} The child object attached */
     attach(child)
     {
         if (!(child instanceof EngineObject3D))
             return super.attach(child); // a 2D child only has the 2D transform to keep
+        if (engineObjectAttachRefused(this, child)) return child; // before it leaves its old parent
         child.parent?.removeChild(child); // keeps its world values, so its own matrix is its world matrix
         const local = render3DObjectMatrix(this).copy().invert().multiply(render3DObjectMatrix(child));
         super.attach(child);
@@ -344,6 +428,9 @@ class EngineObject3D extends EngineObject
         if (child instanceof EngineObject3D && child.drawOwner === this)
             child.drawOwner = undefined; // a part taken off draws with its own settings
         super.removeChild(child);
+        render3DGridJoin(child);
+        // a fixed solid let go of mid pass is in the pass's fixed solids from now on, made again when next asked
+        child instanceof EngineObject3D && !child.mass && (render3DFixed.pass = -1);
     }
 
     /** Draw a different mesh and free the GPU buffer of the one it replaces
@@ -371,17 +458,18 @@ class EngineObject3D extends EngineObject
     render3D()
     {
         // an opaque draw comes out solid however low its alpha is, so a fade with no flag looks like nothing happened
-        ASSERT(this.transparent || render3DSetting(this, 'additive') || this.color.a >= 1, // a part, its owner's
-            'an object that fades needs its transparent flag, an opaque draw ignores the color alpha', this.color);
+        const color = this.drawOwner ? render3DPartColor(this) : this.color; // a part, its owners' too
+        ASSERT(render3DSetting(this, 'transparent') || render3DSetting(this, 'additive') || color.a >= 1,
+            'an object that fades needs its transparent flag, an opaque draw ignores the color alpha', color);
         // the matrix the object keeps, rebuilt only when it moved, the same one for the shadow pass and the main pass
         const matrix = render3DObjectMatrix(this);
         if (this.mesh)
-            render3D.drawMesh(this.mesh, matrix, this.tileInfo, this.color);
+            render3D.drawMesh(this.mesh, matrix, this.tileInfo, color);
         else if (this.tileInfo)
         {
             // a sprite, at the world size the collect, pick and solid collision helpers measure it at
             const m = matrix.m, size = render3DWorldSize(this, m);
-            render3D.drawBillboard(vec3(m[12], m[13], m[14]), vec2(size.x, size.y), this.tileInfo, this.color,
+            render3D.drawBillboard(vec3(m[12], m[13], m[14]), vec2(size.x, size.y), this.tileInfo, color,
                 this.rotation3D.z, this.upright);
         }
     }
@@ -392,7 +480,7 @@ class EngineObject3D extends EngineObject
 const RENDER3D_PART_SETTINGS = {emissive: 0, additive: false, specular: 0, shininess: 16, reflectivity: 0,
     normalMap: undefined, normalScale: 1, emissiveMap: undefined, emissiveMapColor: WHITE, receiveShadow: true,
     castShadow: true, pixelated: false, shader: undefined, environment: undefined, renderAfter2D: undefined,
-    renderOrder: 0};
+    renderOrder: 0, roundLighting: false, transparent: false};
 
 // make a part draw with its owner's settings: it draws with the owner's where the owner set it away from the default,
 // and its own otherwise, so a model's unlit or rough part keeps what its file gave it; a link the renderer follows
@@ -401,17 +489,36 @@ const RENDER3D_PART_SETTINGS = {emissive: 0, additive: false, specular: 0, shini
 function render3DShareSettings(part, owner) { part.drawOwner = owner; }
 
 // the value of a draw setting an object draws with: for a part, its owner's where that is set, through every owner
-// up, and its own otherwise
+// up, and its own otherwise; null is none, as undefined is, and a color the default's, as the default, so a model
+// whose shader was cleared, or whose emissiveMapColor is a white of its own, leaves its parts theirs
 function render3DSetting(o, name)
 {
     const owner = o.drawOwner;
     if (owner)
     {
-        const value = render3DSetting(owner, name);
-        if (value !== RENDER3D_PART_SETTINGS[name])
+        const value = render3DSetting(owner, name), base = RENDER3D_PART_SETTINGS[name];
+        if (value !== base && !(value === null && base === undefined) && !(base instanceof Color &&
+            value instanceof Color && value.r === base.r && value.g === base.g && value.b === base.b &&
+            value.a === base.a))
             return value;
     }
     return o[name];
+}
+
+// the color an object draws with: a part's own times its owners', so a hit flash or a fade set on a model tints and
+// fades every part; its own when no owner changed it, in a color kept for it otherwise, so nothing is made per draw
+const render3DPartColorScratch = /* @__PURE__ */ new Color;
+function render3DPartColor(o)
+{
+    let color = o.color;
+    for (let owner = o.drawOwner; owner; owner = owner.drawOwner)
+    {
+        const c = owner.color;
+        if (!c || c.r === 1 && c.g === 1 && c.b === 1 && c.a === 1) continue;
+        color === render3DPartColorScratch || (color = render3DPartColorScratch.set(color.r, color.g, color.b, color.a));
+        color.r *= c.r, color.g *= c.g, color.b *= c.b, color.a *= c.a;
+    }
+    return color;
 }
 
 // a part's draw settings gathered for the draw state, in one object kept for it, so nothing is made per draw
@@ -437,7 +544,7 @@ function render3DTakeWorld(o, world)
 // an object's world matrix, the one it keeps: rebuilt only when its position, rotation or scale changed since the
 // last build, or its parent's matrix did, so an object that stands still costs nine compares a frame instead of
 // the trig and a new matrix; the matrix returned is the object's own, read it and never change it
-const render3DLocalMatrix = new Matrix4;
+const render3DLocalMatrix = /* @__PURE__ */ new Matrix4;
 function render3DObjectMatrix(o)
 {
     const parent = o.parent instanceof EngineObject3D ? o.parent : undefined;
@@ -489,7 +596,8 @@ function render3DMove(o, cap)
     // damped first and gravity added after, the order EngineObject.updatePhysics uses,
     // so the same mass, damping and gravity fall the same way in both
     v.x *= d, v.y *= d, v.z *= d;
-    if (o.mass && !o.sync2D) // a 2D driven object gets the 2D gravity instead
+    // a 2D driven object gets the 2D gravity instead, and a child none, its parent holds it
+    if (o.mass && !o.sync2D && !o.parent)
     {
         const g = render3D.gravity, s = o.gravityScale;
         v.x += g.x * s, v.y += g.y * s, v.z += g.z * s;
@@ -504,8 +612,19 @@ function render3DMove(o, cap)
 // ground is what it stood on last frame, which a height map keeps it on going down a slope
 function render3DCollideLevel(o, oldPos, ground)
 {
+    // the one it stood on last frame first, following it down a slope, then every other shape, so a floor the body
+    // walked onto from terrain pushes it out of wherever the terrain took it, whatever the list order
+    const stood = !!ground && render3DLevel.includes(ground);
+    stood && !ground.destroyed && ground.levelCollide3D(o, oldPos, true);
     for (const level of render3DLevel)
-        level.destroyed || level.levelCollide3D(o, oldPos, level === ground);
+        level.destroyed || stood && level === ground || level.levelCollide3D(o, oldPos, false);
+    // then, only when none grounded it, the others follow it down too, as it stood on one level shape and so on each:
+    // walking down from one map onto the next, a chunk of the same terrain, or onto a mesh, stays on the ground as on
+    // one map; after every shape had its turn, so terrain under a floor laid just above it, a building's, does not
+    // follow it down through the floor, nor a deck pull it off a step it climbs onto, whatever the list order
+    if (stood && !o.groundObject)
+        for (const level of render3DLevel)
+            level.destroyed || level === ground || level.levelCollide3D(o, oldPos, true, true);
 }
 
 // where a solid object is in the world and what it collides as: the sphere that fits size3D, or the size3D box,
@@ -528,7 +647,7 @@ function render3DSolidShape(o)
 
 // a turned solid's three axes, worked out when its rotation changes and kept until then, so the pairs it is tested
 // against each frame do not each work them out again
-const render3DSolidAxesCache = new WeakMap;
+const render3DSolidAxesCache = /* @__PURE__ */ new WeakMap;
 function render3DSolidAxes(o)
 {
     const r = o.rotation3D, kept = render3DSolidAxesCache.get(o);
@@ -550,6 +669,143 @@ function render3DSolidReach(o)
         return max(s.x, s.y, s.z) / 2 * max(kx, ky, kz);
     const x = s.x * kx, y = s.y * ky, z = s.z * kz;
     return (x*x + y*y + z*z) ** .5 / 2; // written out, it is asked for every pair each frame
+}
+
+// one that stood on a solid last frame and stands on nothing now, not leaving it upward, follows it down as the level
+// shapes follow theirs: lowered in steps of half its radius, as far as its move across could drop at its groundAngle,
+// it lands on the first step that meets the face of a solid within its groundAngle of level, last frame's or another
+// near it it is not leaving upward, a ramp going down from a flat top, so walking down a ramp of a turned box keeps
+// the ground; a solid it meets any other way, a side, is passed over for the next, as is one the pair does not
+// resolve with, collideWithObject giving false, a platform it drops through, one whose callback moved it, and one
+// whose collision is off, but it does not land deeper into a side than it started, a floor at a ramp's foot not
+// counted; a callback that moves, attaches or destroys it, or sends it up off the solid, a stomp's bounce, has the
+// last word, as in a settle, and a speed a callback set otherwise is kept as it lands, a conveyor's
+function render3DFollowSolid(o, ground, oldPos)
+{
+    // a pair meets when either is solid, as in the pair loop
+    const solid = (b)=> b instanceof EngineObject3D && b !== o && !b.destroyed && !b.parent && !b.sync2D &&
+        (b.isSolid || o.isSolid) && b.collideSolidObjects && !render3DLevel.includes(b);
+    if (!solid(ground) || !o.mass) return;
+    const v = o.velocity3D;
+    if (v.y > ground.velocity3D.y) return; // leaving it upward, a jump
+    const across = ((o.pos3D.x - oldPos.x) ** 2 + (o.pos3D.z - oldPos.z) ** 2) ** .5;
+    const drop = across * tan(o.groundAngle);
+    if (!(drop > 0)) return;
+    const start = o.pos3D.y, startShape = render3DSolidShape(o);
+    const radius = startShape.radius ?? min(startShape.size.x, startShape.size.y, startShape.size.z) / 2;
+    const step = max(radius / 2, 1e-3), cos0 = cos(o.groundAngle);
+    // last frame's first, then the solids that could be within the drop, nearest the list's order, through the grid
+    // when there is one, and not one it is leaving upward
+    const reach = render3DSolidReach(o) + drop, at = o.pos3D.copy();
+    const within = (b)=>
+    {
+        const q = b.pos3D, dx = at.x - q.x, dy = at.y - q.y, dz = at.z - q.z, r = reach + render3DSolidReach(b);
+        return dx*dx + dy*dy + dz*dz <= r*r;
+    };
+    // only where a box leans, a ramp: off the edge of a level box onto another level one it falls, as it always has,
+    // so a crowd of bodies on level floors, each with its floor after it in the list, does none of the work below
+    if (!render3DLeans(ground) && !render3DLeaningSolids().some((b)=> b !== o && within(b))) return;
+    const grid = render3DSolidGrid(), near = [];
+    for (const b of grid ? render3DGridWalk(grid, ()=> reach, ()=> at, Infinity) : engineObjectsCollide)
+    {
+        if (b === ground || !(b instanceof EngineObject3D)) continue;
+        within(b) && solid(b) && v.y <= b.velocity3D.y && near.push(b);
+    }
+    // how deep each is at the start, so a landing never goes deeper into a side than that
+    const candidates = [ground, ...near].map((b)=>
+    {
+        const shape = render3DSolidShape(b), push = render3DSolidPush(startShape, shape);
+        return {b, shape, depth: push ? push.lengthSquared() : 0, skip: false};
+    });
+    // asks the pair, as the settles do: undefined when the callback had the last word, moving, attaching or
+    // destroying the body or sending it up off the solid, which then stands, else whether it resolves; a solid the
+    // callback moved is passed over, as the pair loop makes no push for it
+    const ask = (c, push)=>
+    {
+        const x = o.pos3D.x, y = o.pos3D.y, z = o.pos3D.z, speed = o.velocity3D, vy = speed.y;
+        const b = c.b, bx = b.pos3D.x, by = b.pos3D.y, bz = b.pos3D.z;
+        const resolve = render3DCollideAsk(o, b, push);
+        if (o.parent || o.destroyed)
+        {
+            // attached or destroyed in the callback: back up out of the lowered test place, under a parent it took
+            // by the parent's own axes, so it is held where it stood and not sunk into the solid
+            const lift = vec3(0, start - y, 0), parent = o.parent;
+            o.pos3D = o.pos3D.add(parent instanceof EngineObject3D ?
+                render3DObjectMatrix(parent).copy().invert().transformDirection(lift) : lift);
+            return;
+        }
+        grid && !b.parent && render3DGridPlace(grid, b); // a callback may have moved it
+        if (o.pos3D.x !== x || o.pos3D.y !== y || o.pos3D.z !== z)
+        {
+            grid && render3DGridPlace(grid, o); // sent away by the game, a respawn, its place is the game's
+            return;
+        }
+        // read again, as a callback may give it a new vector
+        if ((o.velocity3D !== speed || o.velocity3D.y !== vy) && o.velocity3D.y > b.velocity3D.y)
+        {
+            o.pos3D.y = start; // a bounce the game gave, from where it was
+            return;
+        }
+        const moved = b.pos3D.x !== bx || b.pos3D.y !== by || b.pos3D.z !== bz;
+        resolve && !moved && !b.destroyed && !b.parent || (c.skip = true); // one it passes through
+        return !c.skip;
+    };
+    for (let down = step; ; down += step)
+    {
+        const d = min(down, drop);
+        o.pos3D.y = start - d;
+        const shapeA = render3DSolidShape(o);
+        for (const c of candidates)
+        {
+            if (c.skip) continue;
+            const push = render3DSolidPush(shapeA, c.shape);
+            if (!push) continue;
+            const lengthSquared = push.lengthSquared(), up = push.y / lengthSquared ** .5;
+            if (up < cos0 || !render3DOnFace(push, c.shape))
+                continue; // a side or an edge, not ground
+            const resolve = ask(c, push);
+            if (resolve === undefined) return;
+            if (!resolve) continue;
+            // on its face, pushed straight up out of it, as standing on a solid is, unless that is deeper into a
+            // side of one it does not pass through
+            o.pos3D.y += lengthSquared / push.y;
+            const shapeLanded = render3DSolidShape(o);
+            for (const other of candidates)
+            {
+                if (other === c || other.skip || other.b.destroyed) continue;
+                const into = render3DSolidPush(shapeLanded, other.shape);
+                if (!into || into.lengthSquared() <= other.depth + 1e-9) continue;
+                if (into.y / into.length() >= cos0) continue; // a floor, a ramp's foot, is no side
+                const blocks = ask(other, into);
+                if (blocks === undefined) return;
+                if (blocks)
+                {
+                    o.pos3D.y = start;
+                    return;
+                }
+            }
+            o.groundObject = c.b;
+            render3DRiderAdd(c.b, o);
+            o.velocity3D.y = c.b.velocity3D.y; // a new vector a callback gave too
+            grid && render3DGridPlace(grid, o);
+            return;
+        }
+        if (d >= drop) break;
+    }
+    o.pos3D.y = start;
+}
+
+// a box that leans, a ramp, and the solids of the engine's list that do, gathered once a pass for the follow-down
+const render3DLeans = (b)=> !b.collideAsSphere3D && !!(b.rotation3D.x || b.rotation3D.z);
+const render3DLeaning = /* @__PURE__ */ (()=> ({pass: -1, list: []}))();
+function render3DLeaningSolids()
+{
+    if (render3DLeaning.pass !== engineObjectsUpdateCount)
+    {
+        render3DLeaning.pass = engineObjectsUpdateCount;
+        render3DLeaning.list = engineObjectsCollide.filter((b)=> b instanceof EngineObject3D && render3DLeans(b));
+    }
+    return render3DLeaning.list;
 }
 
 // what it takes to move shape a clear of shape b, whichever pair of shapes they are, or undefined for no touch
@@ -578,6 +834,10 @@ function render3DCollideAsk(a, b, push, useKept=true)
     if (kept !== undefined) return kept;
     const resolveA = a.collideWithObject(b, push), resolveB = b.collideWithObject(a, push.scale(-1));
     const resolve = !!(resolveA && resolveB);
+    // one a callback set to mass 0 is fixed from now on, the pass's fixed solids made again when next asked for
+    const fixed = render3DFixed;
+    fixed.pass === engineObjectsUpdateCount && (!a.mass && !fixed.set.has(a) || !b.mass && !fixed.set.has(b)) &&
+        (fixed.pass = -1);
     engineObjectsCollidePairAdd(a, b, resolve);
     engineObjectsCollidePairAdd(b, a, resolve);
     useKept && render3DSettleAsked(a, b, true);
@@ -585,7 +845,7 @@ function render3DCollideAsk(a, b, push, useKept=true)
 }
 
 // the pairs a settle asked this pass, each object to the others; asked with mark set, it marks the pair
-const render3DSettleAskedPairs = {pass: -1, pairs: new Map};
+const render3DSettleAskedPairs = /* @__PURE__ */ (()=> ({pass: -1, pairs: new Map}))();
 function render3DSettleAsked(a, b, mark=false)
 {
     const kept = render3DSettleAskedPairs;
@@ -634,7 +894,7 @@ function render3DPushFrom(shapeA, shapeB, a, b, push)
 
 // the solids that do not move, mass 0, in the order of the engine's list, gathered once a pass for the settles, which
 // would otherwise walk every collider for each push between two movers
-const render3DFixed = {pass: -1, list: []};
+const render3DFixed = /* @__PURE__ */ (()=> ({pass: -1, list: [], set: new Set}))();
 function render3DFixedSolids()
 {
     if (render3DFixed.pass !== engineObjectsUpdateCount)
@@ -642,24 +902,112 @@ function render3DFixedSolids()
         render3DFixed.pass = engineObjectsUpdateCount;
         render3DFixed.list = engineObjectsCollide.filter((b)=> !b.mass && b instanceof EngineObject3D &&
             !b.parent && !b.sync2D);
+        render3DFixed.set = new Set(render3DFixed.list); // the grid's settle meets the same solids
     }
     return render3DFixed.list;
 }
 
-// push an object pushed by another out of the solids that do not move, mass 0, back to the side it came from;
-// they take the touch as any pair does, so a one way platform still lets it through; not the one that pushed it, which
-// already did, and a push of a rounding error is none, or a box on a turned ramp would be pushed along its slant;
-// from is where it was before the push
+// bounce an object a pair pushed, by its weight in the pair, off the other one along a normal pointing away from it,
+// when moving into it: relative to the other's velocity when that one does not move in the pair, a fixed solid or a
+// platform, so it keeps the platform's speed, as 2D does, or by its own velocity otherwise
+function render3DBounceOff(o, weight, other, normal, restitution)
+{
+    if (!weight) return;
+    const base = other ? other.velocity3D : undefined, v = base ? o.velocity3D.subtract(base) : o.velocity3D;
+    if (v.dot(normal) < 0)
+        o.velocity3D = base ? base.add(v.reflect(normal, restitution)) : v.reflect(normal, restitution);
+}
+
+// what each object stood on last frame, kept at the start of its updatePhysics, for one whose turn has not found
+// its ground yet this frame
+const render3DGroundLast = /* @__PURE__ */ new WeakMap;
+
+// whether o stands on something other than the one above it: what it found this frame, else last frame's, but not
+// for one going up, a jumper, which has left it, so a crate on its head is not thrown as if off a fixed floor
+function render3DStandsOn(o, above)
+{
+    const ground = o.groundObject || o.velocity3D.y <= 0 && render3DGroundLast.get(o);
+    return !!ground && ground !== above && !ground.destroyed;
+}
+
+// the objects standing on each solid this pass, found by the pairs, so one pushed up lifts what stands on it
+const render3DRiders = /* @__PURE__ */ (()=> ({pass: -1, map: new Map}))();
+function render3DRiderAdd(support, rider)
+{
+    const riders = render3DRiders;
+    riders.pass === engineObjectsUpdateCount || (riders.pass = engineObjectsUpdateCount, riders.map.clear());
+    const list = riders.map.get(support);
+    list ? list.includes(rider) || list.push(rider) : riders.map.set(support, [rider]);
+}
+
+// lift what stands on a solid pushed up by an amount, and what stands on those, once each
+function render3DRidersLift(support, amount, grid)
+{
+    if (render3DRiders.pass !== engineObjectsUpdateCount) return;
+    const lifted = new Set([support]), list = [support];
+    for (let i = 0; i < list.length && i < 64; ++i)
+    for (const rider of render3DRiders.map.get(list[i]) ?? [])
+    {
+        if (lifted.has(rider) || rider.groundObject !== list[i] || rider.destroyed || rider.parent) continue;
+        lifted.add(rider), list.push(rider);
+        rider.pos3D = rider.pos3D.add(vec3(0, amount, 0));
+        grid && render3DGridPlace(grid, rider);
+    }
+}
+
+// two movers that meet, a pushed along a normal pointing away from b, when moving toward each other: their speeds
+// along it become the inelastic one, the same for both, lerped toward the elastic ones by restitution, as 2D does
+function render3DTradeMomentum(a, b, normal, restitution)
+{
+    const va = a.velocity3D.dot(normal), vb = b.velocity3D.dot(normal);
+    if (va >= vb) return; // already parting
+    const total = a.mass + b.mass, inelastic = (a.mass * va + b.mass * vb) / total;
+    const elasticA = (va * (a.mass - b.mass) + 2 * b.mass * vb) / total;
+    const elasticB = (vb * (b.mass - a.mass) + 2 * a.mass * va) / total;
+    a.velocity3D = a.velocity3D.add(normal.scale(lerp(inelastic, elasticA, restitution) - va));
+    b.velocity3D = b.velocity3D.add(normal.scale(lerp(inelastic, elasticB, restitution) - vb));
+}
+
+// whether a mover was in a solid where it began its turn, before its own move
+function render3DInAtStart(a, b)
+{
+    const was = a.pos3D;
+    a.pos3D = render3DCollideFrom(a).copy();
+    const shape = render3DSolidShape(a);
+    a.pos3D = was;
+    const push = render3DSolidPush(shape, render3DSolidShape(b));
+    return !!push && push.lengthSquared() > 1e-6;
+}
+
+// whether a solid moved this pass: it has a velocity, or it is not where its turn began
+function render3DMovedThisPass(o)
+{
+    const v = o.velocity3D, p = o.pos3D, f = render3DCollideFrom(o);
+    return !!(v.x || v.y || v.z || p.x !== f.x || p.y !== f.y || p.z !== f.z);
+}
+
+// settles a body pushed by a mover against the fixed solids, mass 0, and the level: pushed out of each, back to the
+// side it came from, from where it was before the push; they take the touch as any pair does, so a one way platform
+// still lets it through; not the one that pushed it, which already did, and a push of a rounding error is none, or a
+// box on a turned ramp would be pushed along its slant; true when a callback it asked moved the
+// body, a respawn or a portal, whose place is then the game's: the caller hands none of it on to another mover
 function render3DSettleFixed(o, pusher, from)
 {
-    if (o.destroyed || !o.collideSolidObjects) return;
-    let shape = render3DSolidShape(o);
-    const reachO = render3DSolidReach(o);
-    for (const b of render3DFixedSolids())
+    if (o.destroyed || !o.collideSolidObjects) return false;
+    let shape = render3DSolidShape(o), reachO = render3DSolidReach(o);
+    // with many solids the ones near where it is, through the grid; the movers there are skipped below
+    const grid = render3DSolidGrid(), fixed = render3DFixedSolids();
+    let moved = false;
+    // the door rule: a body squeezed between a wall and a door ends in the door, never in the wall, as a door can
+    // open again and a wall can not, so one a still wall pushed is not pushed back out of a fixed solid that moves
+    const byWall = !!pusher && !pusher.mass && !render3DMovedThisPass(pusher);
+    for (const b of grid ? render3DGridWalk(grid, ()=> reachO, ()=> shape.pos, Infinity) : fixed)
     {
+        if (grid && !render3DFixed.set.has(b)) continue; // the fixed solids of the pass, as the list has them
+        if (byWall && !b.mass && render3DMovedThisPass(b)) continue;
         // a pair where neither is solid passes through, as in the pair loop; a solid against one that is not still meets
-        if (b === o || b === pusher || b.mass || b.destroyed || !o.isSolid && !b.isSolid)
-            continue;
+        if (b === o || b === pusher || b.mass || b.destroyed || b.parent || !o.isSolid && !b.isSolid)
+            continue; // and one a callback attached since the pass's list was made, it rides along with its parent
         const p = shape.pos, q = b.pos3D, reach = reachO + render3DSolidReach(b);
         const dx = p.x - q.x, dy = p.y - q.y, dz = p.z - q.z;
         if (dx*dx + dy*dy + dz*dz > reach*reach) continue;
@@ -667,7 +1015,18 @@ function render3DSettleFixed(o, pusher, from)
         let push = render3DSolidPush(shape, shapeB);
         if (!push || push.lengthSquared() < 1e-12) continue;
         push = render3DPushFrom(shape, shapeB, o, b, push);
-        if (!render3DCollideAsk(o, b, push)) continue;
+        const x = o.pos3D.x, y = o.pos3D.y, z = o.pos3D.z, bx = b.pos3D.x, by = b.pos3D.y, bz = b.pos3D.z;
+        const resolve = render3DCollideAsk(o, b, push);
+        if (o.parent) return true; // attached in the callback, it rides along with its parent
+        grid && (render3DGridPlace(grid, o), b.parent || render3DGridPlace(grid, b)); // a callback may have moved either
+        shape = render3DSolidShape(o), reachO = render3DSolidReach(o); // or moved or resized this one
+        if (o.pos3D.x !== x || o.pos3D.y !== y || o.pos3D.z !== z)
+        {
+            moved = true, from = o.pos3D.copy(); // sent away by the game: met from where it was put
+            continue; // and the push, for where it was, is not made
+        }
+        // a solid its own callback moved makes no push for where it was, as in the pair loop
+        if (!resolve || b.parent || b.pos3D.x !== bx || b.pos3D.y !== by || b.pos3D.z !== bz) continue;
         // standing as in a pair: a push off a face within its groundAngle of up holds it there, turned straight up
         const lengthSquared = push.lengthSquared(), up = push.y / lengthSquared ** .5;
         if (up > 0 && o.mass && up >= cos(o.groundAngle) && render3DOnFace(push, shapeB))
@@ -678,39 +1037,52 @@ function render3DSettleFixed(o, pusher, from)
         }
         o.pos3D = o.pos3D.add(push);
         shape = render3DSolidShape(o);
-        const normal = push.normalize();
-        if (o.velocity3D.dot(normal) < 0)
-            o.velocity3D = o.velocity3D.reflect(normal, o.restitution);
+        render3DBounceOff(o, 1, b, push.normalize(), max(o.restitution, b.restitution));
     }
-    // and out of the level, the voxel and height maps, from where it was before the push, so a move of the game's own,
-    // as a collision callback that sends it away, is not swept back across the level
+    // and out of the level, the voxel and height maps, from where it was before the push, or from where a callback
+    // asked here sent it, so a move of the game's own, a respawn, is not swept across the level from where it was;
+    // a place after the level shapes moved, so a MeshCollider lift's move is not added to it again
     if (o.collideLevel && o.mass)
-        render3DCollideLevel(o, from, undefined);
+    {
+        render3DSettlingLevel = true;
+        try { render3DCollideLevel(o, from, undefined); }
+        finally { render3DSettlingLevel = false; }
+    }
+    return moved;
 }
+
+// while a settle collides a body with the level, from a place after the level shapes moved this pass
+let render3DSettlingLevel = false;
 
 // what moves shape a back clear of shape b to the side it came from: along an axis the two were clear on where they
 // came from, the least of those, as 2D resolves it from where the object was; undefined when they overlapped on every
-// axis there too, or a box is turned, which keeps the least push
+// axis there too, which keeps the least push. Upright boxes are tried along x, y and z, and a turned box along the
+// axes of the separating axis test, each box's own and the crosses of their edges, so a fast object does not go
+// through a thin turned wall either
 function render3DSolidPushBack(a, b, aFrom, bFrom)
 {
-    if (a.axes || b.axes) return;
-    const half = (shape)=> shape.size ? shape.size.scale(.5) : vec3(shape.radius);
-    const halfA = half(a), halfB = half(b);
-    let axis, amount = Infinity, side = 0;
-    for (const k of ['x', 'y', 'z'])
+    const axesA = a.axes ?? BOX_WORLD_AXES, axesB = b.axes ?? BOX_WORLD_AXES;
+    const tried = a.axes || b.axes ? [...axesA, ...axesB, ...axesA.flatMap((u)=> axesB.map((v)=> u.cross(v)))] :
+        BOX_WORLD_AXES;
+    // how far a shape reaches along a direction from its center: a box by its turned half sizes, a sphere its radius
+    const reach = (shape, axes, n)=> shape.size ? (shape.size.x * abs(axes[0].dot(n)) +
+        shape.size.y * abs(axes[1].dot(n)) + shape.size.z * abs(axes[2].dot(n))) / 2 : shape.radius;
+    const was = aFrom.subtract(bFrom), now = a.pos.subtract(b.pos);
+    let best, amount = Infinity, side = 0;
+    for (const axis of tried)
     {
-        const reach = halfA[k] + halfB[k], was = aFrom[k] - bFrom[k];
-        // it overlapped on this axis before it moved as well; one resting against it touches, which is clear, give or
-        // take the rounding of the push that put it there
-        if (abs(was) < reach - 1e-6) continue;
-        const s = sign(was), need = reach - s * (a.pos[k] - b.pos[k]);
+        const lengthSquared = axis.lengthSquared();
+        if (lengthSquared < 1e-12) continue; // parallel edges give no direction
+        const n = lengthSquared === 1 ? axis : axis.scale(lengthSquared ** -.5);
+        const r = reach(a, axesA, n) + reach(b, axesB, n), along = was.dot(n);
+        // it overlapped along this one before it moved as well; one resting against it touches, which is clear, give
+        // or take the rounding of the push that put it there
+        if (abs(along) < r - 1e-6) continue;
+        const s = sign(along), need = r - s * now.dot(n);
         if (need > 0 && need < amount)
-            axis = k, amount = need, side = s;
+            best = n, amount = need, side = s;
     }
-    if (!axis) return;
-    const push = vec3();
-    push[axis] = side * amount;
-    return push;
+    return best?.scale(side * amount);
 }
 
 // a sprite, a tile with no mesh, which faces the camera however it is turned
@@ -732,9 +1104,13 @@ function render3DOnFace(push, shape)
 // when a collideWithObject destroys some third object, whose own turn then finds the pair already gone
 function render3DCollideSolid(a)
 {
-    let shapeA = render3DSolidShape(a);
-    const reachA = render3DSolidReach(a);
-    for (const b of engineObjectsCollide)
+    let shapeA = render3DSolidShape(a), reachA = render3DSolidReach(a);
+    // with many solids the ones before it near where its shape is, through the grid, where its own move put it
+    const grid = render3DSolidGrid();
+    grid && render3DGridPlace(grid, a);
+    const solids = grid ? render3DGridWalk(grid, ()=> reachA, ()=> shapeA.pos, grid.index.get(a) ?? Infinity) :
+        engineObjectsCollide;
+    for (const b of solids)
     {
         if (b === a) break;
         // a child is part of its parent
@@ -754,7 +1130,20 @@ function render3DCollideSolid(a)
         push = render3DPushFrom(shapeA, shapeB, a, b, push);
 
         // both objects hear about it, and either one can take the touch over
-        if (!render3DCollideAsk(a, b, push, false)) continue;
+        const ax = a.pos3D.x, ay = a.pos3D.y, az = a.pos3D.z, bx = b.pos3D.x, by = b.pos3D.y, bz = b.pos3D.z;
+        const resolve = render3DCollideAsk(a, b, push, false);
+        // a callback that attached either one, an arrow sticking or a crate picked up, ends the pair: a child rides
+        // along with its parent, and one that is a child now meets no more solids
+        if (a.parent) return;
+        grid && (render3DGridPlace(grid, a), b.parent || render3DGridPlace(grid, b)); // a callback may have moved either
+        // so the next solid is tested where a callback put it and at the size it gave it, a teleport too
+        shapeA = render3DSolidShape(a), reachA = render3DSolidReach(a);
+        if (!resolve || b.parent) continue;
+        // a callback that moved either one, a respawn or a portal, has the last word: the push, the bounce and the
+        // standing, worked out for where they were, are not made, as 2D tests the pair again from where they are
+        if (a.pos3D.x !== ax || a.pos3D.y !== ay || a.pos3D.z !== az || b.pos3D.x !== bx || b.pos3D.y !== by ||
+            b.pos3D.z !== bz)
+            continue;
 
         // standing: resting on a box's face within the upper one's groundAngle of level holds it there, the push
         // turned straight up, as far as it takes to leave the surface, so it does not creep down a ramp; only what
@@ -764,34 +1153,62 @@ function render3DCollideSolid(a)
         const bStands = up < 0 && b.mass && -up >= cos(b.groundAngle) && render3DOnFace(push, shapeA);
         if (aStands || bStands)
         {
-            aStands ? a.groundObject = b : b.groundObject = a;
+            aStands ? (a.groundObject = b, render3DRiderAdd(b, a)) : (b.groundObject = a, render3DRiderAdd(a, b));
             if (push.x || push.z) // one straight up already is used as it is
                 push = vec3(0, lengthSquared / push.y, 0);
         }
 
-        // heavier objects move less, mass 0 stays put; then bounce apart when moving toward each other
+        // heavier objects move less, mass 0 stays put, and as in 2D one landing on one that stands on something this
+        // frame meets it as fixed, so a stack holds and a heavy box on top does not squeeze it out; then bounce apart
+        // when moving toward each other
+        // what it stands on is the one found this frame, or last frame's while its turn has not come to it yet, so a
+        // stack listed top first holds as one listed bottom first does
         const total = a.mass + b.mass;
-        const weightA = !a.mass ? 0 : !b.mass ? 1 : b.mass / total;
-        const weightB = !b.mass ? 0 : !a.mass ? 1 : a.mass / total;
+        const bHeld = aStands && render3DStandsOn(b, a), aHeld = bStands && render3DStandsOn(a, b);
+        const weightA = !a.mass || aHeld ? 0 : !b.mass || bHeld ? 1 : b.mass / total;
+        const weightB = !b.mass || bHeld ? 0 : !a.mass || aHeld ? 1 : a.mass / total;
         const fromA = a.pos3D.copy(), fromB = b.pos3D.copy(); // where the push moves them from, for the settles
         a.pos3D = a.pos3D.add(push.scale(weightA));
         b.pos3D = b.pos3D.subtract(push.scale(weightB));
-        // mass 0 keeps its velocity too, so a moving platform keeps moving, and what hits it bounces by its own
-        // restitution as it would off a static wall
-        const normal = push.normalize();
-        if (weightA && a.velocity3D.dot(normal) < 0)
-            a.velocity3D = a.velocity3D.reflect(normal, a.restitution);
-        if (weightB && b.velocity3D.dot(normal) > 0)
-            b.velocity3D = b.velocity3D.reflect(normal, b.restitution);
+        // what stands on one pushed up goes up with it, as its turn is over, or it would be left in it till next frame
+        push.y * weightA > 0 && render3DRidersLift(a, push.y * weightA, grid);
+        push.y * weightB < 0 && render3DRidersLift(b, -push.y * weightB, grid);
+        // mass 0 keeps its velocity too, so a moving platform keeps moving; what hits one that does not move this
+        // pair bounces off it relative to its velocity, as in 2D, so a body riding a platform down stays on it; two
+        // that both move trade momentum along the push by their masses, as in 2D, so a kicked ball rolls away; the
+        // bounce is by the larger restitution of the two, as 2D and the level shapes take it
+        const normal = push.normalize(), restitution = max(a.restitution, b.restitution);
+        if (weightA && weightB)
+            render3DTradeMomentum(a, b, normal, restitution);
+        else
+        {
+            render3DBounceOff(a, weightA, b, normal, restitution);
+            render3DBounceOff(b, weightB, a, normal.scale(-1), restitution);
+        }
 
         // the settles come after the bounce, so a wall's push is the last word on the velocity
+        if (weightA && !weightB && (b.mass || b.velocity3D.x || b.velocity3D.y || b.velocity3D.z ||
+            render3DInAtStart(a, b)))
+        {
+            // pushed whole by one that does not move in the pair, a door or a lift squeezing it against a wall: it
+            // met the level before, from where it was, so it is settled now, or it would end in the level or go
+            // through a thin wall, as the other list order never lets it; only when that one moves or the body began
+            // its turn in it, a squeeze a door that stopped holds, since a still floor or wall a body only fell onto
+            // pushes it back where it came from, the most common pair of all, which needs no settle
+            render3DSettleFixed(a, b, fromA);
+            if (a.parent) return; // a callback in the settle attached it
+        }
+        let movedA = false; // a callback sent a away, a respawn: its place is the game's, none of it is handed on
         if (weightA && weightB)
         {
             // a met the solids before it in the list already, the fixed ones among them, so a push from something
-            // that moves is settled against those now, and b takes what a could not move, as if a were fixed
+            // that moves is settled against those now, and b takes what a could not move, as if a were fixed: only
+            // the part along this pair's push, since the settle also lifts a out of a floor gravity sank it into,
+            // which is not b's to take, or two pushing over a floor listed after them hand that lift back and forth
             const pushed = a.pos3D.copy();
-            render3DSettleFixed(a, b, fromA);
-            b.pos3D = b.pos3D.add(a.pos3D.subtract(pushed));
+            movedA = render3DSettleFixed(a, b, fromA);
+            if (a.parent) return; // a callback in the settle attached it, its place is an offset now
+            movedA || b.parent || (b.pos3D = b.pos3D.add(normal.scale(a.pos3D.subtract(pushed).dot(normal))));
         }
         if (weightB)
         {
@@ -799,16 +1216,192 @@ function render3DCollideSolid(a)
             // the frame in the wall, and a hard enough shove would carry it through; then a takes what b could not
             // move, as a pusher stops against a crate held by a wall, and is settled itself, squeezed at worst
             const pushed = b.pos3D.copy();
-            render3DSettleFixed(b, a, fromB);
-            const backX = b.pos3D.x - pushed.x, backY = b.pos3D.y - pushed.y, backZ = b.pos3D.z - pushed.z;
-            if (weightA && (backX || backY || backZ))
+            const movedB = render3DSettleFixed(b, a, fromB);
+            if (a.parent) return; // a callback in the settle attached either one: a child rides along with its parent
+            const back = normal.scale(b.pos3D.subtract(pushed).dot(normal)); // along the push only, as above
+            if (weightA && !movedA && !movedB && !b.parent && (back.x || back.y || back.z))
             {
-                a.pos3D = a.pos3D.add(vec3(backX, backY, backZ));
+                a.pos3D = a.pos3D.add(back);
                 render3DSettleFixed(a, b, fromA);
+                if (a.parent) return;
             }
         }
         if (weightA)
             shapeA = render3DSolidShape(a); // it moved, so the next solid must be tested against where it is now
+        // where the push and the settles left them
+        grid && (render3DGridPlace(grid, a), b.parent || render3DGridPlace(grid, b));
+    }
+}
+
+// with three times engineCollideGridMin 3D solids or more, 192 by default, a solid finds the ones near it through a
+// grid of cells, as in 2D, rather than checking every one before it in the list, which is quicker below that
+// (measured: the grid 1.9 ms an update at 64 and 8.3 at 300, every pair 1.2 and 12.7, and at 1000 34 against 120
+// to 160); it meets the same ones in the same order, so a game plays the same either way. The grid of a pass is
+// made the first time a solid asks in it, and only while the engine runs the physics of every object: {size, cells, at, index, big, seen, stamp, byIndex}, each cell's solids, the cells
+// each one covers, its place in the list, the ones too big for cells, and what a query found
+const render3DGrid = {pass: -1, grid: undefined};
+
+// place a solid again once its updatePhysics is done, which an override may have moved after the engine's
+function render3DGridPhysicsDone(o)
+{
+    const kept = render3DGrid;
+    kept.grid && kept.pass === engineObjectsUpdateCount && render3DGridPlace(kept.grid, o);
+}
+
+// let go of the pass's grid and fixed solids once every object has moved, so a level taken down is not kept
+function render3DGridRelease()
+{
+    render3DGrid.grid = undefined, render3DGrid.pass = -1;
+    render3DFixed.list = [], render3DFixed.set = new Set, render3DFixed.pass = -1;
+}
+function render3DSolidGrid()
+{
+    if (!engineObjectsPhysicsRunning) return;
+    const kept = render3DGrid;
+    if (kept.pass === engineObjectsUpdateCount) return kept.grid;
+    kept.pass = engineObjectsUpdateCount;
+    const list = engineObjectsCollide.filter(render3DGridSolid);
+    if (list.length < engineCollideGridMin * 3) return kept.grid = undefined;
+    // cells about twice a typical solid across, so most are in one to eight
+    let extent = 0;
+    for (const o of list)
+        extent += min(2 * render3DSolidReach(o), 16) || 0;
+    const index = new Map;
+    const grid = kept.grid = {size: max(2 * extent / list.length, .5), cells: new Map, at: new Map, index, joins: 0,
+        big: new Set, seen: new Map, stamp: 0, byIndex: (a, b)=> index.get(a) - index.get(b)};
+    // by its place in engineObjectsCollide, so a solid let go of mid pass goes in at its place, see render3DGridJoin
+    engineObjectsCollide.forEach((o, i)=> render3DGridSolid(o) && (index.set(o, i), render3DGridPlace(grid, o)));
+    return grid;
+}
+
+// what the grid of a pass holds: the 3D solids that are not children or driven by 2D physics
+const render3DGridSolid = (o)=> o instanceof EngineObject3D && !o.parent && !o.sync2D;
+
+// a child let go of during the pass, by a collision callback, joins that pass's grid where it is in the list, so the
+// solids after it meet it as checking every pair does
+function render3DGridJoin(o)
+{
+    const grid = render3DGrid.pass === engineObjectsUpdateCount && engineObjectsPhysicsRunning && render3DGrid.grid;
+    if (!grid || !render3DGridSolid(o)) return;
+    // one attached and let go of in the same pass is in the grid already, at the cells it had before it was attached
+    if (!grid.index.has(o))
+    {
+        const i = engineObjectsCollide.indexOf(o);
+        if (i < 0) return;
+        grid.index.set(o, i);
+    }
+    render3DGridPlace(grid, o);
+    ++grid.joins;
+}
+
+// the cells of the cube around a place out to a reach, first and last along x, y and z, in one kept array; a solid
+// within reach of another shares a cell with it, so the distance test before the exact one never misses a pair
+const render3DGridBox = [0, 0, 0, 0, 0, 0];
+function render3DGridCells(grid, p, reach)
+{
+    const s = grid.size, box = render3DGridBox;
+    box[0] = floor((p.x - reach) / s), box[1] = floor((p.y - reach) / s), box[2] = floor((p.z - reach) / s);
+    box[3] = floor((p.x + reach) / s), box[4] = floor((p.y + reach) / s), box[5] = floor((p.z + reach) / s);
+    return box;
+}
+
+// whether a cube of cells is kept in its cells: not over 4096 of them, and within 2^31 cells of the origin, past which
+// a cell loop would not end; one with no finite place does not fit either, and is near everything
+function render3DGridFits(b)
+{
+    return (b[3] - b[0] + 1) * (b[4] - b[1] + 1) * (b[5] - b[2] + 1) <= 4096 &&
+        max(abs(b[0]), abs(b[1]), abs(b[2]), abs(b[3]), abs(b[4]), abs(b[5])) < 2**31;
+}
+
+// a cell's key, its three numbers mixed into one; two cells that share a key share a list, which only adds solids
+// the distance test then rejects
+const render3DGridKey = (x, y, z)=> Math.imul(x, 73856093) ^ Math.imul(y, 19349663) ^ Math.imul(z, 83492791);
+
+// put a solid in the cells its reach covers now, out of those it was in
+function render3DGridPlace(grid, o)
+{
+    if (!grid.index.has(o)) return;
+    const b = render3DGridCells(grid, o.pos3D, render3DSolidReach(o)), big = !render3DGridFits(b);
+    const was = grid.at.get(o);
+    if (was && was[6] === big && was[0] === b[0] && was[1] === b[1] && was[2] === b[2] && was[3] === b[3] &&
+        was[4] === b[4] && was[5] === b[5])
+        return;
+    if (was && !was[6])
+        for (let x = was[0]; x <= was[3]; ++x)
+        for (let y = was[1]; y <= was[4]; ++y)
+        for (let z = was[2]; z <= was[5]; ++z)
+        {
+            const cell = grid.cells.get(render3DGridKey(x, y, z));
+            cell.splice(cell.indexOf(o), 1);
+        }
+    grid.big.delete(o);
+    if (big)
+        grid.big.add(o);
+    else
+        for (let x = b[0]; x <= b[3]; ++x)
+        for (let y = b[1]; y <= b[4]; ++y)
+        for (let z = b[2]; z <= b[5]; ++z)
+        {
+            const key = render3DGridKey(x, y, z), cell = grid.cells.get(key);
+            cell ? cell.push(o) : grid.cells.set(key, [o]);
+        }
+    grid.at.set(o, [b[0], b[1], b[2], b[3], b[4], b[5], big]);
+}
+
+// the solids near a place out to a reach, between two places in the list, in list order, filled into near
+function render3DGridNear(grid, p, reach, after, before, near)
+{
+    const b = render3DGridCells(grid, p, reach), stamp = ++grid.stamp;
+    near.length = 0;
+    for (const other of grid.big)
+        render3DGridAdd(grid, other, after, before, stamp, near);
+    if (render3DGridFits(b))
+    {
+        for (let x = b[0]; x <= b[3]; ++x)
+        for (let y = b[1]; y <= b[4]; ++y)
+        for (let z = b[2]; z <= b[5]; ++z)
+        {
+            const cell = grid.cells.get(render3DGridKey(x, y, z));
+            if (cell)
+                for (const other of cell)
+                    render3DGridAdd(grid, other, after, before, stamp, near);
+        }
+    }
+    else
+        for (const other of grid.index.keys()) // a reach too big for cells is near everything
+            render3DGridAdd(grid, other, after, before, stamp, near);
+    near.length > 1 && near.sort(grid.byIndex);
+}
+
+// add a solid to what a query found, once, when it is between the two places in the list
+function render3DGridAdd(grid, other, after, before, stamp, near)
+{
+    if (grid.seen.get(other) === stamp) return;
+    grid.seen.set(other, stamp);
+    const i = grid.index.get(other);
+    i > after && i < before && near.push(other);
+}
+
+// the solids before a place in the list a shape meets, as checking every one would reach them: in list order, and
+// found again from where it is whenever the place its center gives has moved, as a push does, or its reach changed
+function* render3DGridWalk(grid, reach, center, before)
+{
+    let after = -1, x, y, z, r, k = 0, joins = grid.joins;
+    const near = [];
+    for (;;)
+    {
+        // asked again when it moved, or when a solid joined the grid since, let go of by a callback mid pass
+        const p = center(), size = reach();
+        if (p.x !== x || p.y !== y || p.z !== z || size !== r || joins !== grid.joins)
+        {
+            x = p.x, y = p.y, z = p.z, r = size, joins = grid.joins;
+            render3DGridNear(grid, p, size, after, before, near);
+            k = 0;
+        }
+        if (k >= near.length) return;
+        const other = near[k++];
+        after = grid.index.get(other);
+        yield other;
     }
 }
 
@@ -816,15 +1409,21 @@ function render3DCollideSolid(a)
  * Collect the EngineObject3D objects whose boxes overlap a sphere or a box, the 3D twin of engineObjectsCollect
  * - Each object is its size3D box at its world position, turned as it is turned; lights, emitters and trails have no
  *   size and are never collected
- * @param {Vector3} pos - Center of the area
- * @param {Vector3|number} size - Diameter of a sphere if a number, 0 for a point, full size of a box if a Vector3
+ * @param {Vector3} [pos] - Center of the area, or undefined for every 3D object, as in 2D
+ * @param {Vector3|number} [size] - Diameter of a sphere if a number, full size of a box if a Vector3, left out or 0
+ *   the objects whose boxes hold the point at pos
  * @param {Array<EngineObject>} [objects] - Defaults to every object
  * @param {boolean} [testCenters] - Test only each object's center, a little faster, and ignores object sizes
  * @return {Array<EngineObject3D>}
  * @memberof Render3D
  */
-function engineObjectsCollect3D(pos, size, objects=engineObjects, testCenters=false)
+function engineObjectsCollect3D(pos, size=0, objects=engineObjects, testCenters=false)
 {
+    // every one with a body, as the tests below take them: no light, emitter or trail, with no size, and no
+    // InstancedMesh3D, whose copies are not it
+    if (!pos)
+        return /** @type {Array<EngineObject3D>} */ (objects.filter((o)=> o instanceof EngineObject3D && !o.destroyed &&
+            !(o instanceof InstancedMesh3D) && !!(o.size3D.x || o.size3D.y || o.size3D.z)));
     // a size of 0 is a point, tested against each box, since a sphere of no size could never hit
     const radiusSquared = typeof size === 'number' && size > 0 ? (size/2)**2 : undefined;
     const box = radiusSquared ? undefined : typeof size === 'number' ? vec3() : render3DSize3(size);
@@ -873,12 +1472,12 @@ function engineObjectsCollect3D(pos, size, objects=engineObjects, testCenters=fa
 
 // how far along a ray an object is hit, or undefined for a miss; a mesh is hit on its triangles, in its own space,
 // and a sprite as the quad it draws
-const render3DRaycastCenter = vec3();
+const render3DRaycastCenter = /* @__PURE__ */ vec3();
 function render3DRaycastObject(ray, o)
 {
     if (o.destroyed || !(o instanceof EngineObject3D)) return;
-    // a height map or voxel map is hit on its surface, not its box
-    if (o instanceof HeightMap || o instanceof VoxelMap) return o.levelRaycast3D(ray);
+    // a height map, voxel map or mesh collider is hit on its surface, not its box
+    if (o instanceof HeightMap || o instanceof VoxelMap || o instanceof MeshCollider) return o.levelRaycast3D(ray);
     if (!(o.mesh || o.tileInfo)) return;
     if (o instanceof InstancedMesh3D) return; // its instances are not objects, and its one sphere is not a thing to hit
     const matrix = render3DObjectMatrix(o), mesh = o.mesh;
@@ -903,13 +1502,46 @@ function render3DRaycastObject(ray, o)
     return render3DRaycastMesh(local, mesh);
 }
 
+// how far along a ray an object is hit and what of it was hit: itself, or for one with nothing of its own to hit, a
+// glTF model or an attached prefab, the nearest of the parts it draws with; undefined for a miss
+function render3DRaycastOwned(ray, o)
+{
+    const distance = render3DRaycastObject(ray, o);
+    if (distance !== undefined) return {distance, part: /** @type {EngineObject3D} */ (o)};
+    let nearest;
+    if (o instanceof EngineObject3D && !o.destroyed && !(o.mesh || o.tileInfo))
+        for (const child of o.children)
+        {
+            const hit = /** @type {EngineObject3D} */ (child).drawOwner === o ? render3DRaycastOwned(ray, child) : undefined;
+            hit && (!nearest || hit.distance < nearest.distance) && (nearest = hit);
+        }
+    return nearest;
+}
+
+
+
+// the nearest of a list of objects a ray hits, the part itself, which pick hands on as its owner
+function render3DPickPart(ray, objects)
+{
+    let nearest;
+    for (const o of objects)
+    {
+        const distance = render3DRaycastObject(ray, o);
+        if (distance !== undefined && (!nearest || distance < nearest.distance)) // only a 3D object has a distance
+            nearest = {object: /** @type {EngineObject3D} */ (o), distance};
+    }
+    return nearest;
+}
+
 // how far along a ray, in the mesh's own space, its nearest triangle is hit, or undefined: the triangles that face
 // the ray as the pass draws them, clockwise from the front, and the back faces too of a doubleSided mesh; a strip's
 // triangle i is (i-2, i-1, i), the odd ones read the other way, and a join between its pieces has no area and is
-// never hit; nothing is kept between calls, so a mesh that changed is hit as it is now
+// never hit; nothing is kept between calls, so a mesh that changed is hit as it is now; a mesh given its vertex data
+// is read from it, its places the first three floats of each vertex
 function render3DRaycastMesh(ray, mesh)
 {
-    const points = mesh.points, indices = mesh.indices, both = mesh.doubleSided;
+    const points = mesh.points, data = mesh.vertexData, indices = data ? mesh.vertexIndices : mesh.indices;
+    const both = mesh.doubleSided, stride = RENDER3D_VERTEX_FLOATS;
     const ox = ray.origin.x, oy = ray.origin.y, oz = ray.origin.z;
     const dx = ray.direction.x, dy = ray.direction.y, dz = ray.direction.z;
     const count = indices ? indices.length / 3 | 0 : points.length - 2;
@@ -917,26 +1549,43 @@ function render3DRaycastMesh(ray, mesh)
     for (let i = 0; i < count; ++i)
     {
         // the corners clockwise from the front: an indexed list is written the other way round
-        let a, b, c;
+        let ia, ib, ic, ax, ay, az, bx, by, bz, cx, cy, cz;
         if (indices)
-            a = points[indices[i*3]], b = points[indices[i*3+2]], c = points[indices[i*3+1]];
+            ia = indices[i*3], ib = indices[i*3+2], ic = indices[i*3+1];
         else
-            a = points[i & 1 ? i + 1 : i], b = points[i & 1 ? i : i + 1], c = points[i + 2];
+            ia = i & 1 ? i + 1 : i, ib = i & 1 ? i : i + 1, ic = i + 2;
+        if (data)
+        {
+            ia *= stride, ib *= stride, ic *= stride;
+            ax = data[ia], ay = data[ia+1], az = data[ia+2];
+            bx = data[ib], by = data[ib+1], bz = data[ib+2];
+            cx = data[ic], cy = data[ic+1], cz = data[ic+2];
+        }
+        else
+        {
+            const a = points[ia], b = points[ib], c = points[ic];
+            ax = a.x, ay = a.y, az = a.z, bx = b.x, by = b.y, bz = b.z, cx = c.x, cy = c.y, cz = c.z;
+        }
 
         // Moller and Trumbore: the determinant is the ray along the face's normal, below zero from the front
-        const e1x = b.x - a.x, e1y = b.y - a.y, e1z = b.z - a.z;
-        const e2x = c.x - a.x, e2y = c.y - a.y, e2z = c.z - a.z;
+        const e1x = bx - ax, e1y = by - ay, e1z = bz - az;
+        const e2x = cx - ax, e2y = cy - ay, e2z = cz - az;
         const hx = dy * e2z - dz * e2y, hy = dz * e2x - dx * e2z, hz = dx * e2y - dy * e2x;
         const det = e1x * hx + e1y * hy + e1z * hz;
         if (both ? !det : !(det < 0)) continue;
-        const sx = ox - a.x, sy = oy - a.y, sz = oz - a.z;
+        const sx = ox - ax, sy = oy - ay, sz = oz - az;
         const u = (sx * hx + sy * hy + sz * hz) / det;
         if (!(u >= 0 && u <= 1)) continue;
         const qx = sy * e1z - sz * e1y, qy = sz * e1x - sx * e1z, qz = sx * e1y - sy * e1x;
         const v = (dx * qx + dy * qy + dz * qz) / det;
         if (!(v >= 0 && u + v <= 1)) continue;
         const t = (e2x * qx + e2y * qy + e2z * qz) / det;
-        if (t >= 0 && !(t >= nearest))
+        if (!(t >= 0 && !(t >= nearest))) continue;
+
+        // a sliver, two corners all but one place as at a strip's pole, has a determinant of rounding alone, which
+        // can say anything; its area against its edges says so, measured only for a hit
+        const nx = e1y * e2z - e1z * e2y, ny = e1z * e2x - e1x * e2z, nz = e1x * e2y - e1y * e2x;
+        if (nx*nx + ny*ny + nz*nz > 1e-12 * (e1x*e1x + e1y*e1y + e1z*e1z) * (e2x*e2x + e2y*e2y + e2z*e2z))
             nearest = t;
     }
     return nearest;
@@ -970,8 +1619,11 @@ function render3DRaycastDisc(ray, center, radius)
  * Collect every EngineObject3D a ray passes through, nearest first, the 3D twin of engineObjectsRaycast
  * - The ray has no end, so everything along it counts however far away it is
  * - Use render3D.pick for the nearest one on its own, with the distance to it
+ * - A glTF model or an attached prefab in the list is hit through its parts and is what is given back; a part is
+ *   hit only through its owner, so a list that leaves a model out never hits it
  * @param {Ray3D} ray - From render3D.screenToRay, or any ray
- * @param {Array<EngineObject>} [objects] - Defaults to every object; only those with a mesh or a sprite count
+ * @param {Array<EngineObject>} [objects] - Defaults to every object; only those with a mesh or a sprite count, and
+ *   the height maps, voxel maps and mesh colliders, on their surfaces
  * @return {Array<EngineObject3D>}
  * @memberof Render3D
  */
@@ -980,18 +1632,20 @@ function engineObjectsRaycast3D(ray, objects=engineObjects)
     const hits = [];
     for (const o of objects)
     {
-        const distance = render3DRaycastObject(ray, o);
-        if (distance !== undefined) // only a 3D object has a distance
-            hits.push({o: /** @type {EngineObject3D} */ (o), distance});
+        if (/** @type {EngineObject3D} */ (o).drawOwner)
+            continue; // a model's part, hit through its model
+        const hit = render3DRaycastOwned(ray, o);
+        hit && hits.push({o: /** @type {EngineObject3D} */ (o), distance: hit.distance}); // only a 3D object is hit
     }
-    return hits.sort((a, b)=> a.distance - b.distance).map(hit=> hit.o);
+    return hits.sort((a, b)=> a.distance - b.distance).map((hit)=> hit.o);
 }
 
 /**
  * Call a function for each EngineObject3D whose box overlaps a sphere or a box
  * - An object destroyed by an earlier callback is skipped
- * @param {Vector3} pos - Center of the area
- * @param {Vector3|number} size - Diameter of a sphere if a number, 0 for a point, full size of a box if a Vector3
+ * @param {Vector3|undefined} pos - Center of the area, or undefined for every 3D object, see engineObjectsCollect3D
+ * @param {Vector3|number|undefined} size - Diameter of a sphere if a number, 0 or undefined for a point, full size
+ *   of a box if a Vector3
  * @param {function(EngineObject3D): void} callback
  * @param {Array<EngineObject>} [objects] - Defaults to every object
  * @param {boolean} [testCenters] - Test only each object's center, see engineObjectsCollect3D
@@ -1038,7 +1692,8 @@ class InstancedMesh3D extends EngineObject3D
     {
         super(vec3(), mesh, tileInfo, color);
         ASSERT(mesh instanceof Mesh, 'an InstancedMesh3D needs a Mesh');
-        ASSERT(count >= 1, 'an InstancedMesh3D needs room for at least one instance');
+        ASSERT(count >= 1 && count % 1 === 0, 'an InstancedMesh3D needs room for a whole number of instances, one or more',
+            count);
         this.size3D = vec3(); // not a solid thing to pick or collect
         /** @property {number} - How many instances draw, the first ones, up to the count it was made with */
         this.count = count;
@@ -1058,6 +1713,15 @@ class InstancedMesh3D extends EngineObject3D
         this.colorDirtyStart = 0;
         /** @property {number} - One past the last instance whose color uploads */
         this.colorDirtyEnd = count;
+        /** @property {Float32Array|undefined} - Each instance's data, 4 floats, made by the first setDataAt: what a
+         *  Shader's snippets read as vec4 instanceData; edit it directly and call markDataDirty for the instances
+         *  changed
+         *  @type {Float32Array|undefined} */
+        this.dataValues = undefined;
+        this.dataDirtyStart = Infinity; // the instances whose data uploads before the next draw
+        this.dataDirtyEnd = 0;
+        /** @type {WebGLBuffer|undefined} */
+        this.dataBuffer = undefined;  // the GPU copy of dataValues
         // the farthest any instance's position has been from the origin, and the largest scale any has had, both
         // squared, and the instances set since radius last took them in: setting one does no bounds work at all
         this.reachSquared = 0;
@@ -1070,8 +1734,8 @@ class InstancedMesh3D extends EngineObject3D
         /** @type {WebGLBuffer|undefined} */
         this.colorBuffer = undefined; // and of colorData
         this.bufferGeneration = -1;   // the context they were made under
-        this.uvTileInfo = tileInfo;   // the tile the uv rects were written for
         const uv = render3DGetTileUVs(tileInfo), matrices = this.matrixData, colors = this.colorData;
+        this.uvRect = [uv.x, uv.y, uv.w, uv.h]; // the uv rect written for every instance
         for (let i = 0; i < count; ++i)
         {
             matrices.set(RENDER3D_IDENTITY.m, i * RENDER3D_MATRIX_FLOATS);
@@ -1176,6 +1840,33 @@ class InstancedMesh3D extends EngineObject3D
         this.markColorDirty(i);
     }
 
+    /** Give an instance four numbers of the game's own, which a Shader's snippets read as vec4 instanceData, in the
+     *  vertex code and the fragment code, the shadow map too, like a tile's height or a sprite's foot line; an
+     *  instance not given any reads zeros, and so does every draw that is not of a set with data
+     *  @param {number} i
+     *  @param {number} [x]
+     *  @param {number} [y]
+     *  @param {number} [z]
+     *  @param {number} [w] */
+    setDataAt(i, x=0, y=0, z=0, w=0)
+    {
+        ASSERT(i >= 0 && i < this.maxCount, 'instance index out of range');
+        const data = this.dataValues ||= new Float32Array(this.maxCount * 4), k = i * 4;
+        data[k] = x, data[k+1] = y, data[k+2] = z, data[k+3] = w;
+        this.markDataDirty(i);
+    }
+
+    /** Note that a run of instances' data changed, for code that writes dataValues directly; setDataAt calls this
+     *  @param {number} start - First instance
+     *  @param {number} [end] - One past the last */
+    markDataDirty(start, end=start + 1)
+    {
+        ASSERT(start >= 0 && end <= this.maxCount && start <= end, 'instance range out of range');
+        this.dataValues ||= new Float32Array(this.maxCount * 4);
+        if (start < this.dataDirtyStart) this.dataDirtyStart = start;
+        if (end > this.dataDirtyEnd) this.dataDirtyEnd = end;
+    }
+
     /** Note that an instance's matrix changed, so it uploads before the next draw and the bounds take it in when
      *  they are read; setTransformAt and setMatrixAt call this, and so must an edit made straight to matrixData
      *  @param {number} i */
@@ -1245,19 +1936,21 @@ class InstancedMesh3D extends EngineObject3D
         ASSERT(this.count >= 0 && this.count <= this.maxCount, 'count must be within the count it was made with');
         if (r.transparentQueue) // sorted as one thing with the other transparent draws
             return r.queueTransparent(this.getWorldPos3D(), ()=> this.render3D());
-        if (!mesh || !this.count || !render3DCanDraw()) return;
-        if (r.shadowPass && !r.lighting) return; // unlit things cast no shadow
+        if (!mesh || !(this.count > 0) || !render3DCanDraw()) return; // a release build's negative count draws none
+        if (r.shadowPass && !r.depthPass && !r.lighting) return; // unlit casts no shadow, but is in the depth
         render3DMeshUpload(mesh);
         if (!mesh.bufferCount) return;
         if (r.frustumCulling && !render3DSphereVisible(0, 0, 0, this.radius)) return;
 
-        // the uv rect is the object's tile for every instance, rewritten when the tile changes
-        if (this.uvTileInfo !== this.tileInfo)
+        // the uv rect is the object's tile for every instance, rewritten when it changes: another tile, or the same
+        // one filled in when its sprite loads
+        const uv = render3DGetTileUVs(this.tileInfo), last = this.uvRect;
+        if (uv.x !== last[0] || uv.y !== last[1] || uv.w !== last[2] || uv.h !== last[3])
         {
-            const uv = render3DGetTileUVs(this.tileInfo), data = this.colorData;
+            const data = this.colorData;
             for (let k = 4; k < data.length; k += RENDER3D_COLOR_FLOATS)
                 data[k] = uv.x, data[k+1] = uv.y, data[k+2] = uv.w, data[k+3] = uv.h;
-            this.uvTileInfo = this.tileInfo;
+            last[0] = uv.x, last[1] = uv.y, last[2] = uv.w, last[3] = uv.h;
             this.colorDirtyStart = 0, this.colorDirtyEnd = this.maxCount;
         }
 
@@ -1269,11 +1962,14 @@ class InstancedMesh3D extends EngineObject3D
             gl.bufferData(gl.ARRAY_BUFFER, this.matrixData, gl.DYNAMIC_DRAW);
             gl.bindBuffer(gl.ARRAY_BUFFER, this.colorBuffer = gl.createBuffer());
             gl.bufferData(gl.ARRAY_BUFFER, this.colorData, gl.DYNAMIC_DRAW);
+            this.dataBuffer = undefined; // made again below when there is data
         }
         else
         {
+            // a range clamped to the instances there are, as a release build does not assert on an index past them
             const upload = (buffer, data, floats, start, end)=>
             {
+                start = max(start, 0), end = min(end, this.maxCount);
                 if (end <= start) return;
                 gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
                 gl.bufferSubData(gl.ARRAY_BUFFER, start * floats * 4, data, start * floats, (end - start) * floats);
@@ -1282,13 +1978,33 @@ class InstancedMesh3D extends EngineObject3D
             upload(this.colorBuffer, this.colorData, RENDER3D_COLOR_FLOATS, this.colorDirtyStart, this.colorDirtyEnd);
         }
         this.dirtyStart = this.colorDirtyStart = Infinity, this.dirtyEnd = this.colorDirtyEnd = 0;
+        // each instance's data, once it has any: all of it the first time and under a fresh context, then what changed
+        if (this.dataValues)
+        {
+            if (!this.dataBuffer)
+            {
+                gl.bindBuffer(gl.ARRAY_BUFFER, this.dataBuffer = gl.createBuffer());
+                gl.bufferData(gl.ARRAY_BUFFER, this.dataValues, gl.DYNAMIC_DRAW);
+            }
+            else
+            {
+                const start = max(this.dataDirtyStart, 0), end = min(this.dataDirtyEnd, this.maxCount);
+                if (end > start)
+                {
+                    gl.bindBuffer(gl.ARRAY_BUFFER, this.dataBuffer);
+                    gl.bufferSubData(gl.ARRAY_BUFFER, start * 16, this.dataValues, start * 4, (end - start) * 4);
+                }
+            }
+            this.dataDirtyStart = Infinity, this.dataDirtyEnd = 0;
+        }
 
         // one draw under the object's state, the mesh setting the culling as drawMesh does
         r.flush();
         render3DFlushBeforeOverlay(); // as in drawMesh, what was drawn before goes under it
         const cullBackFaces = r.cullBackFaces, tileInfo = this.tileInfo;
         r.cullBackFaces = !mesh.doubleSided;
-        render3DDrawInstanced(mesh, this.buffer, this.count, render3DTextureOf(tileInfo), r, this.colorBuffer);
+        render3DDrawInstanced(mesh, this.buffer, min(this.count, this.maxCount), render3DTextureOf(tileInfo), r,
+            this.colorBuffer, this.dataBuffer);
         r.cullBackFaces = cullBackFaces;
     }
 
@@ -1297,8 +2013,11 @@ class InstancedMesh3D extends EngineObject3D
     destroy(immediate)
     {
         if (this.buffer && this.bufferGeneration === render3D?.contextGeneration)
+        {
             glContext?.deleteBuffer(this.buffer), glContext?.deleteBuffer(this.colorBuffer);
-        this.buffer = this.colorBuffer = undefined;
+            this.dataBuffer && glContext?.deleteBuffer(this.dataBuffer);
+        }
+        this.buffer = this.colorBuffer = this.dataBuffer = undefined;
         super.destroy(immediate);
     }
 }
@@ -1396,6 +2115,11 @@ class Light3D extends EngineObject3D
         old && old.destroy();
         if (flare)
         {
+            // handed over from another light: that one has it no more, and it is this one's child, not that one's
+            const was = flare.light;
+            if (was && was !== this && was.flareObject === flare)
+                was.flareObject = undefined;
+            was && was !== this && flare.parent === was && was.removeChild(flare);
             flare.light = this;
             flare.parent || this.addChild(flare);
         }

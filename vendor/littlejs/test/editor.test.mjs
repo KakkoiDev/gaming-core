@@ -580,8 +580,15 @@ test('the wheel zooms by how far it moved and toward the mouse, and a pinch zoom
     assert.ok(small > 100 && big / small > small / 100, 'a bigger wheel move zooms more');
     const [scaled, drift] = wheel(100);
     assert.ok(scaled < big && drift < 1e-9, 'the point under the mouse stays put');
+    // a trackpad pinch, a wheel with Ctrl, the handler zooms by; a touch screen's pinch, the part of touchPinch that
+    // no wheel made, the update zooms by
     const [pinched] = wheel(-10, true);
-    assert.ok(pinched > scaled, 'a pinch zooms in');
+    assert.ok(pinched > scaled, 'a trackpad pinch zooms in');
+    const touched = run('touchPinch = -1; inputWheelPinch = 0; editorUpdate(); touchPinch = 0; editorCameraScale');
+    assert.ok(touched > pinched, 'a touch pinch zooms in');
+    const wheelOnly = run(`touchPinch = inputWheelPinch = -1; editorUpdate();
+        touchPinch = inputWheelPinch = 0; editorCameraScale`);
+    assert.equal(wheelOnly, touched, 'the part a wheel made is not zoomed twice');
 });
 
 test('1 to 9 pick layers from the back, the key is taken so debugKeysAlways leaves the debug views, and a drag '
@@ -1576,4 +1583,15 @@ test('a press on a level with nothing waiting paints and says nothing more', asy
     leftUp(engine);
     assert.equal(engine.run('editorPendingNudgeTime'), undefined);
     assert.notEqual(engine.run('editorHint()'), engine.run('EDITOR_PENDING_HINT'));
+});
+
+test('with the mouse over the panel, Escape to play starts from where the mouse was last on the level', async () =>
+{
+    const engine = await loadGame();
+    engine.run(mapCode + `var from = [];
+        levelEditor.onPlayFrom = (pos)=> from.push([+pos.x.toFixed(1), +pos.y.toFixed(1)]);
+        levelEditor.open(); editorCameraPos = vec2(1.5, .5); editorCameraScale = 100; editorPlayFromMouse = true;
+        editorMouseScreen = vec2(700, 400); editorMouseOnPanel = true; mousePosScreen = vec2(10, 10);`);
+    press(engine, 'Escape');
+    assert.deepEqual(JSON.parse(engine.run('JSON.stringify(from)')), [[3.5, 1.5]], 'not the panel at the top left');
 });

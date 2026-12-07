@@ -53,6 +53,44 @@ voxels.raycast(new Ray3D(vec3(), vec3(0, 1, 0))).distance;
 import { particleEffect, particleEffect3D } from 'littlejsengine';
 particleEffect('fire', vec2(), {scale: 2, hue: .3, emitTime: .5, speed: .1});
 particleEffect3D('fire', vec3(), {flatten: true, emitRate: 30});
+particleEffect('fire', vec2(), {emitSize: vec2(2, 1), shape: 'spark', colorStartA: hsl(0, 1, .5)});
+// @ts-expect-error
+particleEffect('fire', vec2(), {emitRat: 30});
+// @ts-expect-error
+particleEffect('fire', vec2(), {shape: 'sparkle'});
+
+// an effect is plain data, typed: its settings, its behaviors, and what comes back from the library
+import { particleEffectsAdd, particleEffectsGet, ParticleEffect } from 'littlejsengine';
+const sparks: ParticleEffect = {name: 'sparks', settings: {emitRate: 50, additive: true, colorEndA: [1, 1, 0, 0]},
+    behaviors: [{name: 'swirl', strength: .5}]};
+particleEffectsAdd(sparks);
+const sparkRate: number | undefined = particleEffectsGet('sparks')?.settings.emitRate;
+// @ts-expect-error
+particleEffectsAdd({name: 'bad', settings: {emitRate: 'lots'}});
+// a library read from JSON has its strings widened, a shape among them, and may leave settings out
+const shapeFromJSON: string = 'spark';
+particleEffectsAdd({name: 'fromJSON', settings: {shape: shapeFromJSON}});
+particleEffectsAdd({name: 'defaults'});
+
+// a 3D level is typed down to its objects and blocks
+import { level3DLoad, Level3D } from 'littlejsengine';
+const level3D: Level3D = {littlejs3D: 1, objects: [{type: 'Box', pos: [0, 1, 0], properties: {solid: true}}],
+    scene: {sky: ['#88f', '#fff', '#444'], fog: [10, 50]}, terrain: {size: [20, 20], heights: [[0, 1], [1, 0]]}};
+level3DLoad(level3D);
+// @ts-expect-error
+level3DLoad({objects: [{pos: [0, 1, 0]}]});
+// a level or a map read from JSON has arrays of numbers and strings where the format has three of them, and loads
+const levelJSON = {objects: [{type: 'Box', pos: [0, 1, 0] as number[]}], scene: {fog: [10, 50] as number[]}};
+level3DLoad(levelJSON);
+level3DLoad({});
+// a prefab is a level as the editor saves it, its objects left out an empty one
+import { level3DAddPrefab } from 'littlejsengine';
+level3DAddPrefab('crate', level3D);
+level3DAddPrefab('empty', {attached: true});
+import { tileLayersLoad } from 'littlejsengine';
+const mapJSON = {width: 2, height: 1, layers: [{type: 'tilelayer' as string, width: 2, height: 1, data: [1, 0]}]};
+tileLayersLoad(mapJSON);
+export { sparkRate };
 
 // a level editor of the game's own: a class with the hooks as methods, and keys, buttons and tools added to it
 import { LevelEditor, levelEditor, setLevelEditor } from 'littlejsengine';
@@ -75,6 +113,10 @@ levelEditor.onRestart = ()=> {};
 levelEditor.onPlayFrom = (pos)=> pos;
 levelEditor.edit3D?.strokeEnd();
 levelEditor.edit2D.paint(vec2(), 5);
+levelEditor.edit2D.paint(vec2(), 5, 1, true);
+levelEditor.edit2D.changeObjects((objects)=> objects.forEach((o)=> o.x += 16));
+levelEditor.edit3D?.change((objects)=> objects[0].type);
+levelEditor.addTool('Pick', {onPress(at) { return !!at.pos; }});
 const editing: boolean = levelEditor.isOpen && levelEditor.is3D;
 // @ts-expect-error
 levelEditor.addKey('k');
@@ -100,3 +142,14 @@ lamp.flare.count = 5;
 lamp.flare?.destroy(); // takes it away
 // @ts-expect-error
 lamp.flare = true;
+
+// addChild and attach hand back the child as its own type, in 2D and 3D
+import { EngineObject3D } from 'littlejsengine';
+class Gun extends EngineObject { fire() {} }
+const holder = new EngineObject(vec2());
+holder.addChild(new Gun(vec2())).fire();
+holder.attach(new Gun(vec2())).fire();
+class Lamp3D extends EngineObject3D { glow() {} }
+const holder3D = new EngineObject3D(vec3());
+holder3D.addChild(new Lamp3D(vec3())).glow();
+holder3D.attach(new Lamp3D(vec3())).glow();

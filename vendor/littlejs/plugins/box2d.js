@@ -30,6 +30,38 @@ let box2d;
  *  @memberof Box2D */
 let box2dDebug = false;
 
+/** The box2d.js module, what Box2D() gives and box2d.instance holds; box2d.js has no types, so it is any, named for what it is
+ *  @typedef {any} Box2dModule
+ *  @memberof Box2D */
+
+/** A Box2D world; box2d.js has no types, so it is any, named for what it is
+ *  @typedef {any} b2World
+ *  @memberof Box2D */
+
+/** A Box2D body; box2d.js has no types, so it is any, named for what it is
+ *  @typedef {any} b2Body
+ *  @memberof Box2D */
+
+/** A Box2D fixture, a shape attached to a body; box2d.js has no types, so it is any, named for what it is
+ *  @typedef {any} b2Fixture
+ *  @memberof Box2D */
+
+/** A Box2D shape: b2CircleShape, b2EdgeShape, b2PolygonShape or b2ChainShape; box2d.js has no types, so it is any, named for what it is
+ *  @typedef {any} b2Shape
+ *  @memberof Box2D */
+
+/** A Box2D joint; box2d.js has no types, so it is any, named for what it is
+ *  @typedef {any} b2Joint
+ *  @memberof Box2D */
+
+/** A Box2D joint definition, what a joint is made from; box2d.js has no types, so it is any, named for what it is
+ *  @typedef {any} b2JointDef
+ *  @memberof Box2D */
+
+/** A Box2D vector; box2d.js has no types, so it is any, named for what it is
+ *  @typedef {any} b2Vec2
+ *  @memberof Box2D */
+
 // Box2D copies every vector it is given, so the plugin hands it these two instead of making a new one each call,
 // which the binding would keep; a call that takes two vectors uses both
 let box2dTempVectors;
@@ -47,28 +79,158 @@ const box2dQueryObjects = {};
 const box2dGravity = {x:NaN, y:NaN}; // the gravity the world was last given
 function box2dQueryObject(key, type) { return box2dQueryObjects[key] ||= new box2d.instance[type](); }
 
-// how fast two bodies close along the contact normal as they start touching, the fastest of its points, with spin;
-// BeginContact comes before the solver changes the velocities, so this is the hit, and a sensor has no points, 0
-function box2dImpactSpeed(contact)
+/** Where and how hard two objects hit, given to beginContact
+ *  @typedef {Object} Box2dContact
+ *  @property {Vector2|undefined} point - Where they touched in world space, between the two points of a flat
+ *                                        landing, toward the one pushed harder; undefined for a sensor
+ *  @property {Vector2|undefined} normal - The other object's surface normal where they touched, pointing toward
+ *                                         this object; undefined for a sensor
+ *  @property {number} impulse - An estimate of how hard they hit: the impulse that stops them closing, from the mass
+ *                               and inertia of both where they touched, times 1 + restitution; mass times world units
+ *                               per second, 0 for a sensor
+ *  @memberof Box2D */
+
+// a body's inverse mass and inverse inertia about its center of mass, 0 for one that does not move or turn,
+// and its center of mass
+function box2dContactBody(body)
+{
+    const mass = body.GetMass(), local = body.GetLocalCenter(), center = body.GetWorldCenter();
+    const inertia = body.GetInertia() - box2dCenterInertia(mass, local.get_x(), local.get_y());
+    return [mass > 0 ? 1/mass : 0, inertia > 0 ? 1/inertia : 0, center.get_x(), center.get_y()];
+}
+
+// how two bodies meet as they start touching, for body A: how fast they close along the contact normal, the fastest
+// of its points, with spin; where; the normal toward A; and the impulse the hit takes, worked out from the masses
+// and inertias at the points as Box2D's solver does, both points of a flat landing solved together;
+// BeginContact comes before the solver changes the velocities, so this is the hit, and a sensor has no points
+function box2dContactInfo(contact)
 {
     const pointCount = contact.GetManifold().get_pointCount();
     if (!pointCount)
-        return 0;
+        return {speed: 0, point: undefined, normal: undefined, impulse: 0};
     const manifold = box2dQueryObject('impactManifold', 'b2WorldManifold');
     contact.GetWorldManifold(manifold);
     const normal = manifold.get_normal(), nx = normal.get_x(), ny = normal.get_y();
     const bodyA = contact.GetFixtureA().GetBody(), bodyB = contact.GetFixtureB().GetBody();
+    const [massA, inertiaA, ax, ay] = box2dContactBody(bodyA), [massB, inertiaB, bx, by] = box2dContactBody(bodyB);
+    const points = [], speeds = [], turnA = [], turnB = [];
     let speed = 0;
     for (let i = 0; i < pointCount; ++i)
     {
         // the normal points from A to B, so A moving along it faster than B is closing
-        const point = manifold.get_points(i);
+        const point = manifold.get_points(i), px = point.get_x(), py = point.get_y();
         const vA = bodyA.GetLinearVelocityFromWorldPoint(point);
-        const ax = vA.get_x(), ay = vA.get_y();
+        const vAx = vA.get_x(), vAy = vA.get_y();
         const vB = bodyB.GetLinearVelocityFromWorldPoint(point);
-        speed = max(speed, (ax - vB.get_x())*nx + (ay - vB.get_y())*ny);
+        const closing = (vAx - vB.get_x())*nx + (vAy - vB.get_y())*ny;
+        speed = max(speed, closing);
+        points.push(vec2(px, py));
+        speeds.push(max(0, closing));
+        // how much a push along the normal at the point turns each body
+        turnA.push((px - ax)*ny - (py - ay)*nx);
+        turnB.push((px - bx)*ny - (py - by)*nx);
     }
-    return speed;
+
+    // how much a push at point j changes the closing speed at point i
+    const k = (i, j)=> massA + massB + inertiaA*turnA[i]*turnA[j] + inertiaB*turnB[i]*turnB[j];
+    let impulses = speeds.map((s, i)=> s / k(i, i)); // each point alone
+    if (pointCount > 1)
+    {
+        // a flat landing pushes at both points at once, a push at one slowing the other too
+        const k11 = k(0, 0), k12 = k(0, 1), k22 = k(1, 1), det = k11*k22 - k12*k12;
+        const j1 = (k22*speeds[0] - k12*speeds[1]) / det, j2 = (k11*speeds[1] - k12*speeds[0]) / det;
+        if (det > 1e-6*k11*k22 && j1 >= 0 && j2 >= 0)
+            impulses = [j1, j2];
+        else // one point takes the hit, the one that would take more alone
+            impulses = impulses[0] > impulses[1] ? [impulses[0], 0] : [0, impulses[1]];
+    }
+    const total = pointCount > 1 ? impulses[0] + impulses[1] : impulses[0];
+    const point = pointCount > 1 ? points[0].lerp(points[1], total ? impulses[1] / total : .5) : points[0];
+    return {speed, point, normal: vec2(-nx, -ny), impulse: total * (1 + contact.GetRestitution())};
+}
+
+/** A contact about to be solved, given to preSolve, whose changes the solver takes
+ *  @typedef {Object} Box2dPreSolveContact
+ *  @property {Vector2} point - Where they touch in world space, between the points when there are two
+ *  @property {Vector2} normal - The other object's surface normal where they touch, pointing toward this object
+ *  @property {boolean} enabled - Set false to let them pass through each other until they stop touching,
+ *                                true to make them collide again
+ *  @property {number} friction - The contact's friction, kept while they touch
+ *  @property {number} restitution - The contact's restitution, kept while they touch
+ *  @property {number} surfaceSpeed - How fast this object's surface moves there for this step, clockwise around it,
+ *                                    its surfaceSpeed to start with
+ *  @memberof Box2D */
+
+// the contacts turned off until they stop touching, by pointer: true for one a one way object lets pass, which
+// the contact callbacks never hear of, false for one a preSolve turned off
+const box2dContactsOff = /* @__PURE__ */ new Map;
+
+// whether any object needs its contacts before they are solved, found before each step, so the solver's callback
+// does nothing in a game without one
+let box2dPreSolveOn = false;
+const box2dWantsPreSolve = (o)=> !o.destroyed && (o.surfaceSpeed || o.preSolve !== Box2dObject.prototype.preSolve);
+
+// a one way object lets the other pass while they touch, unless it came from the far side, the side it is passed
+// toward: the object's surface normal toward the other within 60 degrees of oneWay, which turns with the body
+function box2dOneWayPass(o, toOther)
+{
+    const way = o.oneWay.rotate(-o.body.GetAngle()).normalize();
+    return way.dot(toOther) < .5;
+}
+
+// where two bodies touch, between the points when there are two, and the normal from B toward A
+function box2dContactPoint(contact)
+{
+    const manifold = box2dQueryObject('impactManifold', 'b2WorldManifold');
+    contact.GetWorldManifold(manifold);
+    const normal = manifold.get_normal(), count = contact.GetManifold().get_pointCount();
+    let x = 0, y = 0;
+    for (let i = count; i--;)
+    {
+        const p = manifold.get_points(i);
+        x += p.get_x(), y += p.get_y();
+    }
+    return {point: vec2(x / count, y / count), normal: vec2(-normal.get_x(), -normal.get_y())};
+}
+
+// before Box2D solves a contact: the objects' preSolve and what it changed, whether it is on, and the surface
+// speeds, which the solver takes as the speed B's surface slides along A's, its tangent the normal turned a quarter
+// clockwise; a positive surface speed runs clockwise around its object, which comes to the same sum from either side
+function box2dPreSolve(contact, pointer, objectA, objectB, fixtureA, fixtureB)
+{
+    let enabled = !box2dContactsOff.has(pointer);
+    let speedA = objectA.surfaceSpeed, speedB = objectB.surfaceSpeed;
+    const hookA = objectA.preSolve !== Box2dObject.prototype.preSolve;
+    const hookB = objectB.preSolve !== Box2dObject.prototype.preSolve;
+    if (hookA || hookB)
+    {
+        // each side gets its own contact, B sees what A changed
+        const {point, normal} = box2dContactPoint(contact);
+        const friction = contact.GetFriction(), restitution = contact.GetRestitution();
+        const shared = {enabled, friction, restitution};
+        if (hookA)
+        {
+            const c = {point, normal, ...shared, surfaceSpeed: speedA};
+            objectA.preSolve(objectB, fixtureA, fixtureB, c);
+            shared.enabled = c.enabled, shared.friction = c.friction, shared.restitution = c.restitution;
+            speedA = c.surfaceSpeed;
+        }
+        if (hookB)
+        {
+            const c = {point: point.copy(), normal: normal.scale(-1), ...shared, surfaceSpeed: speedB};
+            objectB.preSolve(objectA, fixtureB, fixtureA, c);
+            shared.enabled = c.enabled, shared.friction = c.friction, shared.restitution = c.restitution;
+            speedB = c.surfaceSpeed;
+        }
+        ASSERT(isNumber(shared.friction) && isNumber(shared.restitution) && isNumber(speedA) && isNumber(speedB),
+            'preSolve: friction, restitution and surfaceSpeed must be numbers');
+        shared.friction === friction || contact.SetFriction(box2dFinite(shared.friction, friction));
+        shared.restitution === restitution || contact.SetRestitution(box2dFinite(shared.restitution, restitution));
+        enabled = !!shared.enabled;
+        enabled ? box2dContactsOff.delete(pointer) : box2dContactsOff.set(pointer, false);
+    }
+    enabled || contact.SetEnabled(false); // Box2D turns every contact on again each step
+    contact.SetTangentSpeed(box2dFinite(speedA + speedB, 0));
 }
 
 // Box2D finds fixtures by boxes it pads and stretches ahead along the velocity, so a query checks the shape's own box
@@ -138,9 +300,28 @@ let box2dPendingBusy = 0;
 function box2dWhenUnlocked(f)
 {
     box2dPending.push(f);
-    if (!box2d.world.IsLocked() && !box2dPendingBusy)
-        box2dRunPending();
+    if (box2d.world.IsLocked() || box2dPendingBusy) return;
+    box2dRunPending();
 }
+// a game's contact callback, run inside the step: an error there would pass out through Box2D's WebAssembly and leave
+// its world locked for good, so it is kept, the first one, and thrown again once the step is done
+let box2dCallbackError, box2dCallbackHolding = 0, box2dStepping = 0;
+function box2dCallback(f)
+{
+    // outside a step and a body's destroy it is called as it is; in either, Box2D is in the middle of its work
+    if (!box2d.world.IsLocked() && !box2dCallbackHolding) return f();
+    try { f(); }
+    catch (error) { box2dCallbackError ||= {error}; }
+}
+
+// the error a contact callback threw, kept until Box2D was done, thrown now and forgotten
+function box2dThrowKept()
+{
+    const kept = box2dCallbackError;
+    box2dCallbackError = undefined;
+    if (kept) throw kept.error;
+}
+
 function box2dRunPending()
 {
     ++box2dPendingBusy;
@@ -149,10 +330,10 @@ function box2dRunPending()
 }
 
 // each Box2dJoint by its native pointer, so a joint Box2D destroys along with a body can let go of its wrapper
-const box2dJoints = new Map;
+const box2dJoints = /* @__PURE__ */ new Map;
 
 // the gear joints, kept apart from the others, since every joint that goes looks through them
-const box2dGearJoints = new Set;
+const box2dGearJoints = /* @__PURE__ */ new Set;
 
 // a gear joint keeps pointers to the joints it gears and to their bodies, so it goes before either joint does
 function box2dDestroyGears(joint)
@@ -181,7 +362,7 @@ const box2dUnusedFields = {
     angleDamping: 'setAngularDamping', mass: 'setMass or the density of its shapes',
     friction: 'the friction of its shapes, given to addBox and the rest',
     restitution: 'the restitution of its shapes, given to addBox and the rest'};
-const box2dUnusedWarned = new Set, box2dUnusedStarts = new WeakMap;
+const box2dUnusedWarned = /* @__PURE__ */ new Set, box2dUnusedStarts = /* @__PURE__ */ new WeakMap;
 
 // the values of those fields as numbers, a vector as its two, then gravityScale, kept for the object
 function box2dUnusedFieldValues(o)
@@ -195,6 +376,11 @@ function box2dUnusedFieldValues(o)
     values.push(o.gravityScale);
     return values;
 }
+
+// debug builds: where Box2D or a setter last put each object, so a pos or angle the game set itself, which the next
+// step puts back, is said; and the bodies with no shape, said once each
+const box2dPlaced = /* @__PURE__ */ new WeakMap, box2dShapeWarned = /* @__PURE__ */ new WeakSet;
+const box2dPlace = (o)=> debug && box2dPlaced.set(o, [o.pos.x, o.pos.y, o.angle]);
 
 // warn once a field
 function box2dUnusedWarn(name, use)
@@ -225,6 +411,20 @@ function box2dCheckUnusedFields(o)
         changed && box2dUnusedWarn(name, box2dUnusedFields[name]);
     }
 
+    // pos and angle are Box2D's, set by it each step: one the game set is put back, setPosition and setAngle move it
+    const placed = box2dPlaced.get(o);
+    if (placed && (o.pos.x !== placed[0] || o.pos.y !== placed[1]))
+        box2dUnusedWarn('pos', 'setPosition or setTransform, it is set by Box2D each step');
+    if (placed && o.angle !== placed[2])
+        box2dUnusedWarn('angle', 'setAngle or setTransform, it is set by Box2D each step');
+
+    // a dynamic body with no shape has nothing to collide with, its size is not one, and falls through everything
+    if (!box2dShapeWarned.has(o) && o.body.GetType() === box2d.bodyTypeDynamic && !o.hasFixtures())
+    {
+        box2dShapeWarned.add(o);
+        console.warn('a Box2dObject has no shape, give it one with addBox, addCircle or addPoly, its size is not one');
+    }
+
     // the body's own scale is a call into Box2D, asked only when the field changed since it was last asked,
     // since setGravityScale sets both
     if (o.gravityScale === start[i]) return;
@@ -233,6 +433,13 @@ function box2dCheckUnusedFields(o)
 }
 
 ///////////////////////////////////////////////////////////////////////////////
+// in every build, as Box2D itself aborts on it: no fixture is made in a contact callback, make it after the step
+function box2dFixturesAllowed()
+{
+    if (box2d.world.IsLocked())
+        throw new Error('cannot create Box2D fixtures during a contact callback, make them after the step');
+}
+
 /** 
  * Box2D Object - extend with your own custom physics objects
  * - A LittleJS object with Box2D physics, dynamic by default
@@ -243,6 +450,10 @@ function box2dCheckUnusedFields(o)
  *   angleDamping, mass, friction, restitution and gravityScale; use setLinearVelocity, setAngularVelocity,
  *   setLinearDamping, setAngularDamping, setMass, the friction and restitution of its shapes and setGravityScale.
  *   A debug build warns once when one of them is set
+ * - oneWay makes it one way as in 2D, like a platform jumped up through: up, down, left or right, the way others pass
+ *   through, turning with the body; it blocks only what first touches it from its far side, and what it lets pass
+ *   gets no beginContact or endContact, though a sensor does
+ * - surfaceSpeed makes it a conveyor belt, and preSolve changes a contact before it is solved
  * @extends EngineObject
  * @memberof Box2D
  */
@@ -258,7 +469,9 @@ class Box2dObject extends EngineObject
      *  @param {number}   [renderOrder] */
     constructor(pos=vec2(), size=vec2(), tileInfo, angle=0, color, bodyType=box2d.bodyTypeDynamic, renderOrder=0)
     {
-        ASSERT(!box2d.world.IsLocked(), 'cannot create Box2D bodies during a contact callback');
+        // in every build, a release one too, or the object would be left in engineObjects with no body
+        if (box2d.world.IsLocked())
+            throw new Error('cannot create Box2D bodies during a contact callback, make it after the step');
         super(pos, size, tileInfo, angle, color, renderOrder);
 
         // create physics body, Box2D copies the def
@@ -267,7 +480,8 @@ class Box2dObject extends EngineObject
         bodyDef.set_position(box2dTemp(pos));
         bodyDef.set_angle(-angle);
         
-        /** @property {Object} - The Box2d body, undefined once it is destroyed */
+        /** @property {b2Body} - The Box2d body, undefined once it is destroyed
+         *  @type {b2Body} */
         this.body = box2d.world.CreateBody(bodyDef);
         box2d.instance.destroy(bodyDef);
         /** @property {Color} - Line color used for default box2d drawing */
@@ -281,17 +495,24 @@ class Box2dObject extends EngineObject
          *  @type {Array<Array<Vector2>>} */
         this.edgeLoops = [];
         // the fixtures of the edge lists and loops, by pointer, each to the points it is drawn with
+        /** @type {Map<number, Array<Vector2>>} */
         this.edgeListFixtures = new Map;
+        /** @property {number} - How fast its surface moves, clockwise around it, in world units per second, like a
+         *  conveyor belt: what touches it is carried along by friction, to the right across its top when positive;
+         *  set it with setSurfaceSpeed, which wakes what rests on it */
+        this.surfaceSpeed = 0;
 
         this.body.object = this; // link body to this object
         box2d.objects.push(this); // keep track of all box2d objects
 
         // a debug build notes the engine physics fields Box2D does not read, to warn when one is set
         debug && box2dUnusedStarts.set(this, box2dUnusedFieldValues(this));
+        box2dPlace(this);
     }
 
     /** Destroy this object and its physics body
-     *  @param {boolean} [immediate] - Remove it now, as EngineObject.destroy does, children included */
+     *  @param {boolean} [immediate] - true removes attached effects like particle emitters at once, false lets
+     *  them finish first, as EngineObject.destroy does, children included */
     destroy(immediate=false)
     {
         if (this.destroyed) return;
@@ -306,12 +527,22 @@ class Box2dObject extends EngineObject
         const body = this.body;
         box2dWhenUnlocked(()=>
         {
-            if (this.body !== body) return; // destroyed already
-            box2d.world.DestroyBody(body);
-            body.object = undefined;
-            this.body = undefined;
+            if (!body || this.body !== body) return; // destroyed already
+            // the endContact it calls runs inside Box2D: an error there is kept, and the body lets go of this
+            // whatever happens, or it would stay in the world, a wall nothing can destroy
+            ++box2dCallbackHolding;
+            try { box2d.world.DestroyBody(body); }
+            finally
+            {
+                --box2dCallbackHolding;
+                body.object = undefined;
+                this.body = undefined;
+            }
         });
         super.destroy(immediate);
+        // outside a step, an error the body's endContact threw as it went, kept so Box2D could finish, comes out now
+        // the object is destroyed
+        box2dStepping || box2dThrowKept();
     }
 
     /** Box2d objects updated with Box2d world step */
@@ -350,7 +581,7 @@ class Box2dObject extends EngineObject
      *  @param {Color}   [lineColor]
      *  @param {number}  [lineWidth]
      *  @param {boolean} [useWebGL=glEnable]
-     *  @param {CanvasRenderingContext2D} [context] */
+     *  @param {CanvasRenderingContext2D|OffscreenCanvasRenderingContext2D} [context] */
     drawFixtures(color=WHITE, lineColor=BLACK, lineWidth=.1, useWebGL, context)
     {
         // draw each fixture, but the edges of an edge list or loop, which draw below as one line
@@ -371,41 +602,66 @@ class Box2dObject extends EngineObject
     ///////////////////////////////////////////////////////////////////////////////
     // physics contact callbacks
 
-    /** Called when a contact begins, while the world steps: a destroy or a setter waits until the step is done,
-     *  and creating objects, fixtures or joints must wait until after the step
+    /** Called when a contact begins, while the world steps: a destroy, and a setter that moves a body or changes
+     *  its type or mass, waits until the step is done, and creating objects, fixtures or joints must wait until after
+     *  the step
      *  - The fixtures say which shapes touched, the same objects addBox and the others returned, so a small sensor
      *    under a player's feet can tell standing on the ground from touching a wall
-     *  - impactSpeed is how hard they hit: how fast they were closing along the contact normal, spin included,
-     *    in world units per second, measured before the solver pushed them apart; 0 for a sensor
+     *  - impactSpeed is how fast they were closing along the contact normal, spin included, in world units per
+     *    second, measured before the solver pushed them apart; 0 for a sensor
+     *  - contact has where they touched, the normal toward this object and the impulse of the hit, which counts
+     *    their mass and how it is spread: a stick heavy at its ends hits harder than one heavy in the middle,
+     *    spinning at the same speed
      *  @param {Box2dObject} otherObject
-     *  @param {Object} [fixture] - This object's fixture that touched
-     *  @param {Object} [otherFixture] - The other object's fixture that touched
-     *  @param {number} [impactSpeed] - How fast they were closing as they touched */
-    beginContact(otherObject, fixture, otherFixture, impactSpeed) {}
+     *  @param {b2Fixture} [fixture] - This object's fixture that touched
+     *  @param {b2Fixture} [otherFixture] - The other object's fixture that touched
+     *  @param {number} [impactSpeed] - How fast they were closing as they touched
+     *  @param {Box2dContact} [contact] - Where they touched and how hard they hit */
+    beginContact(otherObject, fixture, otherFixture, impactSpeed, contact) {}
 
-    /** Called when a contact ends, while the world steps or a body is destroyed: a destroy or a setter waits
-     *  until the step is done, and creating objects, fixtures or joints must wait until after the step
+    /** Called when a contact ends, while the world steps or a body is destroyed: a destroy, and a setter that
+     *  moves a body or changes its type or mass, waits until the step is done, and creating objects, fixtures or
+     *  joints must wait until after the step
      *  @param {Box2dObject} otherObject
-     *  @param {Object} [fixture] - This object's fixture that touched
-     *  @param {Object} [otherFixture] - The other object's fixture that touched */
+     *  @param {b2Fixture} [fixture] - This object's fixture that touched
+     *  @param {b2Fixture} [otherFixture] - The other object's fixture that touched */
     endContact(otherObject, fixture, otherFixture) {}
+
+    /** Called before Box2D solves a contact, each step while they touch, for an object that overrides it, while the
+     *  world steps as beginContact is; change the contact to change how they collide
+     *  - enabled false lets them pass through each other until they stop touching, like a platform dropped through
+     *  - friction and restitution are kept while they touch, surfaceSpeed is for this step, like a patch of a belt
+     *  - A sleeping body's contacts are not solved, so wake it with setAwake for this to be called, as for a player
+     *    standing still on a platform it drops through
+     *  @param {Box2dObject} otherObject
+     *  @param {b2Fixture} [fixture] - This object's fixture that touches
+     *  @param {b2Fixture} [otherFixture] - The other object's fixture that touches
+     *  @param {Box2dPreSolveContact} [contact] - Where they touch and how they collide
+     *  @example
+     *  // drop down through a one way platform
+     *  player.preSolve = (other, fixture, otherFixture, contact)=>
+     *  {
+     *      if (other.oneWay && keyIsDown('ArrowDown'))
+     *          contact.enabled = false;
+     *  } */
+    preSolve(otherObject, fixture, otherFixture, contact) {}
 
     ///////////////////////////////////////////////////////////////////////////////
     // physics fixtures and shapes
 
     /** Add a shape fixture to the body
-     *  @param {Object} shape
+     *  @param {b2Shape} shape
      *  @param {number}  [density]
      *  @param {number}  [friction]
      *  @param {number}  [restitution]
      *  @param {boolean} [isSensor]
-     *  @return {Object} - The fixture made, Box2D's own */
+     *  @return {b2Fixture} - The fixture made, Box2D's own */
     addShape(shape, density=1, friction=.2, restitution=0, isSensor=false)
     {
         ASSERT(isNumber(density), 'density must be a number');
         ASSERT(isNumber(friction), 'friction must be a number');
         ASSERT(isNumber(restitution), 'restitution must be a number');
-        ASSERT(!box2d.world.IsLocked(), 'cannot create Box2D fixtures during a contact callback');
+        box2dFixturesAllowed();
 
         // Box2D copies the def and the shape
         const fd = new box2d.instance.b2FixtureDef();
@@ -429,7 +685,7 @@ class Box2dObject extends EngineObject
      *  @param {number}  [friction]
      *  @param {number}  [restitution]
      *  @param {boolean} [isSensor]
-     *  @return {Object|undefined} - The fixture made, Box2D's own, undefined for a shape too small to make */
+     *  @return {b2Fixture|undefined} - The fixture made, Box2D's own, undefined for a shape too small to make */
     addBox(size=vec2(1), offset=vec2(), angle=0, density, friction, restitution, isSensor)
     {
         ASSERT(isVector2(size), 'size must be a Vector2');
@@ -440,6 +696,8 @@ class Box2dObject extends EngineObject
         // Box2D stops for good on a box with almost no area, like addPoly no fixture is made from one
         ASSERT(size.x * size.y > 1e-6 && isFinite(size.x * size.y), 'box is too small or too big for Box2D');
         if (!(size.x * size.y > 1e-6) || !isFinite(size.x * size.y)) return;
+
+        box2dFixturesAllowed(); // before the shape is made, so a refused one leaves none in the heap
 
         const shape = new box2d.instance.b2PolygonShape();
         shape.SetAsBox(size.x/2, size.y/2, box2dTemp(offset), -angle);
@@ -455,7 +713,7 @@ class Box2dObject extends EngineObject
      *  @param {number}  [friction]
      *  @param {number}  [restitution]
      *  @param {boolean} [isSensor]
-     *  @return {Object|undefined} - The fixture made, Box2D's own, undefined for a shape too small to make */
+     *  @return {b2Fixture|undefined} - The fixture made, Box2D's own, undefined for a shape too small to make */
     addPoly(points, density, friction, restitution, isSensor)
     {
         ASSERT(isArray(points), 'points must be an array');
@@ -474,6 +732,7 @@ class Box2dObject extends EngineObject
             ASSERT(area >= 1e-6, 'Box2D polygons need 3 to 8 points, not all in a line');
             if (!(area >= 1e-6)) return;
 
+            box2dFixturesAllowed(); // before the buffer and the shape are made, so a refused one leaves nothing
             const buffer = box2d.instance._malloc(points.length * 8);
             for (let i=0, offset=0; i<points.length; ++i)
             {
@@ -503,7 +762,7 @@ class Box2dObject extends EngineObject
      *  @param {number}  [friction]
      *  @param {number}  [restitution]
      *  @param {boolean} [isSensor]
-     *  @return {Object|undefined} - The fixture made, Box2D's own, undefined for a shape too small to make */
+     *  @return {b2Fixture|undefined} - The fixture made, Box2D's own, undefined for a shape too small to make */
     addRegularPoly(diameter=1, sides=8, density, friction, restitution, isSensor)
     {
         ASSERT(isNumber(diameter) && diameter>0, 'diameter must be a positive number');
@@ -524,7 +783,7 @@ class Box2dObject extends EngineObject
      *  @param {number}  [friction]
      *  @param {number}  [restitution]
      *  @param {boolean} [isSensor]
-     *  @return {Object|undefined} - The fixture made, Box2D's own, undefined for a shape too small to make */
+     *  @return {b2Fixture|undefined} - The fixture made, Box2D's own, undefined for a shape too small to make */
     addRandomPoly(diameter=1, density, friction, restitution, isSensor)
     {
         ASSERT(isNumber(diameter) && diameter>0, 'diameter must be a positive number');
@@ -544,12 +803,14 @@ class Box2dObject extends EngineObject
      *  @param {number}  [friction]
      *  @param {number}  [restitution]
      *  @param {boolean} [isSensor]
-     *  @return {Object|undefined} - The fixture made, Box2D's own, undefined for a circle too big to make */
+     *  @return {b2Fixture|undefined} - The fixture made, Box2D's own, undefined for a circle too big to make */
     addCircle(diameter=1, offset=vec2(), density, friction, restitution, isSensor)
     {
         ASSERT(isNumber(diameter) && diameter>0 && isFinite(diameter), 'diameter must be a positive number');
         ASSERT(isVector2(offset), 'offset must be a Vector2');
         if (!isFinite(diameter)) return; // Box2D stops for good on it, no fixture is made
+
+        box2dFixturesAllowed(); // before the shape is made, so a refused one leaves none in the heap
 
         const shape = new box2d.instance.b2CircleShape();
         shape.set_m_p(box2dTemp(offset));
@@ -566,11 +827,13 @@ class Box2dObject extends EngineObject
      *  @param {number}  [friction]
      *  @param {number}  [restitution]
      *  @param {boolean} [isSensor]
-     *  @return {Object} - The fixture made, Box2D's own */
+     *  @return {b2Fixture} - The fixture made, Box2D's own */
     addEdge(point1, point2, density, friction, restitution, isSensor)
     {
         ASSERT(isVector2(point1), 'point1 must be a Vector2');
         ASSERT(isVector2(point2), 'point2 must be a Vector2');
+
+        box2dFixturesAllowed(); // before the shape is made, so a refused one leaves none in the heap
 
         const shape = new box2d.instance.b2EdgeShape();
         shape.Set(box2dTemp(point1), box2dTemp(point2, 1));
@@ -585,7 +848,7 @@ class Box2dObject extends EngineObject
      *  @param {number}  [friction]
      *  @param {number}  [restitution]
      *  @param {boolean} [isSensor]
-     *  @return {Array<Object>} - The fixtures made, Box2D's own */
+     *  @return {Array<b2Fixture>} - The fixtures made, Box2D's own */
     addEdgeList(points, density, friction, restitution, isSensor)
     {
         ASSERT(isArray(points), 'points must be an array');
@@ -595,6 +858,7 @@ class Box2dObject extends EngineObject
         for (let i=0; i<points.length-1; ++i)
         {
             // the ghost vertices, where there is a neighbor, make the edges one smooth surface
+            box2dFixturesAllowed(); // before the shape is made, so a refused one leaves none in the heap
             const shape = new box2d.instance.b2EdgeShape();
             points[i-1] && shape.set_m_vertex0(box2dTemp(points[i-1]));
             points[i+0] && shape.set_m_vertex1(box2dTemp(points[i+0]));
@@ -619,7 +883,7 @@ class Box2dObject extends EngineObject
      *  @param {number}  [friction]
      *  @param {number}  [restitution]
      *  @param {boolean} [isSensor]
-     *  @return {Array<Object>} - The fixtures made, Box2D's own */
+     *  @return {Array<b2Fixture>} - The fixtures made, Box2D's own */
     addEdgeLoop(points, density, friction, restitution, isSensor)
     {
         ASSERT(isArray(points), 'points must be an array');
@@ -629,6 +893,7 @@ class Box2dObject extends EngineObject
         const getPoint = i=> points[mod(i,points.length)];
         for (let i=0; i<points.length; ++i)
         {
+            box2dFixturesAllowed(); // before the shape is made, so a refused one leaves none in the heap
             const shape = new box2d.instance.b2EdgeShape();
             shape.set_m_vertex0(box2dTemp(getPoint(i-1)));
             shape.set_m_vertex1(box2dTemp(getPoint(i+0)));
@@ -647,7 +912,7 @@ class Box2dObject extends EngineObject
     }
 
     /** Destroy a fixture from the body, from a contact callback once the step is done
-     *  @param {Object} fixture */
+     *  @param {b2Fixture} fixture */
     destroyFixture(fixture)
     {
         const pointer = box2d.instance.getPointer(fixture);
@@ -735,11 +1000,15 @@ class Box2dObject extends EngineObject
 
     /** Sets the position and angle, from a contact callback the body moves once the step is done
      *  @param {Vector2} pos
-     *  @param {number} angle */
+     *  @param {number} [angle] - Left out, the angle it has when the move happens, as setPosition keeps */
     setTransform(pos, angle)
     {
+        if (angle === undefined)
+            return this.setPosition(pos);
+        ASSERT(isVector2(pos) && isNumber(angle), 'setTransform takes a vec2 and an angle', pos, angle);
         this.pos.set(pos.x, pos.y); // its own pos kept, as an EngineObject's is
         this.angle = angle;
+        box2dPlace(this);
         // box2d uses reverse angle
         const x = pos.x, y = pos.y;
         box2dWhenUnlocked(()=>
@@ -755,6 +1024,7 @@ class Box2dObject extends EngineObject
     setPosition(pos)
     {
         this.pos.set(pos.x, pos.y); // its own pos kept, as an EngineObject's is
+        box2dPlace(this);
         const x = pos.x, y = pos.y;
         box2dWhenUnlocked(()=>
         {
@@ -769,6 +1039,7 @@ class Box2dObject extends EngineObject
     setAngle(angle)
     {
         this.angle = angle;
+        box2dPlace(this);
         box2dWhenUnlocked(()=>
         {
             if (!this.body) return;
@@ -805,6 +1076,15 @@ class Box2dObject extends EngineObject
     {
         this.body.SetGravityScale(this.gravityScale = scale);
         this.body.SetAwake(true); // a sleeping body would not feel it
+    }
+
+    /** Sets how fast its surface moves, clockwise around it, like a conveyor belt, see surfaceSpeed
+     *  @param {number} speed - World units per second */
+    setSurfaceSpeed(speed)
+    {
+        ASSERT(isNumber(speed), 'setSurfaceSpeed: speed must be a number', speed);
+        this.surfaceSpeed = speed;
+        box2dWakeWithContacts(this.body); // what sleeps on it would not move
     }
 
     /** Should be like a bullet for continuous collision detection?
@@ -982,7 +1262,7 @@ class Box2dObject extends EngineObject
     hasFixtures() { return !box2d.isNull(this.body.GetFixtureList()); }
 
     /** Get list of fixtures for this object
-     *  @return {Array<Object>} */
+     *  @return {Array<b2Fixture>} */
     getFixtureList()
     {
         const fixtures = [];
@@ -1000,7 +1280,7 @@ class Box2dObject extends EngineObject
     
     /** Get list of joints for this object, the Box2dJoint for each one made through LittleJS,
      *  and the Box2D joint, cast to its type, for any made on the world directly
-     *  @return {Array<Box2dJoint|Object>} */
+     *  @return {Array<Box2dJoint|b2Joint>} */
     getJointList()
     {
         // the body keeps a list of edges, each holding a joint and the next edge
@@ -1065,6 +1345,7 @@ class Box2dKinematicObject extends Box2dObject
  * Box2d Tile Layer
  * - adds Box2d support to tile layers
  * - creates static box2d fixtures for solid tiles, call buildCollision to rebuild them after the tiles change
+ * - every cell with collision is a box solid from all sides, a one way tile (setOneWay) included
  * @extends Box2dStaticObject
  * @memberof Box2D
  */
@@ -1091,10 +1372,15 @@ class Box2dTileLayer extends Box2dStaticObject
     }
     
     /** Create box2d collision fixtures for solid tiles
+    *  - Called from a contact callback, a tile that breaks when hit, it is done once the step is done, as Box2D
+    *    makes no fixtures inside its step
     *  @param {number} [friction]
     *  @param {number} [restitution] */
     buildCollision(friction=.2, restitution=0)
     {
+        if (box2d.world.IsLocked())
+            return void box2dWhenUnlocked(()=> this.destroyed || this.buildCollision(friction, restitution));
+
         // destroy all fixtures and create new ones
         this.destroyAllFixtures();
 
@@ -1154,7 +1440,7 @@ class Box2dTileLayer extends Box2dStaticObject
 class Box2dRaycastResult
 {
     /** Create a raycast result
-     *  @param {Object}  fixture
+     *  @param {b2Fixture} fixture
      *  @param {Vector2} point
      *  @param {Vector2} normal
      *  @param {number}  fraction */
@@ -1163,7 +1449,8 @@ class Box2dRaycastResult
         /** @property {Box2dObject} - The box2d object
          *  @type {Box2dObject} */
         this.object   = fixture.GetBody().object;
-        /** @property {Object} - The fixture that was hit */
+        /** @property {b2Fixture} - The fixture that was hit
+         *  @type {b2Fixture} */
         this.fixture  = fixture;
         /** @property {Vector2} - The hit point */
         this.point    = point;
@@ -1173,6 +1460,11 @@ class Box2dRaycastResult
         this.fraction = fraction;
     }
 }
+
+// if either object of a joint to be made is destroyed, and a joint def with no bodies, which Box2dJoint makes a
+// destroyed joint, as it would be had the object gone after; a debug build asserts there
+const box2dJointGone = (objectA, objectB)=> !objectA.body || !objectB.body;
+const box2dJointGoneDef = ()=> new box2d.instance.b2DistanceJointDef();
 
 ///////////////////////////////////////////////////////////////////////////////
 /** 
@@ -1185,17 +1477,23 @@ class Box2dRaycastResult
 class Box2dJoint
 {
     /** Create a box2d joint, the base class is not intended to be used directly
-     *  @param {Object} jointDef - Freed once the joint is made, Box2D copies it */
+     *  @param {b2JointDef} jointDef - Freed once the joint is made, Box2D copies it */
     constructor(jointDef)
     {
-        ASSERT(!box2d.world.IsLocked(), 'cannot create Box2D joints during a contact callback');
+        // in every build, as Box2D itself aborts on it, with the def freed
+        if (box2d.world.IsLocked())
+        {
+            box2d.instance.destroy(jointDef);
+            throw new Error('cannot create Box2D joints during a contact callback, make them after the step');
+        }
         const bodyA = jointDef.get_bodyA(), bodyB = jointDef.get_bodyB();
         const bothLive = !box2d.isNull(bodyA) && !box2d.isNull(bodyB);
         ASSERT(bothLive, 'a joint needs two objects that are not destroyed');
         const twoObjects = !bothLive || box2d.instance.getPointer(bodyA) !== box2d.instance.getPointer(bodyB);
         ASSERT(twoObjects, 'a joint needs two different objects');
 
-        /** @property {Object} - The Box2d joint, 0 once it is destroyed, as it is when either object is */
+        /** @property {b2Joint} - The Box2d joint, 0 once it is destroyed, as it is when either object is
+         *  @type {b2Joint} */
         this.box2dJoint = 0;
         if (!bothLive || !twoObjects)
         {
@@ -1284,6 +1582,7 @@ class Box2dTargetJoint extends Box2dJoint
      *  @param {Vector2} worldPos */
     constructor(object, fixedObject, worldPos)
     {
+        if (box2dJointGone(object, fixedObject)) { super(box2dJointGoneDef()); return; } // made destroyed
         ASSERT(object.getBodyType() === box2d.bodyTypeDynamic, 'a target joint needs a dynamic object');
         object.setAwake();
         const jointDef = new box2d.instance.b2MouseJointDef();
@@ -1337,6 +1636,7 @@ class Box2dDistanceJoint extends Box2dJoint
      *  @param {boolean} [collide] */
     constructor(objectA, objectB, anchorA, anchorB, collide=false)
     {
+        if (box2dJointGone(objectA, objectB)) { super(box2dJointGoneDef()); return; } // made destroyed
         anchorA ||= box2d.vec2From(objectA.body.GetPosition());
         anchorB ||= box2d.vec2From(objectB.body.GetPosition());
         const localAnchorA = objectA.worldToLocal(anchorA);
@@ -1402,6 +1702,7 @@ class Box2dRopeJoint extends Box2dJoint
      *  @param {boolean} [collide] */
     constructor(objectA, objectB, anchorA, anchorB, extraLength=0, collide=false)
     {
+        if (box2dJointGone(objectA, objectB)) { super(box2dJointGoneDef()); return; } // made destroyed
         anchorA ||= box2d.vec2From(objectA.body.GetPosition());
         anchorB ||= box2d.vec2From(objectB.body.GetPosition());
         const localAnchorA = objectA.worldToLocal(anchorA);
@@ -1453,6 +1754,7 @@ class Box2dRevoluteJoint extends Box2dJoint
      *  @param {boolean} [collide] */
     constructor(objectA, objectB, anchor, collide=false)
     {
+        if (box2dJointGone(objectA, objectB)) { super(box2dJointGoneDef()); return; } // made destroyed
         anchor ||= box2d.vec2From(objectB.body.GetPosition());
         const localAnchorA = objectA.worldToLocal(anchor);
         const localAnchorB = objectB.worldToLocal(anchor);
@@ -1600,15 +1902,21 @@ class Box2dGearJoint extends Box2dJoint
             'a gear joint joins objectB of joint1 and objectB of joint2, pass those');
         const ratioSign = (joint1 instanceof Box2dRevoluteJoint) === (joint2 instanceof Box2dRevoluteJoint) ? 1 : -1;
         const jointDef = new box2d.instance.b2GearJointDef();
-        jointDef.set_bodyA(objectA.body);
-        jointDef.set_bodyB(objectB.body);
-        jointDef.set_joint1(joint1.box2dJoint);
-        jointDef.set_joint2(joint2.box2dJoint);
-        jointDef.set_ratio(ratio * ratioSign);
-        super(jointDef);
+        if (!box2dJointGone(objectA, objectB) && joint1.box2dJoint && joint2.box2dJoint)
+        {
+            jointDef.set_bodyA(objectA.body);
+            jointDef.set_bodyB(objectB.body);
+            jointDef.set_joint1(joint1.box2dJoint);
+            jointDef.set_joint2(joint2.box2dJoint);
+            jointDef.set_ratio(ratio * ratioSign);
+        }
+        super(jointDef); // with no bodies, when an object or a joint is gone, it is made destroyed
 
+        /** @property {Box2dJoint} - The first joint geared, a revolute or prismatic joint */
         this.joint1 = joint1;
+        /** @property {Box2dJoint} - The second joint geared, a revolute or prismatic joint */
         this.joint2 = joint2;
+        // -1 when one joint turns and the other slides, since angles turn the other way to Box2D's
         this.ratioSign = ratioSign;
         box2dGearJoints.add(this);
     }
@@ -1650,6 +1958,7 @@ class Box2dPrismaticJoint extends Box2dJoint
      *  @param {boolean} [collide] */
     constructor(objectA, objectB, anchor, worldAxis=vec2(0,1), collide=false)
     {
+        if (box2dJointGone(objectA, objectB)) { super(box2dJointGoneDef()); return; } // made destroyed
         anchor ||= box2d.vec2From(objectB.body.GetPosition());
         const localAnchorA = objectA.worldToLocal(anchor);
         const localAnchorB = objectB.worldToLocal(anchor);
@@ -1765,6 +2074,7 @@ class Box2dWheelJoint extends Box2dJoint
      *  @param {boolean} [collide] */
     constructor(objectA, objectB, anchor, worldAxis=vec2(0,1), collide=false)
     {
+        if (box2dJointGone(objectA, objectB)) { super(box2dJointGoneDef()); return; } // made destroyed
         anchor ||= box2d.vec2From(objectB.body.GetPosition());
         const localAnchorA = objectA.worldToLocal(anchor);
         const localAnchorB = objectB.worldToLocal(anchor);
@@ -1862,6 +2172,8 @@ class Box2dWeldJoint extends Box2dJoint
      *  @param {boolean} [collide] */
     constructor(objectA, objectB, anchor, collide=false)
     {
+        if (box2dJointGone(objectA, objectB)) // made destroyed
+            { super(box2dJointGoneDef()); this.referenceAngle = 0; return; }
         anchor ||= box2d.vec2From(objectB.body.GetPosition());
         const localAnchorA = objectA.worldToLocal(anchor);
         const localAnchorB = objectB.worldToLocal(anchor);
@@ -1925,6 +2237,7 @@ class Box2dFrictionJoint extends Box2dJoint
      *  @param {boolean} [collide] */
     constructor(objectA, objectB, anchor, collide=false)
     {
+        if (box2dJointGone(objectA, objectB)) { super(box2dJointGoneDef()); return; } // made destroyed
         anchor ||= box2d.vec2From(objectB.body.GetPosition());
         const localAnchorA = objectA.worldToLocal(anchor);
         const localAnchorB = objectB.worldToLocal(anchor);
@@ -1984,6 +2297,7 @@ class Box2dPulleyJoint extends Box2dJoint
      *  @param {boolean} [collide] */
     constructor(objectA, objectB, groundAnchorA, groundAnchorB, anchorA, anchorB, ratio=1, collide=false)
     {
+        if (box2dJointGone(objectA, objectB)) { super(box2dJointGoneDef()); return; } // made destroyed
         anchorA ||= box2d.vec2From(objectA.body.GetPosition());
         anchorB ||= box2d.vec2From(objectB.body.GetPosition());
         const localAnchorA = objectA.worldToLocal(anchorA);
@@ -2047,6 +2361,7 @@ class Box2dMotorJoint extends Box2dJoint
      *  @param {Box2dObject} objectB */
     constructor(objectA, objectB)
     {
+        if (box2dJointGone(objectA, objectB)) { super(box2dJointGoneDef()); return; } // made destroyed
         const linearOffset = objectA.worldToLocal(box2d.vec2From(objectB.body.GetPosition()));
         const angularOffset = objectB.body.GetAngle() - objectA.body.GetAngle();
         const jointDef = new box2d.instance.b2MotorJointDef();
@@ -2107,15 +2422,17 @@ class Box2dMotorJoint extends Box2dJoint
 class Box2dPlugin
 {
     /** Create the global Box2D plugin object, box2dInit does this
-     *  @param {Object} instance */
+     *  @param {Box2dModule} instance */
     constructor(instance)
     {
         ASSERT(!box2d, 'Box2D already initialized');
         box2d = this;
 
-        /** @property {Object} - The Box2d instance */
+        /** @property {Box2dModule} - The Box2d instance
+         *  @type {Box2dModule} */
         this.instance = instance;
-        /** @property {Object} - The Box2d world */
+        /** @property {b2World} - The Box2d world
+         *  @type {b2World} */
         this.world = new box2d.instance.b2World();
         /** @property {Array<Box2dObject>} - List of all Box2d objects, a destroyed one stays until the next step
          *  with its body undefined
@@ -2163,22 +2480,53 @@ class Box2dPlugin
             const objectB  = fixtureB.GetBody().object;
             // raw user-created b2Bodies may have no .object — skip those
             if (!objectA || !objectB) return;
-            const impactSpeed = box2dImpactSpeed(contact);
-            objectA.beginContact(objectB, fixtureA, fixtureB, impactSpeed);
-            objectB.beginContact(objectA, fixtureB, fixtureA, impactSpeed);
+            // each side gets its own contact, its normal toward itself, made before either is called
+            const {speed, point, normal, impulse} = box2dContactInfo(contact);
+
+            // what a one way object lets pass goes through it until they stop touching, with no callbacks, as in 2D;
+            // a sensor has no normal and is told of it
+            if (normal && (objectA.oneWay && box2dOneWayPass(objectA, normal.scale(-1)) ||
+                objectB.oneWay && box2dOneWayPass(objectB, normal)))
+            {
+                box2dContactsOff.set(contactPtr, true);
+                return;
+            }
+
+            const contactA = {point, normal, impulse};
+            const contactB = {point: point?.copy(), normal: normal?.scale(-1), impulse};
+            box2dCallback(()=> objectA.beginContact(objectB, fixtureA, fixtureB, speed, contactA));
+            box2dCallback(()=> objectB.beginContact(objectA, fixtureB, fixtureA, speed, contactB));
         }
         listener.EndContact = function(contactPtr)
         {
+            // a contact a one way object let pass was never begun for the objects
+            const passed = box2dContactsOff.get(contactPtr);
+            box2dContactsOff.delete(contactPtr);
+            if (passed) return;
+
             const contact  = box2d.instance.wrapPointer(contactPtr, box2d.instance.b2Contact);
             const fixtureA = contact.GetFixtureA();
             const fixtureB = contact.GetFixtureB();
             const objectA  = fixtureA.GetBody().object;
             const objectB  = fixtureB.GetBody().object;
             if (!objectA || !objectB) return;
-            objectA.endContact(objectB, fixtureA, fixtureB);
-            objectB.endContact(objectA, fixtureB, fixtureA);
+            box2dCallback(()=> objectA.endContact(objectB, fixtureA, fixtureB));
+            box2dCallback(()=> objectB.endContact(objectA, fixtureB, fixtureA));
         };
-        listener.PreSolve  = function() {};
+        listener.PreSolve = function(contactPtr)
+        {
+            const off = box2dContactsOff.get(contactPtr);
+            if (!box2dPreSolveOn && off === undefined) return;
+            const contact = box2d.instance.wrapPointer(contactPtr, box2d.instance.b2Contact);
+            if (off) // a one way object passing it
+                return contact.SetEnabled(false);
+            const fixtureA = contact.GetFixtureA();
+            const fixtureB = contact.GetFixtureB();
+            const objectA  = fixtureA.GetBody().object;
+            const objectB  = fixtureB.GetBody().object;
+            if (!objectA || !objectB) return;
+            box2dCallback(()=> box2dPreSolve(contact, contactPtr, objectA, objectB, fixtureA, fixtureB));
+        };
         listener.PostSolve = function() {};
         box2d.world.SetContactListener(listener);
     }
@@ -2195,16 +2543,36 @@ class Box2dPlugin
             for (let b = box2d.world.GetBodyList(); !box2d.isNull(b); b = b.GetNext())
                 b.SetAwake(true);
         }
-        for (let i=frames; i--;)
+        box2dPreSolveOn = this.objects.some(box2dWantsPreSolve);
+        ++box2dStepping;
+        let done = false;
+        try
         {
-            box2d.world.Step(timeDelta, this.velocityIterations, this.positionIterations);
-
-            // what a contact callback destroyed or changed, now the world can take it
+            // what waited behind a queued change that threw goes first, or a body destroyed then collides once more;
+            // a callback error it raises skips this frame's steps, as one raised by a step skips the rest, since it
+            // only follows an error of the game's, thrown after
             box2dRunPending();
+            for (let i=frames; i-- && !box2dCallbackError;)
+            {
+                box2d.world.Step(timeDelta, this.velocityIterations, this.positionIterations);
+
+                // what a contact callback destroyed or changed, now the world can take it, a scene set from one too
+                box2dRunPending();
+            }
+            done = true;
+        }
+        finally
+        {
+            --box2dStepping;
+            // a queued change that threw goes out as the error, and a kept one goes with it, not into the next step
+            done || (box2dCallbackError = undefined);
+            // remove destroyed objects, once for all of them
+            this.objects = this.objects.filter(o=>!o.destroyed);
         }
 
-        // remove destroyed objects, once for all of them
-        this.objects = this.objects.filter(o=>!o.destroyed);
+        // a contact callback's error, thrown now the world is unlocked, so the physics goes on after it; an error
+        // of a queued change thrown above goes first, and a kept one does not wait for the next step
+        box2dThrowKept();
     }
 
     ///////////////////////////////////////////////////////////////////////////////
@@ -2393,14 +2761,14 @@ class Box2dPlugin
     // drawing
 
     /** draws a fixture
-     *  @param {Object} fixture
+     *  @param {b2Fixture} fixture
      *  @param {Vector2} pos
      *  @param {number} angle
      *  @param {Color} [color]
      *  @param {Color} [lineColor]
      *  @param {number} [lineWidth]
      *  @param {boolean} [useWebGL=glEnable]
-     *  @param {CanvasRenderingContext2D} [context] */
+     *  @param {CanvasRenderingContext2D|OffscreenCanvasRenderingContext2D} [context] */
     drawFixture(fixture, pos, angle, color=WHITE, lineColor=BLACK, lineWidth=.1, useWebGL, context)
     {
         const shape = box2d.castShapeObject(fixture.GetShape());
@@ -2434,7 +2802,7 @@ class Box2dPlugin
     // helper functions
 
     /** converts a box2d vec2 to a Vector2
-     *  @param {Object} v
+     *  @param {b2Vec2} v
      *  @return {Vector2} */
     vec2From(v)
     {
@@ -2443,7 +2811,7 @@ class Box2dPlugin
     }
 
     /** converts a box2d vec2 pointer to a Vector2
-     *  @param {Object} vp
+     *  @param {number} vp
      *  @return {Vector2} */
     vec2FromPointer(vp)
     {
@@ -2454,7 +2822,7 @@ class Box2dPlugin
     /** converts a Vector2 to a new box2d vec2, which stays until destroyed with box2d.instance.destroy;
      *  the plugin itself passes Box2D reused ones, since Box2D copies every vector it is given
      *  @param {Vector2} v
-     *  @return {Object} - A Box2D vector, its b2Vec2 */
+     *  @return {b2Vec2} - A Box2D vector */
     vec2dTo(v)
     {
         ASSERT(isVector2(v), 'vec2dTo: expected a vec2', v);
@@ -2467,8 +2835,8 @@ class Box2dPlugin
     isNull(o) { return !box2d.instance.getPointer(o); }
 
     /** casts a box2d object to a shape type
-     *  @param {Object} o
-     *  @return {Object} - The shape as its own Box2D type */
+     *  @param {b2Shape} o
+     *  @return {b2Shape} - The shape as its own Box2D type */
     castShapeObject(o)
     {
         switch (o.GetType())
@@ -2487,8 +2855,8 @@ class Box2dPlugin
     }
 
     /** casts a box2d object to a joint type
-     *  @param {Object} o
-     *  @return {Object} - The joint as its own Box2D type */
+     *  @param {b2Joint} o
+     *  @return {b2Joint} - The joint as its own Box2D type */
     castJointObject(o)
     {
         switch (o.GetType())
@@ -2522,6 +2890,9 @@ class Box2dPlugin
 }
 
 ///////////////////////////////////////////////////////////////////////////////
+/** @type {Promise<Box2dPlugin>|undefined} */
+let box2dInitLoad; // the load box2dInit started, which a second call waits for
+
 /** Box2d Init - Call with await to init box2d
  *  @example
  *  await box2dInit();
@@ -2529,18 +2900,48 @@ class Box2dPlugin
  *  @memberof Box2D */
 async function box2dInit()
 {
-    // load box2d
-    // @ts-ignore - Box2D is the global that box2d.wasm.js defines
-    new Box2dPlugin(await Box2D());
-    setupDebugDraw();
-    engineAddPlugin(box2dUpdate, box2dRender);
-    return box2d;
+    // called again in a release build, as in a scene's enter, it is the world there is, and a call while the first
+    // still loads waits for the same one: its hooks are added once
+    ASSERT(!box2d, 'Box2D already initialized');
+    if (box2d) return box2d;
+    return box2dInitLoad ||= (async ()=>
+    {
+        // a wasm that can not load aborts and Box2D's own promise never settles, so its abort rejects the load with
+        // the file named, as loadFetch names a file, and the usual cause when the page was opened from a file on disk
+        const module = await new Promise((resolve, reject)=>
+        {
+            const onAbort = (what)=> reject(new Error('box2dInit: could not load box2d.wasm.wasm, ' + what +
+                (globalThis.location?.protocol === 'file:' ?
+                ', the page was opened from a file, serve it from a local web server' : '')));
+            // in a page the wasm is fetched here, where any failure, offline, blocked or a 404, rejects the load:
+            // the glue's own streaming fetch has no catch, and a request that fails before an answer never settled
+            let url = 'box2d.wasm.wasm';
+            const options = {onAbort, locateFile: (path, folder)=> url = folder + path};
+            globalThis.process?.versions?.node || Object.assign(options, {instantiateWasm: (imports, receive)=>
+            {
+                (async ()=>
+                {
+                    const response = await fetch(url);
+                    if (!response.ok) throw new Error(url + ' answered ' + response.status);
+                    const {instance} = await WebAssembly.instantiate(await response.arrayBuffer(), imports);
+                    receive(instance);
+                })().catch((error)=> onAbort(error.message));
+                return {}; // made later, by receive
+            }});
+            // @ts-ignore - Box2D is the global that box2d.wasm.js defines
+            Box2D(options).then(resolve, reject);
+        });
+        new Box2dPlugin(module);
+        setupDebugDraw();
+        engineAddPlugin(box2dUpdate, box2dRender);
+        return box2d;
+    })().catch((e)=> { box2dInitLoad = undefined; throw e; }); // a load that failed is tried again by the next call
 
     // add the box2d plugin to the engine
     function box2dUpdate()
     {
-        // frozen like the engine objects while paused or time is stopped
-        if (paused || !timeScale)
+        // frozen like the engine objects while paused, time is stopped or a level editor is open
+        if (paused || engineFrozenTick)
         {
             // what was destroyed while frozen leaves the list, the step does it otherwise
             box2d.objects = box2d.objects.filter(o=>!o.destroyed);
@@ -2560,6 +2961,7 @@ async function box2dInit()
                 const p = o.body.GetPosition();
                 o.pos.set(p.get_x(), p.get_y());
                 o.angle = -o.body.GetAngle();
+                box2dPlace(o);
             }
         }
     }

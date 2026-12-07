@@ -40,6 +40,7 @@ export
     postProcessNoise,
     postProcessVignette,
     postProcessCurve,
+    postProcessCurveMouse,
     postProcessChromatic,
     postProcessOutline,
     postProcessTiltShift,
@@ -124,6 +125,9 @@ export
     ParallaxLayer,
     parallaxMountains,
 
+    // Camera
+    FollowCamera,
+
     // Path Finding
     PathFinder,
     PathFinderNode,
@@ -163,6 +167,8 @@ export
     Camera3D,
     EngineObject3D,
     Mesh,
+    meshWriteVertex,
+    RENDER3D_VERTEX_FLOATS,
     InstancedMesh3D,
     buildLathe,
     buildCylinder,
@@ -179,10 +185,12 @@ export
     buildExtrude,
     buildText3D,
     HeightMap,
+    MeshCollider,
     VoxelMap,
     Light3D,
     DirectionalLight3D,
     CameraControl3D,
+    ThirdPersonCamera3D,
     FirstPersonCamera3D,
     ParticleEmitter3D,
     Trail3D,
@@ -198,6 +206,9 @@ export
     GLTFAnimation,
     parseGLTF,
     loadGLTF,
+    exportGLB,
+    saveGLB,
+    bakeObjects3D,
     debugBox3D,
     debugSphere3D,
     debugLine3D,
@@ -228,6 +239,7 @@ export
     loadSprite,
     loadTiles,
     loadAtlas,
+    atlasAnimation,
     parseAtlas,
     spritesReady,
 

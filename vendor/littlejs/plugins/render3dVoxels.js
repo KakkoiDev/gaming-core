@@ -14,22 +14,22 @@ const RENDER3D_VOXEL_CHUNK = 16;
 
 // each face of a block: its normal, then the right and up axes across it, right cross up is the normal, as buildBox
 // has them, in the order setBlockType takes six faces: +x, -x, +y, -y, +z, -z
-const RENDER3D_VOXEL_FACES = [
+const RENDER3D_VOXEL_FACES = /* @__PURE__ */ (()=> [
     [vec3( 1, 0, 0), vec3(0, 0, -1), vec3(0, 1, 0)],
     [vec3(-1, 0, 0), vec3(0, 0, 1),  vec3(0, 1, 0)],
     [vec3(0, 1, 0),  vec3(1, 0, 0),  vec3(0, 0, -1)],
     [vec3(0, -1, 0), vec3(1, 0, 0),  vec3(0, 0, 1)],
     [vec3(0, 0, 1),  vec3(1, 0, 0),  vec3(0, 1, 0)],
     [vec3(0, 0, -1), vec3(-1, 0, 0), vec3(0, 1, 0)],
-];
+])();
 
 // the shade of a corner by how many solid blocks crowd it, from 0, closed in, to 3, open
-const RENDER3D_VOXEL_SHADES = [.55, .7, .85, 1].map(v=> Object.freeze(rgb(v, v, v)));
+const RENDER3D_VOXEL_SHADES = /* @__PURE__ */ [.55, .7, .85, 1].map(v=> Object.freeze(rgb(v, v, v)));
 
 // each face's corners about a cell's center, as render3DQuadAxes gives them: top left, bottom left, top right, bottom
 // right; then the sides of the face each corner is toward, for its shading, and the corners in strip order, or split
 // along the other diagonal
-const RENDER3D_VOXEL_CORNERS = RENDER3D_VOXEL_FACES.map(([normal, right, up])=>
+const RENDER3D_VOXEL_CORNERS = /* @__PURE__ */ RENDER3D_VOXEL_FACES.map(([normal, right, up])=>
     render3DQuadAxes(normal.scale(.5), right.scale(.5), up.scale(.5)));
 const RENDER3D_VOXEL_CORNER_SIDES = [[-1, 1], [-1, -1], [1, 1], [1, -1]];
 const RENDER3D_VOXEL_ORDER = [0, 1, 2, 3], RENDER3D_VOXEL_FLIPPED = [1, 3, 0, 2];
@@ -49,6 +49,10 @@ const RENDER3D_VOXEL_ORDER = [0, 1, 2, 3], RENDER3D_VOXEL_FLIPPED = [1, 3, 0, 2]
  *   when a block in or beside it changes
  * - Objects with collideLevel collide with it, see EngineObject3D.collideWithVoxel, and raycast finds the block a ray
  *   hits and the face it comes in through
+ * - Its blocks are walls: a body walking into one stops however low it stands over the ground beside it, there is no
+ *   step up onto it as a HeightMap or a MeshCollider has, so a game jumps onto blocks or lays its floors level
+ * - To be a lift, it moves by its velocity3D, which moves it before the objects and carries what stands on it; one
+ *   moved by setting pos3D, or in its own update, leaves a rider behind, a fast one dropping it through
  * @extends EngineObject3D
  * @memberof Render3D
  * @example
@@ -174,7 +178,8 @@ class VoxelMap extends EngineObject3D
         const f = /** @type {any} */ (faces);
         const list = isNumber(f) ? [f, f, f, f, f, f] : isArray(f) ? f :
             [f.side, f.side, f.top ?? f.side, f.bottom ?? f.side, f.side, f.side];
-        ASSERT(list.length === 6 && list.every(isNumber), 'faces is a tile index, six of them, or {top, side, bottom}');
+        ASSERT(list.length === 6 && list.every(isNumber),
+            'faces is a tile index, the number, not a tile(), six of them, or {top, side, bottom}');
         this.blockTypes[type] = {faces: list, seeThrough: seeThrough || transparent, transparent, doubleSided};
         this.rebuild();
     }
@@ -343,7 +348,7 @@ class VoxelMap extends EngineObject3D
             if (up && !this.boxBlocked(up, size, o))
             {
                 p.set(up.x, up.y, up.z);
-                v.y = max(v.y, 0);
+                v.y = max(v.y, this.velocity3D.y); // relative to its own speed, a lift's, as the others land
                 o.groundObject = this;
                 return;
             }
@@ -397,7 +402,9 @@ class VoxelMap extends EngineObject3D
             }
             if (axis === 'y' && move < 0)
                 o.groundObject = this;
-            v[axis] *= -restitution;
+            // bounced relative to the map's own speed, a lift's, so what lands on one going down goes with it
+            const base = this.velocity3D[axis];
+            v[axis] = base - (v[axis] - base) * restitution;
         }
         p.set(place.x, place.y, place.z);
     }
@@ -429,14 +436,15 @@ class VoxelMap extends EngineObject3D
             if (t0 > enter) enter = t0, entryAxis = k;
             exit = min(exit, t1);
         }
-        if (enter > exit) return;
+        if (enter >= exit) return; // a miss, or a touch of its outside, as a ray leaving from its far face
 
         // walk the cells, stepping across whichever cell edge comes next
         const start = o.add(d.scale(enter)), cell = [], step = [], next = [], delta = [];
         for (let k = 0; k < 3; ++k)
         {
             const a = axes[k], dk = d[a];
-            cell[k] = clamp(floor(start[a]), 0, s[a] - 1);
+            // on a cell edge, the cell the ray goes into: one going down starts in the cell below the edge
+            cell[k] = clamp(dk < 0 ? ceil(start[a]) - 1 : floor(start[a]), 0, s[a] - 1);
             step[k] = sign(dk);
             next[k] = dk ? enter + (cell[k] + (dk > 0 ? 1 : 0) - start[a]) / dk : Infinity;
             delta[k] = dk ? abs(1 / dk) : Infinity;

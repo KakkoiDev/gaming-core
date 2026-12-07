@@ -52,9 +52,14 @@ function editor3DSetFreeCamera(on)
     {
         editor3DCameraStart();
         pointerLockRequest();
+        cameraLockOwner = cameraLockAsked = undefined; // the free camera's lock now, which no game camera lets go of
     }
     else
+    {
         pointerLockIsActive() && pointerLockExit();
+        // still held till the browser lets it go, a frame or so on, and that loss is this one, not the browser's
+        editor3DWasLocked = pointerLockIsActive();
+    }
     inputCapture(editor3DViewOn());
 }
 
@@ -76,19 +81,30 @@ function editor3DFlyKeys()
     return vec3(key('KeyD') - key('KeyA'), key('KeyE') - key('KeyQ'), key('KeyW') - key('KeyS'));
 }
 
-// run a function with render3D looking through the editor's camera, for the editor's picking and projecting
+// the game's camera while editor3DWithView looks through the editor's, handed back for a close inside it
+let editor3DViewCamera;
+
+// run a function with render3D looking through the editor's camera, for the editor's picking and projecting; a close
+// inside it, a game's key, onUpdate or tool calling close(), gives the game its camera back at once, and the camera
+// its onClose left is the one put back after
 function editor3DWithView(fn)
 {
-    const r = render3D, camera = r.camera;
+    const r = render3D, camera = r.camera, outer = editor3DViewCamera, mine = camera !== editor3DCamera;
+    mine && (editor3DViewCamera = camera);
     r.camera = editor3DCamera;
     r.updateMatrices();
     try { return fn(); }
     finally
     {
-        r.camera = camera;
+        r.camera = mine || !editor3DIsOpen ? editor3DViewCamera ?? camera : camera;
+        mine && (editor3DViewCamera = outer);
         r.updateMatrices();
     }
 }
+
+// what Escape or 0 leave the editor with, run once the update has handed the game its camera back so the game's
+// onPlayFrom and onClose see and move its own; a game's own close() is at once
+let editor3DAfterView;
 
 // called by the 3D pass before it works out its matrices: the frame is drawn with the editor's camera
 function editor3DCameraBegin()
@@ -124,8 +140,10 @@ function editor3DCameraEnd()
 function editor3DLostLock(locked)
 {
     const lost = editor3DWasLocked && !locked && !inputLockLetGo;
+    // the game's own let go is kept till the lock is gone, which the browser does a frame or so after the call, and
+    // forgotten when one is taken again
+    locked !== editor3DWasLocked && (inputLockLetGo = false);
     editor3DWasLocked = locked;
-    inputLockLetGo = false;
     return lost;
 }
 
@@ -228,7 +246,8 @@ function editor3DSegmentDistance(screenPos, a, b)
     return screenPos.distance(sa.add(ab.scale(t)));
 }
 
-// the first point a ray hits: on an object, a height map or a voxel map, leaving some out, or on the ground plane
+// the first point a ray hits: on an object, a height map, voxel map or mesh collider, leaving some out, or on the
+// ground plane
 // at height 0 when it hits none
 function editor3DSurface(ray, ignore=new Set)
 {
@@ -275,14 +294,34 @@ let editor3DLevel;
 
 // what the game made for each object of the level, by the object's id
 const editor3DInstances = new Map;
+// the list level3DLoad gave the game for each level, which the objects the editor places or makes again join and
+// leave, so the game's own unloading takes them, whatever way it does it
+const editor3DLevelLists = /* @__PURE__ */ new WeakMap;
 
-// what the editor keeps for each level: {fileName, key, original, hash, pending, fileHandle, undo, redo}, the file
-// it came from, the file's objects and their hash for the autosave, an autosave waiting for a file that changed,
-// and its undo and redo lists
+// called by level3DLoad with the list it gives the game
+function editor3DLevelMade(level, made) { editor3DLevelLists.set(level, made); }
+
+// one of the editor's objects in the level's list in place of another, or taken out of it with none
+function editor3DListSwap(old, made)
+{
+    const list = editor3DLevel && editor3DLevelLists.get(editor3DLevel);
+    if (!list) return;
+    const i = old ? list.indexOf(old) : -1;
+    made && typeof made === 'object' ? i < 0 ? list.push(made) : list[i] = made : i < 0 || list.splice(i, 1);
+}
+
+// what the editor keeps for each level: {fileName, key, original, originalParts, hash, savedHash,
+// pending, fileHandle, saving, undo, redo}, the file it came from, the file's objects and parts and their hash for
+// the autosave, the hash of the file a Save wrote, an autosave waiting for a file that
+// changed, the file picked, a save being written, and its undo and redo lists
 const editor3DRecords = new WeakMap;
 
 // if the editor is open, and if it was opened and not exited, while Escape switches between playing and editing
-let editor3DIsOpen = false, editor3DSession = false;
+let editor3DIsOpen = false, editor3DSession = false, editor3DClosing = false;
+
+// where the mouse last was on the level, off the panel, which Escape plays from over the panel
+let editor3DMouseScreen;
+
 let editor3DGamePaused = false;   // the game's pause from before the editor opened
 let editor3DPlayFromMouse = false; // Escape and Play hand the game a position to play from
 
@@ -295,7 +334,7 @@ let editor3DBrush;
 let editor3DClipboard;
 /** @type {Map<Object, {size: Vector3, offset: Vector3}>} */
 let editor3DClipboardBoxes = new Map;
-// the level's, each entry its object list and its parts, the scene and the blocks, before and after an edit
+// the level's, each entry its object list and its parts, see editor3DLevelPartNames, before and after an edit
 let editor3DUndoList = [], editor3DRedoList = [];
 // the edit being made, a drag is one: the objects and the parts as they were before it, and painted when blocks
 // were set in the game's map and are not in the level yet
@@ -311,8 +350,8 @@ const editor3DObjects = ()=> isArray(editor3DLevel?.objects) ? editor3DLevel.obj
 const editor3DObject = (id)=> editor3DObjects().find((o)=> o.id === id);
 const editor3DSelected = ()=> editor3DObjects().filter((o)=> editor3DSelection.has(o.id));
 
-// the parts of a level beside its objects that the editor edits: its scene block and its map of blocks; each is
-// undone, autosaved, reset and saved as the objects are
+// the parts of a level beside its objects that the editor edits: its scene block, its map of blocks, its terrain
+// and its own prefabs; each is undone, autosaved, reset and saved as the objects are
 const editor3DLevelPartNames = ['scene', 'voxels', 'terrain', 'prefabs'];
 
 // the last copy made of each part, as its text and the copy: a part that has not changed since is not copied
@@ -349,34 +388,6 @@ const editor3DScene = ()=> editor3DLevelPart('scene');
 const editor3DContentHash = (objects, parts)=> editor3DHash(JSON.stringify(objects) +
     editor3DLevelPartNames.map((name)=> parts[name] ? JSON.stringify(parts[name]) : '').join(''));
 
-// the renderer's settings a scene block can set, as they are now, and put back as they were: what the game set
-// itself shows again when a level's block changes or goes
-function editor3DSceneState()
-{
-    const r = render3D;
-    return {sky: r.sky, ambientColor: r.ambientColor.copy(), ambientGroundColor: r.ambientGroundColor?.copy(),
-        fogStart: r.fogStart, fogEnd: r.fogEnd, fogColor: r.fogColor?.copy(), sunDirection: r.sunDirection.copy(),
-        sunColor: r.sunColor.copy(), shadows: r.shadows, sunFlare: !!level3DSunFlare && !level3DSunFlare.destroyed,
-        skyBox: r.skyBox, environment: r.environment};
-}
-function editor3DSceneRestore(state)
-{
-    const r = render3D;
-    if (!r || !state) return;
-    r.sky !== state.sky && level3DSkies.has(r.sky) && r.sky.dispose(); // a dome a level made, not the game's
-    r.sky = state.sky;
-    r.ambientColor = state.ambientColor.copy();
-    r.ambientGroundColor = state.ambientGroundColor?.copy();
-    r.fogStart = state.fogStart, r.fogEnd = state.fogEnd;
-    r.fogColor = state.fogColor?.copy();
-    r.sunDirection = state.sunDirection.copy();
-    r.sunColor = state.sunColor.copy();
-    r.shadows = state.shadows;
-    level3DSceneFlare(state.sunFlare); // a flare an earlier level's scene gave the sun, never the game's own
-    // the cube maps, and a scene's load still running for them lands no more
-    r.skyBox = state.skyBox, r.environment = state.environment;
-    ++level3DSceneCubeLoads.skyBox, ++level3DSceneCubeLoads.environment;
-}
 
 // the scene on screen as a block, to start a level's scene from: a sky only when the dome's colors are known
 const editor3DHex = (color)=> new Color(clamp(color.r), clamp(color.g), clamp(color.b)).toString(false);
@@ -464,25 +475,31 @@ function editor3DPrefabBox(made)
     return low.x <= high.x ? {pos: tidy(low.add(high).scale(.5)), size: tidy(high.subtract(low))} : undefined;
 }
 
-// from an object's place to the middle of its box: nothing for a plain object, whose place is its middle, and for
-// a prefab's instance how far its origin is from the middle of its parts, as it is turned and sized now
+// from an object's place to the middle of its box: for a plain object where its type put its body, nothing for one
+// at the place it was given, and for a prefab's instance how far its origin is from the middle of its parts, as
+// turned now
 function editor3DBoxOffset(object)
 {
-    const box = editor3DPrefabBox(editor3DInstances.get(object.id));
-    return box ? box.pos.subtract(editor3DPos(object)) : vec3();
+    // a prefab by the box around its parts, any other object by where its type put its body from the place given,
+    // so one that stands by its feet lands on them
+    const made = editor3DInstances.get(object.id), box = editor3DPrefabBox(made);
+    return box ? box.pos.subtract(editor3DPos(object)) : made instanceof EngineObject3D ? level3DOffsetOf(made) : vec3();
 }
 
-// every object gets an id of its own, a whole number: one without, or with one already used, gets a new one
+// every object gets an id of its own, a whole number: one without, with one already used, or with one so big that
+// the ids after it are not exact, as a hand-written 2^53 is, gets a new one; the rest, negatives too, are kept, so a
+// game's links by id hold after a Save, and the level loads the same in a release build, which checks none
 function editor3DFixIds(objects)
 {
     const isObject = (o)=> !!o && typeof o === 'object', seen = new Set;
+    const isId = (id)=> Number.isInteger(id) && abs(id) <= 2 ** 52;
     let next = 1;
     for (const o of objects)
-        isObject(o) && Number.isInteger(o.id) && (next = max(next, o.id + 1));
+        isObject(o) && isId(o.id) && (next = max(next, o.id + 1));
     for (const o of objects)
     {
         if (!isObject(o)) continue;
-        if (!Number.isInteger(o.id) || seen.has(o.id))
+        if (!isId(o.id) || seen.has(o.id))
             o.id = next++;
         seen.add(o.id);
     }
@@ -501,26 +518,50 @@ function editor3DHash(text)
 // puts in the edits it autosaved for the file, or keeps them waiting when the file changed since
 function editor3DLevelLoaded(level)
 {
-    editor3DAutosaveFlush(); // what the last level has waiting is written before this one reads the autosaves
     if (editor3DLevel !== level)
     {
-        // another level, the selection and the edit being made were the last one's
+        // another level, the selection, the edit being made and what was said of it were the last one's, and a drag
+        // held, whose object or cells were in it, ends, or it would move the new level's object of the same id
+        // the stroke being made puts the last level back as it was before it, in its data alone, as its objects are
+        // the game's to unload, so a game that loads that level again gets it unmoved, as no undo has the half move
+        const stroke = editor3DStroke, old = editor3DLevel;
+        if (stroke && old && isArray(old.objects))
+        {
+            old.objects.splice(0, old.objects.length, ...editor3DCopy(stroke.before));
+            for (const name of editor3DLevelPartNames)
+                stroke.parts?.[name] ? old[name] = editor3DCopy(stroke.parts[name]) : delete old[name];
+            // and its autosave written again, which one written during the drag would have with the half move
+            editor3DAutosaveWaiting.add(old);
+        }
         editor3DSelection.clear();
         editor3DStroke = undefined;
+        editor3DPrefabMessage = '';
+        editor3DDrag = editor3DHover = editor3DPlacedHeld = undefined;
     }
+    // what the last level has waiting is written before this one reads the autosaves, after it was put back
+    editor3DAutosaveFlush();
     if (!editor3DPrefabLevels.has(level) && editor3DPrefabStack.length)
     {
-        // the game loaded a level while a prefab was open: what was open is gone with what it was opened from
+        // the game loaded a level while a prefab was open: what was open is gone with what it was opened from, the
+        // maps put away with it too
+        for (const frame of editor3DPrefabStack)
+            for (const map of frame.maps)
+                map && !map.destroyed && map.destroy();
+        // and what the open prefab made, in no list of the game's, so nothing would ever take it out of the world
+        for (const made of editor3DInstances.values())
+            made?.destroy?.(), editor3DListSwap(made, undefined);
         editor3DPrefabStack.length = 0;
         editor3DPrefabEdits = {};
     }
+    // the maps an undo could have put back are the last load's
+    editor3DPrefabLevels.has(level) || editor3DMapsRemovedClear();
     editor3DLevel = level;
     editor3DInstances.clear();
     if (isArray(level.objects))
     {
-        // an entry that is not an object is dropped, in place, a game may keep the list
+        // an entry that is not an object, or is a list, is dropped, in place, a game may keep the list
         for (let i = level.objects.length; i--;)
-            level.objects[i] && typeof level.objects[i] === 'object' || level.objects.splice(i, 1);
+            editor3DIsObject(level.objects[i]) || level.objects.splice(i, 1);
         editor3DFixIds(level.objects);
     }
     // its blocks as the editor writes them, so the same map always reads the same, however the file wrote its runs
@@ -545,16 +586,23 @@ function editor3DLevelLoaded(level)
     const url = editorFetchedURLs.get(level)?.split(/[?#]/)[0];
     const original = editor3DCopy(editor3DObjects()), originalParts = editor3DLevelParts();
     const hash = editor3DContentHash(original, originalParts);
-    // sceneBase is the scene the game set, taken before the level's own block is applied
     const record = {fileName: editorFileName(url, 'level3D.json'), key: url ?? 'level #' + hash, original,
-        originalParts, sceneBase: render3D ? editor3DSceneState() : undefined, hash, pending: undefined,
+        originalParts, hash, pending: undefined,
         fileHandle: undefined, undo: [], redo: []};
     editor3DRecords.set(level, record);
     editor3DUndoList = record.undo;
     editor3DRedoList = record.redo;
     // an autosave the file already has, from a Save, goes; one of this file, or of the file a Save wrote, comes back
     // a prefab being edited has no autosave, and one of a level with the same objects is not its
-    const saved = editor3DPrefabLevels.has(level) ? undefined : editor3DSaves()[record.key];
+    let saved = editor3DPrefabLevels.has(level) || editor3DScratchLevels.has(level) ? undefined :
+        editor3DSaves()[record.key];
+    // one whose objects are not all objects, edited by hand or written by something else, would fail on open
+    if (saved && !(isArray(saved.objects) && saved.objects.every((o)=> !!o && typeof o === 'object' && !isArray(o))))
+    {
+        console.warn(`LittleJS editor: the autosave of ${record.fileName} could not be read, the next autosave ` +
+            'writes over it');
+        saved = undefined;
+    }
     if (saved && isArray(saved.objects) && editor3DSame(saved.objects, original) &&
         editor3DSame(editor3DLevelParts(saved), originalParts))
         editor3DAutosave(level);
@@ -562,7 +610,9 @@ function editor3DLevelLoaded(level)
     {
         // before level3DLoad makes anything, so the scene and the map are made with the edits in them
         const parts = editor3DLevelParts(saved);
-        level.objects = editor3DCopy(saved.objects);
+        // as the file's objects were taken: only objects, each with an id of its own
+        level.objects = editor3DCopy(saved.objects).filter(editor3DIsObject);
+        editor3DFixIds(level.objects);
         for (const name of editor3DLevelPartNames)
             parts[name] ? level[name] = editor3DCopy(parts[name]) : delete level[name];
         saved.stale && console.warn(`LittleJS editor: the edits brought back to ${record.fileName} are older than ` +
@@ -581,9 +631,9 @@ function editor3DObjectMade(object, made)
 // put what the game made for an object where the level has it, and still
 function editor3DPlaceInstance(made, object)
 {
-    made.pos3D = editor3DPos(object);
     made.rotation3D = editor3DRotation(object).scale(PI / 180);
     made.scale3D = (level3DBaseScale.get(made) ?? vec3(1)).multiply(editor3DScale(object));
+    made.pos3D = editor3DPos(object).add(level3DOffsetOf(made)); // with what its type moved itself by, scaled, turned
     made.velocity3D = vec3();
     made.angleVelocity3D = vec3();
     made instanceof Prefab3D && made.placeAt(editor3DPos(object)); // by its origin, and its parts go with it
@@ -592,9 +642,11 @@ function editor3DPlaceInstance(made, object)
 // make an object's game object, again when it has one
 function editor3DMakeInstance(object)
 {
-    editor3DInstances.get(object.id)?.destroy?.();
+    const old = editor3DInstances.get(object.id);
+    old?.destroy?.();
     const made = level3DMake(object);
     made ? editor3DInstances.set(object.id, made) : editor3DInstances.delete(object.id);
+    editor3DListSwap(old, made);
 }
 
 // set the level's objects to a list and bring the game's objects in line: one gone is destroyed, a new one made,
@@ -610,6 +662,7 @@ function editor3DSetObjects(list)
         if (ids.has(id)) continue;
         made.destroy?.();
         editor3DInstances.delete(id);
+        editor3DListSwap(made, undefined);
     }
     for (const id of [...editor3DSelection])
         ids.has(id) || editor3DSelection.delete(id);
@@ -641,17 +694,42 @@ function editor3DShadowLight()
         render3D.shadowLight = light;
 }
 
+// an entry of a level's objects that is one, not a null, a number or a list
+const editor3DIsObject = (o)=> !!o && typeof o === 'object' && !isArray(o);
+
+// if the level can not be edited now: its autosave of a file that changed waits for Apply or Drop, or an async
+// restart is making the level again, the level being the restart's till its promise settles, since what the editor
+// made now would go into the list the game threw away, and the restart's load would make it a second time
+function editor3DEditsWait()
+{
+    if (editor3DRestartRunning)
+        return editor3DPrefabMessage = EDITOR3D_RESTART_WAIT, true;
+    return !!editor3DRecords.get(editor3DLevel)?.pending;
+}
+
 // change the level's objects as part of the edit being made: change edits a copy of the list; the changes until
 // editor3DStrokeEnd are one undo, so a drag is one undo; false when nothing changed
+/** @type {Array<Level3DObject>|undefined} */
+let editor3DChanging; // the copy a change is editing, while it runs
 function editor3DChange(change)
 {
-    if (!editor3DLevel || editor3DRecords.get(editor3DLevel)?.pending) return false; // its autosave waits first
+    // a change inside a change would be written over by the outer one's copy, lost, a place's id given back for an
+    // object the level does not have
+    ASSERT(!editor3DChanging, 'change and place can not be called inside change, edit the list it gives instead');
+    if (editor3DChanging || !editor3DLevel || editor3DEditsWait()) return false; // its autosave or a restart waits first
     const before = editor3DCopy(editor3DObjects()), after = editor3DCopy(before);
-    change(after);
+    // while it runs, setTransform and setProperty write into its copy, on an object of it; outside it, or on the
+    // level's own object, they would write into the level itself, with no undo, autosave or move
+    editor3DChanging = after;
+    try { change(after); }
+    finally { editor3DChanging = undefined; }
+    // what is not an object, a null a game's change pushed, is dropped, as a level's own are when it loads
+    for (let i = after.length; i--;)
+        editor3DIsObject(after[i]) || after.splice(i, 1);
     if (editor3DSame(before, after)) return false;
     editor3DFixIds(after); // an object added with no id, or with one in use, gets one of its own
+    editor3DStroke ||= {before, parts: editor3DLevelParts()}; // first, so a constructor that throws is undone
     editor3DSetObjects(after);
-    editor3DStroke ||= {before, parts: editor3DLevelParts()};
     return true;
 }
 
@@ -662,10 +740,7 @@ function editor3DSetPart(name, part)
     const level = editor3DLevel;
     part ? level[name] = editor3DCopy(part) : delete level[name];
     if (name === 'scene')
-    {
-        editor3DSceneRestore(editor3DRecords.get(level)?.sceneBase);
-        level3DSceneApply(level.scene);
-    }
+        level3DSceneApply(level.scene); // which first puts back what the last block set, the game's own stays
     else if (name === 'voxels')
         editor3DVoxelShow();
     else if (name === 'terrain')
@@ -680,14 +755,7 @@ function editor3DSetPart(name, part)
 function editor3DPrefabsShow()
 {
     if (editor3DPrefabLevels.has(editor3DLevel)) return; // inside a prefab, the prefabs are the level's
-    const prefabs = editor3DLevelPart('prefabs') ?? {}, removed = new Set;
-    for (const [name, prefab] of level3DPrefabs)
-    {
-        if (!prefab.fromLevel || prefabs[name]) continue;
-        level3DPrefabs.delete(name);
-        level3DTypes.delete(name);
-        removed.add(name);
-    }
+    const prefabs = editor3DLevelPart('prefabs') ?? {}, removed = level3DPrefabsDrop(prefabs);
     level3DPrefabsAdd(prefabs);
     // every object of a prefab's type, one whose type was not there when the objects were set too; an instance of a
     // prefab taken out leaves the game, its object waiting in the level for the prefab to come back
@@ -697,8 +765,10 @@ function editor3DPrefabsShow()
             editor3DMakeInstance(object);
         else if (removed.has(object.type))
         {
-            editor3DInstances.get(object.id)?.destroy?.();
+            const made = editor3DInstances.get(object.id);
+            made?.destroy?.();
             editor3DInstances.delete(object.id);
+            editor3DListSwap(made, undefined);
         }
     }
     editor3DShadowLight();
@@ -721,7 +791,10 @@ function editor3DStrokeBegin()
 // when nothing changed
 function editor3DChangePart(name, change)
 {
-    if (!editor3DLevel || editor3DRecords.get(editor3DLevel)?.pending) return false; // its autosave waits first
+    if (!editor3DLevel || editor3DEditsWait()) return false; // its autosave or a restart waits first
+    // a prefab is objects alone, Back keeps only those: blocks, terrain, the scene and the prefabs are the level's,
+    // a prefab's change would be lost on Back
+    if (editor3DPrefabStack.length) return false;
     const parts = editor3DLevelParts(), after = change(parts[name] && editor3DCopy(parts[name]));
     if (editor3DSame(parts[name], after)) return false;
     editor3DStrokeBegin();
@@ -741,19 +814,31 @@ function editor3DVoxelMap()
     return map && !map.destroyed && editor3DLevelPart('voxels') ? map : undefined;
 }
 
-// bring the game's map in line with the level's voxels block: made, made again when its place or size changed,
-// its cells set, or destroyed with the block gone
+// bring the game's map in line with the level's voxels block: its cells set, or put away when its place or size
+// changed, as a resize does, or with the block gone, and one put away back when it fits again, as after an undo, or
+// else a new one made
 function editor3DVoxelShow()
+{
+    // the map the level had, in the game's list, gives its place there to the one it has after
+    const before = level3DVoxelMap;
+    editor3DVoxelShowMap();
+    before !== level3DVoxelMap && editor3DListSwap(before, level3DVoxelMap);
+}
+function editor3DVoxelShowMap()
 {
     const voxels = editor3DLevelPart('voxels'), shape = level3DVoxelsShape(voxels);
     let map = level3DVoxelMap && !level3DVoxelMap.destroyed ? level3DVoxelMap : undefined;
     const sameVector = (a, b)=> a.x === b.x && a.y === b.y && a.z === b.z;
-    if (map && !(shape && sameVector(map.pos3D, shape.pos) && sameVector(map.mapSize, shape.size)))
+    const fits = (map)=> shape && sameVector(map.pos3D, shape.pos) && sameVector(map.mapSize, shape.size);
+    if (map && !fits(map))
     {
-        map.destroy();
-        map = level3DVoxelMap = undefined;
+        // the one an undo brings back is taken out first, so keeping this one can not throw it out
+        const back = shape && editor3DMapRestore('voxels', fits);
+        editor3DMapKeep('voxels', map);
+        map = level3DVoxelMap = back;
     }
     if (!shape) return;
+    map ||= level3DVoxelMap = editor3DMapRestore('voxels', fits);
     if (!map)
     {
         level3DVoxelMap = level3DVoxelsMake(voxels);
@@ -799,7 +884,7 @@ function editor3DVoxelInside(map, cell)
 function editor3DVoxelSet(cell, type)
 {
     const map = editor3DVoxelMap();
-    if (!map || editor3DRecords.get(editor3DLevel)?.pending) return false; // its autosave waits first
+    if (!map || editor3DEditsWait()) return false; // its autosave or a restart waits first
     if (!editor3DVoxelInside(map, cell) || map.getVoxel(cell) === type) return false;
     editor3DStrokeBegin().painted = true;
     map.setVoxel(cell, type);
@@ -879,7 +964,7 @@ function editor3DTerrainDragTo(drag, point)
 function editor3DTerrainPaintAt(point, erase=false)
 {
     const map = editor3DTerrainMap();
-    if (!map || editor3DRecords.get(editor3DLevel)?.pending) return false; // its autosave waits first
+    if (!map || editor3DEditsWait()) return false; // its autosave or a restart waits first
     const paint = editor3DTerrainPaint(map), hex = editor3DInputColor(editor3DTerrainBrush.color);
     let color = erase ? 0 : paint.colors.indexOf(hex) + 1;
     if (!erase && !color && paint.colors.length >= 255) return false;
@@ -911,19 +996,28 @@ function editor3DTerrainMap()
 }
 
 // bring the game's map in line with the level's terrain block: made, made again when its place or shape changed,
-// its heights and color set, or destroyed with the block gone
+// its heights and color set, or put away with the block gone, and the same one back when an undo brings it back
 function editor3DTerrainShow()
+{
+    const before = level3DTerrainMap;
+    editor3DTerrainShowMap();
+    before !== level3DTerrainMap && editor3DListSwap(before, level3DTerrainMap);
+}
+function editor3DTerrainShowMap()
 {
     const terrain = editor3DLevelPart('terrain'), shape = level3DTerrainShape(terrain);
     let map = level3DTerrainMap && !level3DTerrainMap.destroyed ? level3DTerrainMap : undefined;
-    const fits = map && shape && map.pos3D.distance(shape.pos) === 0 && map.mapSize.distance(shape.size) === 0 &&
+    const fits = (map)=> shape && map.pos3D.distance(shape.pos) === 0 && map.mapSize.distance(shape.size) === 0 &&
         map.height === shape.height && map.rows === shape.heights.length && map.columns === shape.heights[0].length;
-    if (map && !fits)
+    if (map && !fits(map))
     {
-        map.destroy();
-        map = level3DTerrainMap = undefined;
+        // the one an undo brings back is taken out first, so keeping this one can not throw it out
+        const back = shape && editor3DMapRestore('terrain', fits);
+        editor3DMapKeep('terrain', map);
+        map = level3DTerrainMap = back;
     }
     if (!shape) return;
+    map ||= level3DTerrainMap = editor3DMapRestore('terrain', fits);
     if (!map)
     {
         level3DTerrainMap = level3DTerrainMake(terrain);
@@ -984,7 +1078,7 @@ function editor3DTerrainRemove()
 function editor3DTerrainSculpt(point, mode, seconds, level=0)
 {
     const map = editor3DTerrainMap();
-    if (!map || editor3DRecords.get(editor3DLevel)?.pending) return false; // its autosave waits first
+    if (!map || editor3DEditsWait()) return false; // its autosave or a restart waits first
     const {size, strength} = editor3DTerrainBrush, radius = size / 2, heights = map.heights;
     const rows = map.rows, columns = map.columns;
     const stepX = map.mapSize.x / (columns - 1), stepZ = map.mapSize.y / (rows - 1);
@@ -1060,6 +1154,10 @@ function editor3DVoxelBoxTo(drag, cell)
 {
     const map = editor3DVoxelMap();
     if (!map) return;
+    // the same box as last frame is filled already, done again it would rebuild its chunks every frame it is held
+    const key = [cell.x, cell.y, cell.z, drag.layer, drag.grow, drag.height, drag.axis, drag.mode].join();
+    if (drag.boxKey === key) return;
+    drag.boxKey = key;
     for (const [at, type] of drag.changed.values())
         map.setVoxel(at, type);
     drag.changed.clear();
@@ -1079,8 +1177,9 @@ function editor3DVoxelBoxTo(drag, cell)
     drag.last = cell;
 }
 
-// change the size of the level's map in cells, as one undo: it grows and shrinks about its middle across, and at
-// its top, and its blocks stay where they are in the world, the ones outside the new size gone
+// change the size of the level's map in cells, as one undo: it grows and shrinks about its middle across, the odd
+// cell of a change on its +x and +z sides, so one cell at a time changes only those, and at its top, and its blocks
+// stay where they are in the world, the ones outside the new size gone
 function editor3DVoxelResize(size)
 {
     const changed = editor3DChangePart('voxels', (voxels)=>
@@ -1091,7 +1190,8 @@ function editor3DVoxelResize(size)
         const from = shape.size, old = new Uint8Array(from.x * from.y * from.z);
         level3DVoxelsDecode(voxels.blocks, old);
         // how far each block moves in cells, so the corner moves the other way and the blocks stay put
-        const dx = floor((to.x - from.x) / 2), dz = floor((to.z - from.z) / 2);
+        // toward 0, so a shrink by an odd amount and the grow back cancel
+        const dx = Math.trunc((to.x - from.x) / 2), dz = Math.trunc((to.z - from.z) / 2);
         const data = new Uint8Array(to.x * to.y * to.z);
         for (let z = 0; z < from.z; ++z)
         for (let y = 0; y < min(from.y, to.y); ++y)
@@ -1159,8 +1259,12 @@ function editor3DStrokeEnd()
     stroke.sculpted && editor3DTerrainStore(); // and the ground sculpted
     const parts = editor3DLevelParts();
     if (editor3DSame(stroke.before, editor3DObjects()) && editor3DSame(stroke.parts, parts)) return;
-    editor3DUndoList.push({before: stroke.before, after: editor3DCopy(editor3DObjects()),
-        partsBefore: stroke.parts, partsAfter: parts});
+    // the list it started from is the last entry's after when nothing came between, kept once for both, so a long
+    // undo list of a big level holds half the copies; neither is ever changed, each set is copied
+    const last = editor3DUndoList[editor3DUndoList.length - 1];
+    const before = last && last.after !== stroke.before && editor3DSame(last.after, stroke.before) ? last.after :
+        stroke.before;
+    editor3DUndoList.push({before, after: editor3DCopy(editor3DObjects()), partsBefore: stroke.parts, partsAfter: parts});
     editor3DUndoList.length > 100 && editor3DUndoList.shift();
     editor3DRedoList.length = 0;
     editor3DAutosaveSoon();
@@ -1181,6 +1285,7 @@ function editor3DStrokeCancel()
 // undo the last edit, or redo the last one undone; false with none
 function editor3DUndo(redo=false)
 {
+    if (editor3DRestartRunning) return editor3DEditsWait(), false;
     editor3DStrokeEnd();
     const entry = (redo ? editor3DRedoList : editor3DUndoList).pop();
     if (!entry) return false;
@@ -1207,20 +1312,33 @@ function editor3DSetTransform(object, pos, rotation, scale)
 // string, with its alpha when it has one, and a vector as an array
 function editor3DSetProperty(object, name, value, defaultValue)
 {
-    const encode = (v)=> isColor(v) ? v.toString(v.a < 1) : isVector3(v) ? [v.x, v.y, v.z] :
-        isVector2(v) ? [v.x, v.y] : v;
     const properties = {...object.properties};
-    if (editor3DSame(encode(value), encode(defaultValue)))
+    if (editor3DSame(editor3DEncode(value), editor3DEncode(defaultValue)))
         delete properties[name];
     else
-        properties[name] = encode(value);
+        properties[name] = editor3DEncode(value);
     Object.keys(properties).length ? object.properties = properties : delete object.properties;
+}
+
+// a value as a level file writes it, at any depth: a Color as #rrggbb or #rrggbbaa, a vector as a list
+function editor3DEncode(value)
+{
+    if (isColor(value)) return value.toString(value.a < 1);
+    if (isVector3(value)) return [value.x, value.y, value.z];
+    if (isVector2(value)) return [value.x, value.y];
+    if (isArray(value)) return value.map(editor3DEncode);
+    if (!objectPropertyPlain(value)) return value;
+    const encoded = {};
+    for (const key of Object.keys(value))
+        objectPropertySet(encoded, key, editor3DEncode(value[key]));
+    return encoded;
 }
 
 // add an object of a type at a position, selected; its id, or undefined when the level can not be edited
 function editor3DPlace(type, pos)
 {
-    if (editor3DPrefabSelf(type)) return; // it would hold itself
+    // a type the game has not added, as one an undo took away, and a prefab that would hold itself are refused
+    if (!level3DTypes.has(type) || editor3DPrefabSelf(type)) return;
     let id;
     const placed = editor3DChange((list)=>
     {
@@ -1286,7 +1404,8 @@ function editor3DMakePrefab(name='')
     const selected = editor3DSelected();
     if (editor3DPrefabStack.length) return refuse('Go back to the level to make a prefab');
     if (!selected.length) return refuse('Select the objects to make a prefab of');
-    if (!editor3DLevel || editor3DRecords.get(editor3DLevel)?.pending) return refuse('The level can not be edited now');
+    if (!editor3DLevel || editor3DEditsWait()) return refuse(editor3DRestartRunning ? EDITOR3D_RESTART_WAIT :
+        'The level can not be edited now');
     name = String(name).trim();
     for (let i = 1; !name; ++i)
         level3DTypes.has('Prefab ' + i) || (name = 'Prefab ' + i);
@@ -1335,7 +1454,8 @@ function editor3DPrefabLoad(name, text)
 {
     const refuse = (why)=> editor3DPrefabMessage = why;
     if (editor3DPrefabStack.length) return refuse('Go back to the level to load a prefab');
-    if (!editor3DLevel || editor3DRecords.get(editor3DLevel)?.pending) return refuse('The level can not be edited now');
+    if (!editor3DLevel || editor3DEditsWait()) return refuse(editor3DRestartRunning ? EDITOR3D_RESTART_WAIT :
+        'The level can not be edited now');
     name = String(name).trim();
     if (!name) return refuse('The prefab needs a name');
     let file;
@@ -1435,7 +1555,8 @@ function editor3DPrefabJSON(name)
 
 // the prefabs opened one inside the other, each with the level it was opened from, its name, the selection there
 // and the ids of that level's objects that had something made for them
-/** @type {Array<{level: Object, name: string, selection: Array<number>, made: Set<number>, entered?: string}>} */
+/** @type {Array<{level: Object, name: string, selection: Array<number>, made: Set<number>, entered?: string,
+ *  maps: Array<EngineObject3D|undefined>}>} */
 const editor3DPrefabStack = [];
 // the levels that are a prefab being edited, they have no autosave of their own
 const editor3DPrefabLevels = new WeakSet;
@@ -1467,11 +1588,85 @@ function editor3DPrefabFileCheck(name, content, edited=false)
         editor3DPrefabDirty.add(name);
 }
 
+// a map is put away rather than destroyed while the editor may want it back, so a game that holds the map
+// level3DLoad gave it still has the live one: out of the world and the level's collision, with its children, kept
+// as it is, and back again
+function editor3DMapAway(map)
+{
+    const away = new Set, add = (o)=> { away.add(o); o.children.forEach(add); };
+    render3DLevelLeave(map);
+    add(map);
+    engineObjects = engineObjects.filter((o)=> !away.has(o));
+}
+function editor3DMapBack(map)
+{
+    const add = (o)=> { engineObjects.includes(o) || engineObjects.push(o); o.children.forEach(add); };
+    render3DLevel.includes(map) || render3DLevel.push(map);
+    add(map);
+}
+
+// the maps an edit took out of the level or made again in another shape, put away for an undo that brings that
+// block back, by part name, the last few of each, so the map a game holds comes back rather than a third one
+const editor3DMapsRemoved = new Map;
+
+// put a map away for an undo, the oldest of its kind destroyed past four, never the first one put away, which is
+// nearly always the one level3DLoad gave the game
+function editor3DMapKeep(name, map)
+{
+    editor3DMapAway(map);
+    const list = /** @type {Array<EngineObject3D> & {first?: EngineObject3D}} */
+        (editor3DMapsRemoved.get(name) ?? []);
+    editor3DMapsRemoved.set(name, list);
+    list.first ??= map;
+    list.push(map);
+    if (list.length > 4)
+    {
+        const i = list.findIndex((kept)=> kept !== list.first);
+        list.splice(i, 1)[0].destroy();
+    }
+}
+
+// a map put away that fits the block again, back in the world, undefined when none does
+function editor3DMapRestore(name, fits)
+{
+    const list = editor3DMapsRemoved.get(name) ?? [];
+    const i = list.findIndex((map)=> !map.destroyed && fits(map));
+    if (i < 0) return;
+    const [map] = list.splice(i, 1);
+    editor3DMapBack(map);
+    return map;
+}
+
+// destroy the maps put away for an undo, as another level loads
+function editor3DMapsRemovedClear()
+{
+    for (const list of editor3DMapsRemoved.values())
+        for (const map of list)
+            map.destroyed || map.destroy();
+    editor3DMapsRemoved.clear();
+}
+
+// take the level's maps out of the world as a prefab is entered; returns them
+function editor3DMapsPutAway()
+{
+    const maps = [level3DVoxelMap, level3DTerrainMap].map((map)=> map && !map.destroyed ? map : undefined);
+    maps.forEach((map)=> map && editor3DMapAway(map));
+    level3DVoxelMap = level3DTerrainMap = undefined;
+    return maps;
+}
+
+// put the maps editor3DMapsPutAway took back, as the level's maps again
+function editor3DMapsBring(maps)
+{
+    maps.forEach((map)=> map && !map.destroyed && editor3DMapBack(map));
+    [level3DVoxelMap, level3DTerrainMap] = maps.map((map)=> map && !map.destroyed ? map : undefined);
+}
+
 // destroy what the level being edited has in the world, its objects' and its maps'
 function editor3DPrefabClear()
 {
     for (const made of editor3DInstances.values())
-        made?.destroy?.();
+        made?.destroy?.(), editor3DListSwap(made, undefined);
     editor3DInstances.clear();
     for (const map of [level3DVoxelMap, level3DTerrainMap])
         map && !map.destroyed && map.destroy();
@@ -1486,16 +1681,17 @@ function editor3DPrefabEnter(id)
     id ??= selected.length === 1 ? selected[0].id : undefined;
     const made = editor3DInstances.get(id), from = editor3DLevel;
     const prefab = made instanceof Prefab3D && level3DPrefabs.get(made.prefabName);
-    if (!prefab || editor3DRecords.get(from)?.pending) return false;
+    if (!prefab || editor3DEditsWait()) return false;
     editor3DStrokeEnd();
     editor3DDrag = editor3DHover = undefined;
     const frame = {level: from, name: made.prefabName, selection: [...editor3DSelection],
-        made: new Set(editor3DInstances.keys()), entered: undefined};
+        made: new Set(editor3DInstances.keys()), entered: undefined, maps: editor3DMapsPutAway()};
     editor3DPrefabStack.push(frame);
     editor3DPrefabClear();
     const level = {littlejs3D: LEVEL3D_VERSION, ...(prefab.attached ? {attached: true} : {}),
         objects: editor3DCopy(prefab.objects)};
     editor3DPrefabLevels.add(level);
+    level3DPrefabLevels.add(level);
     level3DLoad(level); // the editor takes it as it does any level
     frame.entered = JSON.stringify(editor3DObjects()); // as the editor has it, an edit is what differs from this
     return true;
@@ -1506,6 +1702,7 @@ function editor3DPrefabEnter(id)
 // no prefab is open
 function editor3DPrefabBack()
 {
+    if (editor3DRestartRunning) return editor3DEditsWait(), false;
     const frame = editor3DPrefabStack.pop();
     if (!frame) return false;
     editor3DStrokeEnd();
@@ -1518,6 +1715,8 @@ function editor3DPrefabBack()
         // the prefab as it is now, for whatever is made next; one of the game's own waits to be saved to its file
         const prefab = known?.attached ? {attached: true, objects} : {objects}, fromLevel = !!known?.fromLevel;
         level3DPrefabSet(frame.name, prefab, fromLevel);
+        // the object it was added from stays its source, so Place still knows a prefab made of the level it is in
+        known && (level3DPrefabs.get(frame.name).source = known.source);
         if (fromLevel)
             editor3DPrefabEdits[frame.name] = prefab;
     }
@@ -1525,7 +1724,8 @@ function editor3DPrefabBack()
     // was opened after a Save, it is not what the file has
     editor3DPrefabFileCheck(frame.name, JSON.stringify(objects), changed);
 
-    // the level it was opened from is the editor's again, with its own undo
+    // the level it was opened from is the editor's again, with its own undo, and its maps, the same ones
+    editor3DMapsBring(frame.maps);
     const level = editor3DLevel = frame.level, record = editor3DRecords.get(level);
     editor3DUndoList = record.undo, editor3DRedoList = record.redo;
     editor3DStroke = undefined;
@@ -1537,13 +1737,15 @@ function editor3DPrefabBack()
         Object.keys(edits).length && editor3DChangePart('prefabs', (prefabs={})=> ({...prefabs, ...edits}));
         editor3DStrokeEnd();
     }
-    // what the level had in the world is made again: what a class makes, and what else had something made
+    // what the level had in the world is made again: what a class makes, and what else had something made; an
+    // instance its prefabs going into it made already is made once
     for (const object of editor3DObjects())
     {
+        const made = editor3DInstances.get(object.id);
+        if (made && !made.destroyed) continue;
         const type = level3DTypes.get(object.type);
         type && (type.make.prototype || frame.made.has(object.id)) && editor3DMakeInstance(object);
     }
-    editor3DSceneRestore(record.sceneBase);
     level3DSceneApply(level.scene);
     editor3DVoxelShow();
     editor3DTerrainShow();
@@ -1582,9 +1784,19 @@ function editor3DCopySelection()
 function editor3DCut() { return editor3DCopySelection() === false ? false : editor3DDelete(); }
 
 // add the copied objects, moved by an offset, with new ids and selected, as one undo
+// the clipboard as it pastes here: a type no longer there, as one an undo took away, is left out, and a prefab's
+// instance inside the prefab it would then hold, as Place refuses both
+function editor3DPasteList()
+{ return editor3DClipboard?.filter((o)=> level3DTypes.has(o.type) && !editor3DPrefabSelf(o.type)); }
+
 function editor3DPaste(offset=vec3())
 {
-    const copied = editor3DClipboard, ids = [];
+    const copied = editor3DPasteList(), ids = [];
+    // what is left out is said, as a prefab of the level it was copied from, which is no type in this one, and a
+    // paste of everything says nothing
+    const left = [...new Set(editor3DClipboard?.filter((o)=> !copied.includes(o)).map((o)=> o.type))];
+    editor3DPrefabMessage = left.length ? left.join(', ') + (left.length > 1 ? ' are' : ' is') +
+        ' not a type here, a prefab of the level it was copied from or one that would hold itself' : '';
     if (!copied?.length) return false;
     editor3DStrokeEnd();
     const pasted = editor3DChange((list)=>
@@ -1607,17 +1819,20 @@ function editor3DPaste(offset=vec3())
 // copy the selected objects where they are and select the copies, the clipboard stays as it was
 function editor3DDuplicate()
 {
-    const clipboard = editor3DClipboard;
+    const clipboard = editor3DClipboard, boxes = editor3DClipboardBoxes;
     const done = editor3DCopySelection() === false ? false : editor3DPaste();
     editor3DClipboard = clipboard;
+    editor3DClipboardBoxes = boxes; // what was cut has nothing left to measure
     return done;
 }
 
 ///////////////////////////////////////////////////////////////////////////////
 // the session: opening, playing and closing
 
-// if the level editor is the 3D one: as levelEditor.use3D says, or when a 3D level was loaded
-function editor3DWanted() { return !!render3D && (levelEditor.use3D ?? !!editor3DLevel); }
+// if the level editor is the 3D one: as levelEditor.use3D says, or when a 3D level was loaded, or the game has no
+// 2D level, where the 3D one is a camera to look around with and the 2D one would show nothing
+function editor3DWanted()
+    { return !!render3D && (levelEditor.use3D ?? (!!editor3DLevel || !editorLayers().length)); }
 
 // put every object back where the level has it, and make one the game destroyed again, so what is on screen is
 // what Save writes; a type made by an arrow function made nothing to put back
@@ -1631,11 +1846,13 @@ function editor3DRestore()
         const broken = (p)=> p instanceof Prefab3D && p.parts.some((part)=> part?.destroyed || broken(part));
         if (made instanceof EngineObject3D && !made.destroyed && !broken(made))
             editor3DPlaceInstance(made, object);
-        else if (type.make.prototype && (!made || made.destroyed || broken(made)))
+        // not while a restart makes the level again, whose load would make it a second time
+        else if (type.make.prototype && (!made || made.destroyed || broken(made)) && !editor3DRestartRunning)
             editor3DMakeInstance(object);
     }
     // the blocks and the terrain as the level has them: what play dug, raised or destroyed is not the level's,
-    // and must not be written into it by the next stroke
+    // and must not be written into it by the next stroke; not while a restart makes the level again, as the objects
+    if (editor3DRestartRunning) return;
     editor3DVoxelShow();
     editor3DTerrainShow();
 }
@@ -1644,34 +1861,54 @@ function editor3DRestore()
 function editor3DSetOpen(open)
 {
     open = !!open;
-    if (!debug || editor3DIsOpen === open) return;
+    if (!debug || editor3DIsOpen === open || editor3DClosing) return; // a close made while closing is this one
     if (open)
     {
         editor3DSetFreeCamera(false);
         pointerLockIsActive() && pointerLockExit(); // the game's captured mouse is let go, the editor needs it
-        editor3DLevel || editor3DLevelLoaded({}); // a new level, with nothing loaded
+        editor3DLevel || level3DLoad(levelEditor.use3D ? {} : editor3DScratchLevel()); // a new level, nothing loaded
         editor3DCamera || editor3DCameraStart();
         editor3DGamePaused = paused;
         setPaused(true);
         setDebugOverlay(false); // out of the way of the level
         editor3DIsOpen = true;
         editor3DRestore();
+        inputCapture(editor3DViewOn()); // before the game's hook, which may throw
         editorCall('onOpen');
         editorKeyClashes();
     }
     else
     {
+        // a tool of the game's own still held is let go, its release ends the stroke, however the editor closes; an
+        // error in it is thrown once the game has its pause and input back
+        let released;
+        if (editor3DToolHeld)
+        {
+            editor3DToolHeld = false;
+            editor3DClosing = true; // its release closing the editor is this close, not one more
+            try { editor3DWithView(()=> editorGameTool()?.onRelease?.(editor3DToolAt())); }
+            catch (error) { released = {error}; }
+            finally { editor3DClosing = false, editor3DStrokeEnd(); }
+        }
         editor3DDrag = editor3DHover = undefined;
-        editor3DMouseOnPanel = false; // the panel hides, with no mouseleave
+        editor3DMouseOnPanel = false; // the panel hides, with no pointerleave
+        editorPanelPointers.clear();
         editor3DStrokeEnd();
         while (editor3DPrefabBack()); // the game plays the level, not a prefab that was open
         editor3DAutosaveFlush(); // the game plays on with what the editor has kept
-        editor3DToolHeld = false;
         editor3DIsOpen = false;
         setPaused(editor3DGamePaused);
-        editorCall('onClose');
+        inputCapture(editor3DViewOn()); // the game's input back before its hook, which may throw
+        // closed from inside the editor's view, by a key, onUpdate or a tool of the game's: its hook sees its camera
+        if (editor3DViewCamera && render3D.camera === editor3DCamera)
+        {
+            render3D.camera = editor3DViewCamera;
+            render3D.updateMatrices();
+        }
+        try { editorCall('onClose'); }
+        finally { editor3DViewCamera && (editor3DViewCamera = render3D.camera); }
+        if (released) throw released.error;
     }
-    inputCapture(editor3DViewOn());
 }
 
 // open the editor, a new session starts at the game's camera and a return keeps the editor's
@@ -1692,16 +1929,50 @@ function editor3DClose()
 // switch to playing, from a position when Play from mouse is on
 function editor3DPlay(pos)
 {
+    // inside Edit prefab a point is in the prefab's own space, not the level's, so it plays from where it is
+    pos = editor3DPrefabStack.length ? undefined : pos;
+    // and while a restart makes the level again, with no player put at the mouse, which may be gone
+    const restarting = !!editor3DRestartRunning;
     editor3DSetOpen(false);
-    editor3DPlayFromMouse && pos && editorHas('onPlayFrom') && levelEditor.onPlayFrom(pos.copy());
+    restarting || editor3DPlayFromMouse && pos && editorHas('onPlayFrom') && levelEditor.onPlayFrom(pos.copy());
 }
 
 // rebuild the level through the game's hook and play it
+// an async onRestart still running, so Restart does not call the game's again while it makes the level, which a
+// restart that destroys the level first would make twice; only its promise settling ends the wait, as in 2D
+let editor3DRestartRunning;
+const EDITOR3D_RESTART_WAIT = 'Wait for Restart, it goes on while playing';
 function editor3DRestart()
 {
     if (!editorHas('onRestart')) return;
+    if (editor3DRestartRunning)
+        return void (editor3DPrefabMessage = EDITOR3D_RESTART_WAIT);
     editor3DSetOpen(false);
-    levelEditor.onRestart();
+    let result;
+    try { result = /** @type {any} */ (levelEditor.onRestart()); } // may be async, any thenable
+    catch (error)
+    {
+        // one that throws, with no debug key, still comes back to the editor, as one that rejects does
+        debugKey || editor3DSetOpen(true);
+        throw error;
+    }
+    if (typeof result?.then === 'function')
+    {
+        const token = editor3DRestartRunning = {};
+        const settled = ()=>
+        {
+            if (editor3DRestartRunning !== token) return;
+            editor3DRestartRunning = undefined;
+            editor3DPrefabMessage === EDITOR3D_RESTART_WAIT && (editor3DPrefabMessage = '');
+            // open, it makes what it skipped while the restart ran, a level whose restart failed after the game
+            // destroyed it, opened again during the wait too; with no debug key it comes back now the restart is done
+            editor3DIsOpen ? editor3DRestore() : !debugKey && editor3DSession && editor3DSetOpen(true);
+        };
+        try { result.then(settled, (error)=> { settled(); throw error; }); }
+        catch (error) { settled(); throw error; } // a thenable whose then throws is taken as a reject
+        return; // with no debug key the game plays till it settles, as a restart that fades in needs its frames
+    }
+    debugKey || editor3DSetOpen(true); // with no debug key nothing would come back, so it stays in the editor
 }
 
 // a key as addKey spells it, as the 3D editor's tables have it, by its position: a letter, a digit, a mark by the
@@ -1725,16 +1996,57 @@ const editor3DEdit =
     change(change) { return editor3DChange(change); },
     changePart(name, change) { return editor3DLevelPartNames.includes(name) && editor3DChangePart(name, change); },
     strokeEnd() { editor3DStrokeEnd(); },
-    strokeCancel() { editor3DStrokeCancel(); },
+    strokeCancel()
+    {
+        // inside a change the outer one would write its copy over what it took back
+        ASSERT(!editor3DChanging, 'strokeCancel can not be called inside change');
+        editor3DChanging || editor3DStrokeCancel();
+    },
     place(type, pos3D) { return level3DTypes.has(type) ? editor3DPlace(type, pos3D) : undefined; },
-    setTransform(object, pos3D, rotation, scale3D) { editor3DSetTransform(object, pos3D, rotation, scale3D); },
+    setTransform(object, pos3D, rotation, scale3D)
+    {
+        // a place, a turn and a scale the file keeps, NaN would be saved as null and read back as 0
+        ASSERT(!!editor3DChanging?.includes(object),
+            'setTransform works on an object of the list change gives, inside change: push a new one into the list first');
+        const fine = (v)=> v === undefined || isVector3(v) && isFinite(v.x) && isFinite(v.y) && isFinite(v.z);
+        ASSERT(fine(pos3D) && fine(rotation) && fine(scale3D), 'setTransform takes finite Vector3s', pos3D, rotation,
+            scale3D);
+        fine(pos3D) && fine(rotation) && fine(scale3D) && editor3DSetTransform(object, pos3D, rotation, scale3D);
+    },
     setProperty(object, name, value)
-    { editor3DSetProperty(object, name, value, level3DTypes.get(object.type)?.defaults[name]); },
+    {
+        const type = level3DTypes.get(object.type), d = type && objectPropertyDefault(type.defaults, name);
+        // the file's form of a Color or vector over one, as a value read back from edit3D.objects is
+        value = isColor(d) && typeof value == 'string' ? level3DHexColor(value) ?? value :
+            isVector3(d) && isArray(value) ? level3DVector(value, value) :
+            isVector2(d) && isArray(value) && value.length === 2 && value.every(level3DFinite) ?
+            vec2(value[0], value[1]) : value;
+        // a value of its default's kind, as the 2D one takes, or the load would keep the default: a Color or a vector
+        // only where the default is one, any other value over no default, an object or a list over null, and a
+        // number finite, as JSON keeps NaN and Infinity as null
+        const vector = (v)=> isColor(v) || isVector2(v) || isVector3(v);
+        const kind = (v)=> v === undefined ? 'none' : isColor(v) ? 'a Color' : isVector3(v) ? 'a Vector3' :
+            isVector2(v) ? 'a Vector2' : objectPropertyKindName(v);
+        const fits = (typeof value != 'number' || isFinite(value)) &&
+            (vector(value) || vector(d) ? kind(value) === kind(d) :
+            d === undefined || (d === null ? typeof value === 'object' :
+            typeof value === typeof d && value !== null && isArray(value) === isArray(d)));
+        ASSERT(!!editor3DChanging?.includes(object),
+            'setProperty works on an object of the list change gives, inside change');
+        ASSERT(fits, `setProperty: ${name} can not be ${typeof value == 'number' ? value : kind(value)}, ` +
+            `its default is ${kind(d)}`);
+        fits && editor3DSetProperty(object, name, value, d);
+    },
     pos(object) { return editor3DPos(object); },
     rotation(object) { return editor3DRotation(object); },
     scale(object) { return editor3DScale(object); },
     mousePoint() { return editor3DIsOpen && !editor3DMouseOnPanel ? editor3DWithView(editor3DMousePoint) : undefined; },
-    undo(redo=false) { return editor3DUndo(redo); },
+    undo(redo=false)
+    {
+        // inside a change the outer one would write its copy over the undo, and its stroke clear the redo
+        ASSERT(!editor3DChanging, 'undo can not be called inside change');
+        return !editor3DChanging && editor3DUndo(redo);
+    },
     toJSON() { return editor3DLevel ? editor3DLevelJSON() : ''; },
 };
 
@@ -1743,7 +2055,9 @@ const editor3DEdit =
 if (debug)
     editorOther = {wanted: editor3DWanted, isOpen: ()=> editor3DIsOpen, active: ()=> editor3DIsOpen || editor3DSession,
         open: editor3DOpen, close: editor3DClose, edit: editor3DEdit,
-        hasKey: (name, ctrl)=> !!(ctrl ? editor3DCtrlKeys : editor3DKeys)[editor3DKeyCode(name)]};
+        hasKey: (name, ctrl)=> ctrl ? !!editor3DCtrlKeys[name.toLowerCase()] || !!editor3DCtrlKeys[
+            editor3DKeyCode(name).replace(/^Key/, '').toLowerCase()] : !!editor3DKeys[editor3DKeyCode(name)] ||
+            name === '?' || editor3DKeyCode(name) === 'Slash'};
 
 // pick a tool of the editor's own, which puts a tool of the game's down
 function editor3DPickTool(tool)
@@ -1756,6 +2070,10 @@ function editor3DPickTool(tool)
 // since picking one of those puts the game's tool down
 let editor3DToolHeld = false, editor3DToolName, editor3DToolPicked = [];
 
+// a type placed by the press still held: the undo count after it and the brush and tool before it, see the pinch in
+// editor3DEditorUpdate
+let editor3DPlacedHeld;
+
 // what a tool's callbacks are given: where the mouse is on the level or the ground, its ray, and the keys held
 function editor3DToolAt(ray=render3D.screenToRay(mousePosScreen), shift=false, ctrl=false)
 { return {pos: editor3DMouseOnPanel ? undefined : editor3DSurface(ray), cell: undefined, ray, shift, ctrl}; }
@@ -1766,12 +2084,25 @@ function editor3DToolUpdate(ray, idle, shift, ctrl)
 {
     const picked = [editor3DTool, editor3DBrush];
     if (levelEditor.tool !== editor3DToolName)
+    {
+        // switched by the game while a press is held: the held tool is released, it or the editor's own drag ends as
+        // it is, one undo, and the new tool waits for a press of its own
+        const held = editor3DToolHeld, oldTool = levelEditor.tools[editor3DToolName];
+        if (held || editor3DDrag)
+        {
+            editor3DToolHeld = false, editor3DDrag = undefined;
+            editor3DToolName = levelEditor.tool, editor3DToolPicked = picked;
+            try { held && oldTool?.onRelease?.(editor3DToolAt(ray, shift, ctrl)); }
+            finally { editor3DStrokeEnd(); }
+        }
         editor3DToolName = levelEditor.tool, editor3DToolPicked = picked; // turned on, or off, by its key or button
+    }
     else if (picked.some((value, i)=> value !== editor3DToolPicked[i]))
         levelEditor.tool = editor3DToolName = undefined; // a tool or a type of the editor's was picked
     const tool = editorGameTool();
     if (!tool)
     {
+        editor3DToolHeld && editor3DStrokeEnd(); // put down while held: its stroke ends as it is, one undo
         editor3DToolHeld = false;
         return false;
     }
@@ -1783,14 +2114,30 @@ function editor3DToolUpdate(ray, idle, shift, ctrl)
         editor3DToolHeld = false;
     }
     else if (idle && mouseWasPressed(0))
-        editor3DToolHeld = tool.onPress?.(at) !== false;
+    {
+        // a held press let go and pressed again within one frame is released first, its own undo, and the new
+        // press is not made if that release put the tool down or closed the editor
+        if (editor3DToolHeld)
+        {
+            editor3DToolHeld = false;
+            try { tool.onRelease?.(at); }
+            finally { editor3DStrokeEnd(); }
+            if (levelEditor.tool !== editor3DToolName || !editor3DIsOpen)
+                return true;
+        }
+        // a press that is not held, as one returning false, throwing or closing the editor, ends the stroke it made,
+        // so the next press's edit is not one undo with it
+        try { editor3DToolHeld = tool.onPress?.(at) !== false && editor3DIsOpen; }
+        finally { editor3DToolHeld || editor3DStrokeEnd(); }
+    }
     else if (editor3DToolHeld && mouseIsDown(0))
         tool.onDrag?.(at);
     if (editor3DToolHeld && !mouseIsDown(0))
     {
-        tool.onRelease?.(at);
-        editor3DStrokeEnd();
+        // let go first and the stroke ended whatever the release does, so one that throws is not released again
         editor3DToolHeld = false;
+        try { tool.onRelease?.(at); }
+        finally { editor3DStrokeEnd(); }
     }
     return true;
 }
@@ -1801,8 +2148,8 @@ function editor3DDrawGame()
     if (!editor3DIsOpen) return;
     editorCall('onDraw');
     const held = (...codes)=> inputCaptureRead(()=> codes.some((code)=> keyIsDown(code)));
-    editorGameTool()?.onDraw?.(editor3DToolAt(undefined, held('ShiftLeft', 'ShiftRight'),
-        held('ControlLeft', 'ControlRight', 'MetaLeft', 'MetaRight')));
+    editorToolDraw(()=> editorGameTool()?.onDraw?.(editor3DToolAt(undefined, held('ShiftLeft', 'ShiftRight'),
+        held('ControlLeft', 'ControlRight', 'MetaLeft', 'MetaRight'))));
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -1831,6 +2178,17 @@ function editor3DLevelJSON(level=editor3DLevel)
     const list = (isArray(objects) ? objects : []).map((o)=> '    ' + editor3DJSON(o));
     lines.push('"objects": [' + (list.length ? '\n' + list.join(',\n') + '\n  ]' : ']'));
     return '{\n  ' + lines.join(',\n  ') + '\n}\n';
+}
+
+// the empty level the editor makes for a 3D game with no level has no autosave: every such level has the same key,
+// so on a page that runs many games, as the example browser does, one game's edits would come back in the next;
+// Save still writes it, and a game that set use3D, to make its levels from nothing, keeps its autosave
+const editor3DScratchLevels = new WeakSet;
+function editor3DScratchLevel()
+{
+    const level = {};
+    editor3DScratchLevels.add(level);
+    return level;
 }
 
 // every page keeps its own autosaves, one for each level by its key
@@ -1863,7 +2221,8 @@ function editor3DAutosave(level=editor3DLevel, known)
     }
     editor3DAutosaveWaiting.delete(level); // written now
     const record = known ?? editor3DRecords.get(level);
-    if (!record || record.pending) return; // edits waiting to be applied keep their autosave
+    // edits waiting to be applied keep their autosave, and the editor's own empty level has none
+    if (!record || record.pending || editor3DScratchLevels.has(level)) return;
     const saves = editor3DSaves(), objects = isArray(level.objects) ? level.objects : [];
     const parts = editor3DLevelParts(level);
     // the level as it was loaded has nothing to keep; one a Save wrote is kept until a reload shows the file has it,
@@ -1871,8 +2230,8 @@ function editor3DAutosave(level=editor3DLevel, known)
     if (editor3DSame(objects, record.original) && editor3DSame(parts, record.originalParts) && !record.savedHash)
         delete saves[record.key];
     else
-        saves[record.key] = {hash: record.hash, savedHash: record.savedHash, objects: editor3DCopy(objects),
-            ...parts};
+        editorSavesKeep(saves, record.key, {hash: record.hash, savedHash: record.savedHash,
+            objects: editor3DCopy(objects), ...parts});
     const failed = editorSaveFailed, size = editorAutosaveSize; // the 2D editor's flag and size are its own
     editor3DSaveFailed = editorWriteSaves(saves, record.key, editor3DSaveName());
     editor3DAutosaveSize = editorAutosaveSize;
@@ -1908,7 +2267,7 @@ function editor3DAutosaveFlush()
 function editor3DApplyPending()
 {
     const record = editor3DRecords.get(editor3DLevel), saved = record?.pending;
-    if (!saved || !isArray(saved.objects)) return false;
+    if (!saved || !isArray(saved.objects) || editor3DRestartRunning) return editor3DEditsWait(), false;
     record.pending = undefined;
     editor3DFixIds(saved.objects);
     editor3DChange((list)=> { list.length = 0; list.push(...editor3DCopy(saved.objects)); });
@@ -1933,7 +2292,7 @@ function editor3DDropPending()
 function editor3DRevert()
 {
     const record = editor3DRecords.get(editor3DLevel);
-    if (!record) return false;
+    if (!record || editor3DRestartRunning) return editor3DEditsWait(), false;
     record.pending = undefined;
     if (editor3DSame(editor3DObjects(), record.original) && editor3DSame(editor3DLevelParts(), record.originalParts))
         return editor3DAutosave(), false;
@@ -1996,19 +2355,26 @@ async function editor3DSave(pickAgain=false)
 // write one save of a level, the one before it done
 async function editor3DSaveText(level, record, text, pickAgain)
 {
-    const file = JSON.parse(text), written = editor3DCopy(file.objects), writtenParts = editor3DLevelParts(file);
+    const file = JSON.parse(text), writtenObjects = editor3DCopy(file.objects);
+    const writtenParts = editor3DLevelParts(file);
     const picker = /** @type {any} */ (globalThis).showSaveFilePicker;
     const fileKey = (globalThis.location?.pathname ?? '') + ' 3D ' + record.key;
+    let written = false;
     if (picker)
     {
         try
         {
             if (!pickAgain && !record.fileHandle)
             {
+                // a handle that can not ask, its permission call throwing, is passed by for the picker, as in 2D
                 const handle = await editorFileStore.get(fileKey), mode = {mode: 'readwrite'};
-                if (handle && (await handle.queryPermission(mode) === 'granted' ||
-                    await handle.requestPermission(mode) === 'granted'))
-                    record.fileHandle = handle;
+                try
+                {
+                    if (handle && (await handle.queryPermission(mode) === 'granted' ||
+                        await handle.requestPermission(mode) === 'granted'))
+                        record.fileHandle = handle;
+                }
+                catch {}
             }
             if (pickAgain || !record.fileHandle)
             {
@@ -2019,21 +2385,28 @@ async function editor3DSaveText(level, record, text, pickAgain)
             const writable = await record.fileHandle.createWritable();
             await writable.write(text);
             await writable.close();
-            if (record.fileHandle.name === record.fileName)
-            {
-                record.original = written;
-                record.originalParts = writtenParts;
-                record.savedHash = editor3DContentHash(written, writtenParts);
-                editor3DAutosave(level);
-            }
-            return 'written';
+            written = true;
         }
         catch (error)
         {
             if (error?.name === 'AbortError') return; // the picker was closed, nothing saved
             record.fileHandle = undefined; // a file it could not write, a download instead, and not kept
             editorFileStore.set(fileKey, undefined);
+            console.warn(`LittleJS editor: ${record.fileName} could not be written, downloaded instead`, error);
         }
+    }
+    if (written)
+    {
+        // outside the write's catch, so an error here is its own and not a failed write that downloads a copy;
+        // the browser gives the picked file's name but not its folder, so the name is what says it is the level's
+        if (record.fileHandle.name === record.fileName)
+        {
+            record.original = writtenObjects;
+            record.originalParts = writtenParts;
+            record.savedHash = editor3DContentHash(writtenObjects, writtenParts);
+            editor3DAutosave(level);
+        }
+        return 'written';
     }
     saveText(text, record.fileName, 'application/json');
     return 'downloaded';
@@ -2074,12 +2447,16 @@ let editor3DHover;
 let editor3DOrbitPivot;
 
 // the middle of the selection, where the handles are
-function editor3DSelectionCenter()
+// the middle of the selection's bodies, or with the Rotate tool of the places they turn about
+function editor3DSelectionCenter(pivots=editor3DTool === 'rotate')
 {
-    const selected = editor3DSelected();
+    const selected = editor3DSelected(), at = pivots ? editor3DPos : editor3DBodyPos;
     if (selected.length)
-        return selected.reduce((sum, o)=> sum.add(editor3DPos(o)), vec3()).scale(1 / selected.length);
+        return selected.reduce((sum, o)=> sum.add(at(o)), vec3()).scale(1 / selected.length);
 }
+
+// where an object's body is: its place, with what its type moved it by, the middle of a prefab instance's parts
+const editor3DBodyPos = (object)=> editor3DPos(object).add(editor3DBoxOffset(object));
 
 // the handles of the tool on the selection, each {kind, axis, center, length, direction or axes, points}: Move has
 // an arrow along each world axis and a square between each pair, Rotate a ring for the pitch, yaw and roll of the
@@ -2132,6 +2509,8 @@ function editor3DHandleAt(screenPos)
         // a ring seen edge on is a line on screen and the mouse's ray runs along its plane, it can not be dragged
         const {points, center} = handle, toward = center.subtract(editor3DCamera.pos).normalize();
         if (handle.kind === 'ring' && abs(handle.axes.axis.dot(toward)) < .15) continue;
+        // so is a Move square, its drag across a plane the ray runs along would run away
+        if (handle.kind === 'plane' && abs(handle.direction.dot(toward)) < .15) continue;
 
         // an arrow or scale handle seen end on is a dot over the object, which is left for the object's body
         if (points.length === 2)
@@ -2162,7 +2541,7 @@ function editor3DPickAt(ray)
     for (const object of editor3DObjects())
     {
         const parts = editor3DVisible(object) ? editor3DParts(editor3DInstances.get(object.id)) : [];
-        let distance = parts.length ? undefined : raycastBox(ray, editor3DPos(object), vec3(1));
+        let distance = parts.length ? undefined : raycastBox(ray, editor3DBodyPos(object), vec3(1));
         for (const part of parts)
         {
             const d = render3DRaycastObject(ray, part);
@@ -2221,7 +2600,12 @@ function editor3DPress(mouse, ray, shift)
     }
     if (editor3DBrush)
     {
-        editor3DPlaceAt(editor3DBrush, ray);
+        // the brush stays when nothing was placed, on nothing or on a level whose autosave waits; what was placed is
+        // kept while the press is held, so a pinch can take it back
+        const brush = editor3DBrush, tool = editor3DTool;
+        if (!editor3DPlaceAt(editor3DBrush, ray)) return;
+        // only while the button is down, a quick tap let go before this step is done with
+        mouseIsDown(0) && (editor3DPlacedHeld = {undo: editor3DUndoList.length, brush, tool});
         shift || (editor3DBrush = undefined);
         editor3DTool = 'move';
         return;
@@ -2245,21 +2629,22 @@ function editor3DPress(mouse, ray, shift)
 
     // a drag of its body moves it level, at its height, so it stays under the mouse; seen from the side, where the
     // mouse's ray runs along that plane, it moves across the view instead, in the upright plane facing it
-    const pos = editor3DPos(editor3DObject(id)), forward = editor3DCamera.getForward();
+    const pos = editor3DBodyPos(editor3DObject(id)), forward = editor3DCamera.getForward();
     const side = abs(ray.direction.y) < .2 && vec3(forward.x, 0, forward.z).normalize();
     const normal = side && side.lengthSquared() ? side : EDITOR3D_UP;
     editor3DDrag = {kind: 'body', id, from, moving: false, ignore: editor3DSelectedInstances(), normal,
         start: editor3DDragStart(), level: editor3DPlanePoint(ray, pos, normal) ?? pos};
 }
 
-// place an object of a type where a ray lands, standing on what is there, snapped, selected, as one undo
+// place an object of a type where a ray lands, standing on what is there, snapped, selected, as one undo; true
+// when one was placed
 function editor3DPlaceAt(type, ray)
 {
     const point = editor3DSurface(ray);
-    if (!point) return;
+    if (!point) return false;
     editor3DStrokeEnd();
     const id = editor3DPlace(type, point);
-    if (id === undefined) return;
+    if (id === undefined) return false;
     const object = editor3DObject(id), size = editor3DSize(object), offset = editor3DBoxOffset(object);
     const ignore = new Set(editor3DParts(editor3DInstances.get(id)));
     const snapped = editor3DSnapPos(editor3DRest(point, size), size, editor3DGrid ? editor3DMoveStep : 0);
@@ -2268,6 +2653,7 @@ function editor3DPlaceAt(type, ray)
     const to = vec3(snapped.x, y, snapped.z).subtract(offset);
     editor3DChange((list)=> editor3DSetTransform(list.find((o)=> o.id === id), to));
     editor3DStrokeEnd();
+    return true;
 }
 
 // the mouse moved with a drag held: the selection goes from where the drag started to where the mouse says
@@ -2370,7 +2756,7 @@ function editor3DDragEnd(drag, mouse)
     const high = vec2(max(from.x, mouse.x), max(from.y, mouse.y));
     for (const object of editor3DObjects())
     {
-        const at = render3D.worldToScreen(editor3DPos(object));
+        const at = render3D.worldToScreen(editor3DBodyPos(object));
         at && at.x >= low.x && at.x <= high.x && at.y >= low.y && at.y <= high.y &&
             editor3DSelection.add(object.id);
     }
@@ -2396,10 +2782,10 @@ function editor3DViewPoint() { return editor3DScreenPoint(mainCanvasSize.scale(.
 // move the camera back along its view until the selection is in the middle and fits
 function editor3DFrame()
 {
-    const center = editor3DSelectionCenter(), camera = editor3DCamera;
+    const center = editor3DSelectionCenter(false), camera = editor3DCamera;
     if (!center) return false;
     const radius = editor3DSelected().reduce((r, o)=>
-        max(r, editor3DPos(o).distance(center) + editor3DSize(o).length() / 2), 0);
+        max(r, editor3DBodyPos(o).distance(center) + editor3DSize(o).length() / 2), 0);
     camera.pos = center.subtract(camera.getForward().scale(max(radius * 2.5, 3)));
     render3D.updateMatrices();
 }
@@ -2426,11 +2812,12 @@ function editor3DDropSelection()
 // the first of them; where they were when the mouse is over nothing
 function editor3DPasteAtMouse()
 {
-    const copied = editor3DClipboard, point = !editor3DMouseOnPanel && editor3DMousePoint();
-    if (!copied?.length) return false;
+    const copied = editor3DPasteList(), point = !editor3DMouseOnPanel && editor3DMousePoint();
+    if (!copied?.length) return editor3DPaste(); // which says what it left out
     if (!point) return editor3DPaste();
-    const center = copied.reduce((sum, o)=> sum.add(editor3DPos(o)), vec3()).scale(1 / copied.length);
     const box = (o)=> editor3DClipboardBoxes.get(o) ?? {size: editor3DSize(o), offset: editor3DBoxOffset(o)};
+    // the middle of their bodies under the mouse, as Place puts a body
+    const center = copied.reduce((sum, o)=> sum.add(editor3DPos(o).add(box(o).offset)), vec3()).scale(1 / copied.length);
     const bottom = copied.reduce((low, o)=> min(low, editor3DPos(o).y + box(o).offset.y - box(o).size.y / 2), Infinity);
     const first = copied[0], size = box(first).size, was = editor3DPos(first).add(box(first).offset); // its box's middle
     const snapped = editor3DSnapPos(was.add(vec3(point.x - center.x, 0, point.z - center.z)), size,
@@ -2450,7 +2837,7 @@ const editor3DKeys =
     KeyR: ()=> { editor3DPickTool('scale'); },
     KeyB: ()=> { editor3DPickTool('blocks'); editor3DBrush = undefined; },
     KeyT: ()=> { editor3DPickTool('terrain'); editor3DBrush = undefined; },
-    KeyP: ()=> editor3DTool === 'blocks' && editor3DVoxelPick(render3D.screenToRay(mousePosScreen)),
+    KeyP: ()=> !editor3DMouseOnPanel && editor3DTool === 'blocks' && editor3DVoxelPick(render3D.screenToRay(mousePosScreen)),
     KeyX: ()=> editor3DTool === 'terrain' ? editor3DTerrainNextBrush() :
         editor3DTool === 'blocks' && (editor3DBlockBox = !editor3DBlockBox),
     KeyG: ()=> { editor3DGrid = !editor3DGrid; },
@@ -2460,19 +2847,26 @@ const editor3DKeys =
     Delete: ()=> editor3DDelete(),
     Backspace: ()=> editor3DSelection.size ? editor3DDelete() : editor3DPrefabBack(),
     Enter: ()=> editor3DPrefabEnter(),
-    Slash: ()=> { editor3DHelp = !editor3DHelp; },
+
 };
 /** @type {Object<string, function(boolean=): any>} */
+// with Ctrl or Cmd, by the letter printed on the key, so undo is Z on every layout, AZERTY and QWERTZ too, where by
+// position it was W or Y; read by the editor's own listener, see editor3DLetterPressed
 const editor3DCtrlKeys =
 {
-    KeyZ: (shift)=> editor3DUndo(shift),
-    KeyY: ()=> editor3DUndo(true),
-    KeyC: ()=> editor3DCopySelection(),
-    KeyX: ()=> editor3DCut(),
-    KeyV: ()=> editor3DPasteAtMouse(),
-    KeyD: ()=> editor3DDuplicate(),
-    KeyG: (shift)=> shift ? editor3DUnpack() : editor3DMakePrefab() === true,
+    z: (shift)=> editor3DUndo(shift),
+    y: ()=> editor3DUndo(true),
+    c: ()=> editor3DCopySelection(),
+    x: ()=> editor3DCut(),
+    v: ()=> editor3DPasteAtMouse(),
+    d: ()=> editor3DDuplicate(),
+    g: (shift)=> shift ? editor3DUnpack() : editor3DMakePrefab() === true,
 };
+
+// a key pressed with Ctrl or Cmd since the last update, by its printed letter, and ? for help, by what it types,
+// which the update acts on; the engine's input keeps codes, the position of a key, which the fly and tool keys use
+/** @type {{letter: string, ctrl: boolean, shift: boolean}|undefined} */
+let editor3DLetterPressed;
 
 // the camera: the right button looks and the keys fly while it is held, the middle button or Space and the left
 // pans, Alt and the left orbits the selection, and the wheel zooms toward what is under the mouse
@@ -2495,7 +2889,7 @@ function editor3DCameraUpdate(seconds, shift, alt)
     else if (alt && mouseIsDown(0))
     {
         if (mouseWasPressed(0) || !editor3DOrbitPivot)
-            editor3DOrbitPivot = editor3DSelectionCenter() ?? editor3DViewPoint() ?? ahead();
+            editor3DOrbitPivot = editor3DSelectionCenter(false) ?? editor3DViewPoint() ?? ahead();
         const pivot = editor3DOrbitPivot, distance = camera.pos.distance(pivot);
         editor3DFly(camera, vec3(), delta, 0);
         camera.pos = pivot.subtract(camera.getForward().scale(distance));
@@ -2530,20 +2924,36 @@ function editor3DEditorUpdate(seconds)
             editor3DToolHeld = false;
         }
         else
-            editor3DDrag ? editor3DDragCancel() : editor3DPlay(editor3DMousePoint());
+        {
+            if (editor3DDrag) editor3DDragCancel();
+            else
+            {
+                // over the panel, from where the mouse last was on the level, as the 2D editor plays
+                const pos = editor3DScreenPoint(editor3DMouseOnPanel && editor3DMouseScreen || mousePosScreen);
+                editor3DAfterView = ()=> editor3DPlay(pos); // once the view is handed back, see editor3DUpdate
+            }
+        }
         return;
     }
 
-    // 0 exits the editor; cleared, so debugKeysAlways does not open it again in the same step
-    if (keyWasPressed('Digit0'))
+    // a digit pressed while a tool of the game's own is held is taken, so its press ends with its release, and 0
+    // does not close the editor under it
+    for (let i = 0; editor3DToolHeld && i <= 9; ++i)
+        keyWasPressed('Digit' + i) && inputClearKey('Digit' + i);
+
+    // 0 exits the editor; cleared, so debugKeysAlways does not open it again in the same step; not with Ctrl or
+    // Cmd, the browser's zoom reset
+    const ctrlHeld = ['ControlLeft', 'ControlRight', 'MetaLeft', 'MetaRight'].some((key)=> keyIsDown(key));
+    if (keyWasPressed('Digit0') && !ctrlHeld)
     {
         inputClearKey('Digit0');
-        editor3DClose();
+        editor3DAfterView = editor3DClose; // once the view is handed back, see editor3DUpdate
         return;
     }
 
     editor3DCameraUpdate(seconds, shift, alt);
     const looking = mouseIsDown(2), cameraDrag = looking || mouseIsDown(1) || keyIsDown('Space') || alt;
+    editor3DMouseOnPanel || (editor3DMouseScreen = mousePosScreen.copy());
 
     // the keys, which wait for a drag to end, and fly while the right button is held
     if (!editor3DDrag && !looking && !editor3DToolHeld)
@@ -2556,10 +2966,38 @@ function editor3DEditorUpdate(seconds)
             if (withCtrl !== ctrl) continue;
             taken.add(code);
             keyWasPressed(code) && key.action.call(levelEditor, shift);
+            if (!editor3DIsOpen) return; // the game's key closed it, the rest of the update is not for a closed editor
         }
-        for (const [code, action] of Object.entries(ctrl ? editor3DCtrlKeys : editor3DKeys))
-            taken.has(code) || keyWasPressed(code) && action(shift);
+        if (!ctrl)
+            for (const [code, action] of Object.entries(editor3DKeys))
+                taken.has(code) || keyWasPressed(code) && action(shift);
+        // the letters, by what the key prints; a press of a game's own key was left out by the listener, so the key
+        // that prints the letter on another layout, QWERTZ's Z where a game took Ctrl on the Y position, still works
+        const pressed = editor3DLetterPressed;
+        editor3DLetterPressed = undefined;
+        if (pressed && pressed.ctrl === ctrl)
+            pressed.letter === '?' ? editor3DHelp = !editor3DHelp :
+                pressed.ctrl && editor3DCtrlKeys[pressed.letter]?.(pressed.shift);
     }
+    else
+        editor3DLetterPressed = undefined; // a key pressed during a drag is not kept for after it
+
+    // the second finger of a pinch took the press over, as in the 2D editor: what its first finger began is taken
+    // back, a drag, a block or a terrain stroke, a held tool's press with no release, a type it placed, and the press
+    // is spent, so two fingers landing in one frame are no quick click
+    if (inputPinchReleased)
+    {
+        editor3DDrag ? editor3DDragCancel() : editor3DStrokeCancel();
+        editor3DToolHeld = false;
+        const placed = editor3DPlacedHeld;
+        if (placed && editor3DUndoList.length === placed.undo && editor3DUndo())
+        {
+            editor3DRedoList.pop();
+            editor3DBrush = placed.brush, editor3DTool = placed.tool;
+        }
+        inputClearKey(0);
+    }
+    mouseIsDown(0) || (editor3DPlacedHeld = undefined);
 
     // a right press during a drag puts it back
     if (editor3DDrag && mouseWasPressed(2))
@@ -2569,7 +3007,8 @@ function editor3DEditorUpdate(seconds)
     idle && mouseWasPressed(0) && editor3DRecords.get(editor3DLevel)?.pending && editorPendingNudge();
     editor3DHover = idle ? editor3DHandleAt(mouse) : undefined;
     editorCall('onUpdate');
-    if (editor3DToolUpdate(ray, idle, shift, ctrl)) return; // a tool of the game's own has the mouse
+    if (!editor3DIsOpen) return; // closed by the game's onUpdate
+    if (editor3DToolUpdate(ray, idle, shift, ctrl) || !editor3DIsOpen) return; // a tool of the game's own has the mouse
 
     // the Blocks tool takes the mouse while the level has a map: Shift removes, Ctrl repaints
     // a type picked to place is placed, whichever tool is on
@@ -2600,7 +3039,20 @@ if (debug && globalThis.document?.addEventListener)
 {
     document.addEventListener('keydown', (e)=>
     {
-        if (editor3DIsOpen && (e.ctrlKey || e.metaKey) && /^Key[ZYCXVDG]$/.test(e.code) && !editorIsTextField(e.target))
+        if (!editor3DIsOpen || editorIsTextField(e.target)) return;
+        const ctrl = e.ctrlKey || e.metaKey;
+        // a key of the game's own, Ctrl+S or F5, is the game's: its action runs in the update, after this
+        const own = Object.keys(levelEditor.keys).some((spelled)=> spelled.startsWith('ctrl+') === ctrl &&
+            editor3DKeyCode(spelled.slice(spelled.startsWith('ctrl+') ? 5 : 0)) === e.code);
+        // the Ctrl shortcuts and ? by the letter the key prints, kept for the update; a letter that is not Latin, a
+        // Cyrillic or Greek layout's, goes by the key's position, as the 2D editor reads it; a game's own key on the
+        // press goes first and the editor's is not run
+        let letter = typeof e.key === 'string' && e.key.length === 1 ? e.key.toLowerCase() : '';
+        if (letter && !/[a-z?]/.test(letter) && /\p{L}/u.test(letter))
+            letter = e.code?.match(/^Key([A-Z])$/)?.[1].toLowerCase() ?? letter;
+        const shortcut = !own && (ctrl ? !!editor3DCtrlKeys[letter] : letter === '?');
+        shortcut && !e.repeat && !e.altKey && (editor3DLetterPressed = {letter, ctrl, shift: e.shiftKey});
+        if (own || ctrl && shortcut)
             e.preventDefault();
     });
     // a page going away writes what is waiting, the last event it is sure to get
@@ -2638,7 +3090,7 @@ function editor3DHint()
     if (editorGameTool()) return editorGameTool().hint || levelEditor.tool;
     if (editor3DDrag)
         return editor3DDrag.kind === 'box' ? 'Let go to select what is inside' :
-            'Esc or right click puts it back · Ctrl flips the snap';
+            editorKeyText('Esc or right click puts it back · Ctrl flips the snap');
     if (inputCaptureRead(()=> mouseIsDown(2)))
         return 'WASD and QE fly · Shift faster · the wheel sets the speed';
     if (editor3DBrush)
@@ -2667,11 +3119,15 @@ function editor3DSetSelectedTransform(field, value)
 {
     const selected = editor3DSelected(), id = selected[0]?.id;
     if (selected.length !== 1 || !isVector3(value)) return false;
+    // a scale at least .01 on each axis, as the Scale handles keep it, its sign kept so a mirror stays one
+    const least = (n)=> abs(n) < .01 ? (n < 0 ? -.01 : .01) : n;
+    field === 'scale' && (value = vec3(least(value.x), least(value.y), least(value.z)));
     editor3DStrokeEnd();
-    editor3DChange((list)=> editor3DSetTransform(list.find((o)=> o.id === id), field === 'pos' ? value : undefined,
-        field === 'rotation' ? value : undefined, field === 'scale' ? value : undefined));
+    const changed = editor3DChange((list)=> editor3DSetTransform(list.find((o)=> o.id === id),
+        field === 'pos' ? value : undefined, field === 'rotation' ? value : undefined,
+        field === 'scale' ? value : undefined));
     editor3DStrokeEnd();
-    return true;
+    return changed; // false when refused, an autosave waiting, or when nothing changed
 }
 
 // set a property of the one selected object, from the panel, as one undo; the value has the type of its default
@@ -2684,9 +3140,9 @@ function editor3DSetSelectedProperty(name, value)
         isVector2(d) ? isVector2(value) : typeof value === typeof d;
     if (selected.length !== 1 || !editor3DPropertyEditable(d) || !sameType) return false;
     editor3DStrokeEnd();
-    editor3DChange((list)=> editor3DSetProperty(list.find((o)=> o.id === id), name, value, d));
+    const changed = editor3DChange((list)=> editor3DSetProperty(list.find((o)=> o.id === id), name, value, d));
     editor3DStrokeEnd();
-    return true;
+    return changed; // false when refused, an autosave waiting, or when nothing changed
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -2735,7 +3191,7 @@ function editor3DBoxMatrix(object)
 {
     const made = editor3DVisible(object), bounds = made?.mesh && (made.mesh.bounds || made.mesh.getBounds());
     if (!made)
-        return buildMatrix(editor3DPos(object));
+        return buildMatrix(editor3DBodyPos(object)); // where its type put it
     const box = editor3DPrefabBox(made);
     if (box)
         return buildMatrix(box.pos, undefined, box.size);
@@ -2866,7 +3322,7 @@ function editor3DDrawLabels()
     for (const object of editor3DObjects())
     {
         if (editor3DVisible(object)) continue;
-        const at = render3D.worldToScreen(editor3DPos(object));
+        const at = render3D.worldToScreen(editor3DBodyPos(object)); // where its box is drawn
         at && drawTextScreen(object.type + '', at, 14, WHITE, 3, BLACK);
     }
     const drag = editor3DDrag;
@@ -2891,10 +3347,13 @@ function editor3DPanelInit()
         'border-radius:4px;z-index:9999;user-select:none');
 
     // a click or touch on the panel is not the level's, a mouse up still goes on so a drag can let go
-    for (const type of ['mousedown','wheel','touchstart','touchmove','touchend','touchcancel'])
+    for (const type of ['mousedown','wheel','touchstart','touchmove'])
         panel.addEventListener(type, (e)=> e.stopPropagation());
-    panel.addEventListener('mouseenter', ()=> editor3DMouseOnPanel = true);
-    panel.addEventListener('mouseleave', ()=> editor3DMouseOnPanel = false);
+    // pointer events, as a finger lifted leaves the panel; a tap's mouse events entered it and never left
+    // each pointer over it by its id, so a finger lifting off it leaves a mouse still over it on it
+    panel.addEventListener('pointerenter', (e)=> (editorPanelPointers.add(e.pointerId), editor3DMouseOnPanel = true));
+    panel.addEventListener('pointerleave', (e)=>
+        (editorPanelPointers.delete(e.pointerId), editor3DMouseOnPanel = editorPanelPointers.size > 0));
 
     const box = 'margin:4px 0;padding:4px;background:#222;border-radius:3px';
     const row = (parent=panel)=> editorElement('div', parent, 'display:flex;gap:4px;margin:4px 0;flex-wrap:wrap');
@@ -2928,9 +3387,12 @@ function editor3DPanelInit()
 
     editorElement('div', panel, 'font-weight:bold', '3D Level Editor');
     const top = row();
-    button(top, 'Play', ()=> editor3DPlay(editor3DViewPoint()), 'Esc, and Esc again comes back to the editor');
-    const restart = button(top, 'Restart', editor3DRestart, 'Rebuild the level and play it');
-    button(top, 'Exit', ()=> levelEditor.close(), '0, then Esc opens the debug overlay again');
+    // with no debug key nothing comes back from playing, so there is no Play, shown or not as the panel updates
+    const play = button(top, 'Play', ()=> editor3DPlay(editor3DViewPoint()),
+        editorKeyText('Esc, and Esc again comes back to the editor'));
+    const restart = button(top, 'Restart', editor3DRestart, 'Rebuild the level and play it, or with no debug key ' +
+        'rebuild it and stay');
+    button(top, 'Exit', ()=> levelEditor.close(), editorKeyText('0, then Esc opens the debug overlay again') || '0');
     const undo = row();
     button(undo, 'Undo', ()=> editor3DUndo(), 'Ctrl+Z');
     button(undo, 'Redo', ()=> editor3DUndo(true), 'Ctrl+Y');
@@ -3008,7 +3470,7 @@ function editor3DPanelInit()
         'Put the level back as its file has it, or as Save last wrote it; Undo brings the edits back');
     /** @type {any} */ (globalThis).showSaveFilePicker || (saveAs.style.display = 'none');
     const playFrom = check(panel, 'Play from mouse', (on)=> editor3DPlayFromMouse = on,
-        'Escape starts play with the player at the mouse, Play at the middle of the view');
+        editorKeyText('Escape starts play with the player at the mouse, Play at the middle of the view'));
 
     const storage = editorElement('div', panel, 'color:#f86;margin-top:4px',
         'Autosave failed, storage is full: Save to a file');
@@ -3016,12 +3478,12 @@ function editor3DPanelInit()
     const hint = editorElement('div', panel, 'color:#8ab;margin-top:4px');
     const help = editorElement('div', panel, 'color:#aaa;margin-top:4px;border-top:1px solid #444;padding-top:4px');
     for (const line of editor3DHelpLines)
-        editorElement('div', help, 'margin:2px 0', line);
+        editorElement('div', help, 'margin:2px 0', editorKeyText(line));
     const gameHelp = editorElement('div', help);
     button(help, 'Close', ()=> editor3DHelp = false, '?');
 
-    editor3DPanelParts = {game, gameHelp, restart, pending, toolButtons, grid, moveStep, rotateStep, scaleStep, ground, ownAxes, types, prefabBox, prefabOpen, prefabName, prefabUnsaved, prefabNote,
-        properties, blocks, terrainBox, sceneOn, sceneRows, playFrom, storage, hint, help, typeNames: ''};
+    editor3DPanelParts = {play, game, gameHelp, restart, pending, toolButtons, grid, moveStep, rotateStep, scaleStep, ground, ownAxes, types, prefabBox, prefabOpen, prefabName, prefabUnsaved, prefabNote,
+        properties, blocks, terrainBox, scene, sceneOn, sceneRows, playFrom, storage, hint, help, typeNames: ''};
 }
 
 // show the panel as the editor is now
@@ -3038,6 +3500,7 @@ function editor3DPanelUpdate()
     editorGamePanel(p.game);
     editorGameHelp(p.gameHelp);
     p.restart.style.display = editorHas('onRestart') ? '' : 'none';
+    p.play.style.display = debugKey ? '' : 'none';
     const pending = editor3DRecords.get(editor3DLevel)?.pending;
     p.pending.style.display = pending ? '' : 'none';
     pending && editorPendingFlash(p.pending);
@@ -3074,7 +3537,8 @@ function editor3DPanelUpdate()
         load.onclick = ()=> { editor3DPrefabPickFile(); load.blur(); };
         p.types.replaceChildren(...p.typeButtons.slice(0, plain.length), label, ...p.typeButtons.slice(plain.length), load);
     }
-    p.prefabNote.style.display = editor3DPrefabMessage && !editor3DSelection.size ? '' : 'none';
+    p.prefabNote.style.display = editor3DPrefabMessage &&
+        (!editor3DSelection.size || editor3DPrefabMessage === EDITOR3D_RESTART_WAIT) ? '' : 'none'; // the wait always
     p.prefabNote.textContent = editor3DPrefabMessage;
     names.forEach((name, i)=> p.typeButtons[i].style.outline = name === editor3DBrush ? lit : '');
     editor3DPropertiesUpdate(p.properties);
@@ -3086,6 +3550,7 @@ function editor3DPanelUpdate()
         '. Open it with Enter and Save';
     editor3DBlocksUpdate(p.blocks);
     editor3DTerrainBoxUpdate(p.terrainBox);
+    p.scene.style.display = editor3DPrefabStack.length ? 'none' : ''; // the level's, not a prefab's
     p.sceneOn.checked = !!editor3DScene();
     editor3DSceneUpdate(p.sceneRows);
 }
@@ -3153,7 +3618,7 @@ function editor3DInputColor(hex) { return /^#[0-9a-f]{6}/i.test(hex) ? hex.slice
 // take it away
 function editor3DTerrainBoxUpdate(box)
 {
-    const map = editor3DTerrainMap(), shown = editor3DTool === 'terrain';
+    const map = editor3DTerrainMap(), shown = editor3DTool === 'terrain' && !editor3DPrefabStack.length;
     box.style.display = shown ? '' : 'none';
     if (!shown) return;
     const terrain = editor3DLevelPart('terrain'), brush = editor3DTerrainBrush;
@@ -3226,7 +3691,7 @@ function editor3DTerrainBoxUpdate(box)
         field + ';width:60px');
     color.type = 'color';
     color.value = editor3DInputColor(terrain.color);
-    color.oninput = ()=> editor3DChangePart('terrain', (t)=> ({...t, color: color.value}));
+    color.oninput = ()=> editor3DChangePart('terrain', (t)=> ({...t, color: color.value})) || (box.dataset.key = '');
     color.onchange = ()=> { color.oninput(); editor3DStrokeEnd(); color.blur(); };
     const remove = editorElement('button', box, 'margin-top:4px;padding:2px 6px;cursor:pointer', 'Remove terrain');
     remove.title = 'Take the terrain out of the level, Undo brings it back';
@@ -3237,7 +3702,7 @@ function editor3DTerrainBoxUpdate(box)
 // for each block type to paint with, and a button to take the map away; made again when what it shows changes
 function editor3DBlocksUpdate(box)
 {
-    const map = editor3DVoxelMap(), shown = editor3DTool === 'blocks';
+    const map = editor3DVoxelMap(), shown = editor3DTool === 'blocks' && !editor3DPrefabStack.length;
     box.style.display = shown ? '' : 'none';
     if (!shown) return;
     const first = map?.tileInfo, texture = first?.textureInfo;
@@ -3364,7 +3829,9 @@ function editor3DSceneUpdate(box)
     // an input changes the scene as it is when it is used, not as it was when the box was made: the box is not
     // made again while it has the focus, so a field edited right after another must not put the other one back;
     // set is given the setting's value now, or what shows for one the block leaves out
-    const change = (name, set)=> editor3DChangeScene((s={})=>
+    // a change refused, an autosave waiting, makes the box again with the scene's values once it lets go
+    const changeScene = (fn)=> editor3DChangeScene(fn) || (box.dataset.key = '', false);
+    const change = (name, set)=> changeScene((s={})=>
         ({...s, [name]: typeof set === 'function' ? set(s[name] ?? view[name]) : set}));
     const field = 'background:#222;color:#eee';
     const line = (name, title='')=>
@@ -3423,7 +3890,7 @@ function editor3DSceneUpdate(box)
     // the sky: three colors and how much of them lights the scene, or no sky
     const sky = isArray(scene.sky) && scene.sky.length === 3 ? scene.sky : undefined;
     toggle('Sky', 'A sky dome, and light from it; off leaves the sky to the game', !!sky, (on)=>
-        editor3DChangeScene((s={})=>
+        changeScene((s={})=>
         {
             const {sky, ambient, ...rest} = s;
             return on ? {sky: ['#3d9be9', '#ccebff', '#ccebff'], ambient: .5, ...rest} : rest;
@@ -3471,7 +3938,7 @@ function editor3DSceneUpdate(box)
         list.length === 6 || (list = split(','));
         if (list.length && list.length !== 6)
             skyBox.value = urls(editor3DScene()?.skyBox); // not six, what it has now shows again
-        else editor3DChangeScene((s={})=>
+        else changeScene((s={})=>
         {
             const {skyBox, environment, ...rest} = s, reflected = !!urls(skyBox) && urls(environment) === urls(skyBox);
             return {...rest, ...list.length && {skyBox: list},
@@ -3482,14 +3949,14 @@ function editor3DSceneUpdate(box)
     };
     if (urls(scene.skyBox))
         toggle('Reflect it', 'Shiny things reflect the sky box, as render3D.environment',
-            urls(scene.environment) === urls(scene.skyBox), (on)=> editor3DChangeScene((s={})=>
+            urls(scene.environment) === urls(scene.skyBox), (on)=> changeScene((s={})=>
             {
                 const {environment, ...rest} = s;
                 return on && isArray(s.skyBox) ? {...rest, environment: [...s.skyBox]} : rest;
             }));
     else if (urls(scene.environment)) // one of its own, with no sky box, can still be taken out
         toggle('Environment', 'The level\'s own environment, six images that shiny things reflect; off takes it out',
-            true, (on)=> on || editor3DChangeScene((s={})=> { const {environment, ...rest} = s; return rest; }));
+            true, (on)=> on || changeScene((s={})=> { const {environment, ...rest} = s; return rest; }));
 }
 
 // the properties box: the position, rotation and scale of the one selected object and an input for each default
@@ -3539,9 +4006,11 @@ function editor3DPropertiesUpdate(box)
             inputs.push(input);
         }
     };
-    numbers('pos', editor3DPos(object), (v)=> editor3DSetSelectedTransform('pos', v));
-    numbers('rotation', editor3DRotation(object), (v)=> editor3DSetSelectedTransform('rotation', v));
-    numbers('scale', editor3DScale(object), (v)=> editor3DSetSelectedTransform('scale', v));
+    // a set refused, or one that changed nothing, makes the box again with the values the object has
+    const again = (changed)=> changed || (box.dataset.key = '');
+    numbers('pos', editor3DPos(object), (v)=> again(editor3DSetSelectedTransform('pos', v)));
+    numbers('rotation', editor3DRotation(object), (v)=> again(editor3DSetSelectedTransform('rotation', v)));
+    numbers('scale', editor3DScale(object), (v)=> again(editor3DSetSelectedTransform('scale', v)));
     if (!type) return;
 
     const values = level3DProperties(type, object);
@@ -3550,11 +4019,11 @@ function editor3DPropertiesUpdate(box)
         const value = values[name];
         if (isVector3(defaultValue) || isVector2(defaultValue))
         {
-            numbers(name, value, (v)=> editor3DSetSelectedProperty(name, v));
+            numbers(name, value, (v)=> again(editor3DSetSelectedProperty(name, v)));
             continue;
         }
         const input = editorElement('input', line(name), field + ';width:110px');
-        const set = (v)=> { editor3DSetSelectedProperty(name, v); input.blur(); };
+        const set = (v)=> { again(editor3DSetSelectedProperty(name, v)); input.blur(); };
         if (typeof defaultValue === 'boolean')
         {
             input.type = 'checkbox';
@@ -3572,7 +4041,12 @@ function editor3DPropertiesUpdate(box)
             input.type = 'number';
             input.step = 'any';
             input.value = value + '';
-            input.onchange = ()=> { const v = parseFloat(input.value); isFinite(v) && set(v); };
+            // one that is not a number, emptied or 1e999, shows the object's value again
+            input.onchange = ()=>
+            {
+                const v = parseFloat(input.value);
+                isFinite(v) ? set(v) : (input.value = value + '', input.blur());
+            };
         }
         else if (typeof defaultValue === 'string')
         {
@@ -3599,8 +4073,23 @@ function editor3DUpdate()
     if (!render3D) return;
     if (editor3DFreeCamera)
         return inputCaptureRead(()=> editor3DFreeCameraUpdate(seconds));
+    // a brush Place would refuse is put down, its hint and its preview with it: its type gone, as a loaded prefab an
+    // undo took away, or a prefab that would hold itself, inside it
+    if (editor3DBrush && (!level3DTypes.has(editor3DBrush) || editor3DPrefabSelf(editor3DBrush)))
+        editor3DBrush = undefined;
     if (editor3DIsOpen)
-        return inputCaptureRead(()=> editor3DWithView(()=> editor3DEditorUpdate(seconds)));
+    {
+        editor3DAfterView = undefined;
+        try
+        {
+            inputCaptureRead(()=> editor3DWithView(()=> editor3DEditorUpdate(seconds)));
+            const after = editor3DAfterView;
+            editor3DAfterView = undefined;
+            after?.();
+        }
+        finally { editor3DIsOpen || editorClearPressed(); } // closed in its update, by a game's tool, key or onUpdate
+        return;
+    }
 
     // playing in an editing session, Escape, the debug key, goes back to the editor; taken, so the debug overlay
     // waits till the session ends; a captured mouse the browser let go of is Escape too, Chrome keeps that key
@@ -3619,7 +4108,7 @@ function editor3DRender()
     if (headlessMode) return;
     editor3DPanelUpdate();
     if (editor3DFreeCamera)
-        drawTextScreen('Free camera · C or Esc to leave', vec2(mainCanvasSize.x / 2, mainCanvasSize.y - 30), 20, WHITE,
+        drawTextScreen(editorKeyText('Free camera · C or Esc to leave'), vec2(mainCanvasSize.x / 2, mainCanvasSize.y - 30), 20, WHITE,
             4, BLACK);
     editor3DIsOpen && editor3DDrawLabels();
     editor3DIsOpen && editor3DRecords.get(editor3DLevel)?.pending && editorPendingNote();

@@ -5,15 +5,17 @@
  * - Creates debug and release builds (with/without debug code)
  * - Produces TypeScript definition file (.d.ts)
  * - Includes plugin files in builds
- * - Validates code and checks for errors
+ * - Type checks and minifies, and stops when tsc, Closure or uglify fails
  * - Outputs to dist/ folder, which is left as it was when a step fails
+ * - Or to a folder given with --out-dir, from the current folder, where other files are left alone
  */
 
 import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
+import { parseArgs } from 'node:util';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -22,7 +24,9 @@ const ROOT_DIR = join(__dirname, '..');
 
 const ENGINE_NAME = 'littlejs';
 // built in a folder of its own and put in dist when all of it is there, so a step that fails leaves dist whole
-const OUTPUT_FOLDER = join(ROOT_DIR, 'dist');
+const DIST_FOLDER = join(ROOT_DIR, 'dist');
+const { values: options } = parseArgs({ options: { 'out-dir': { type: 'string' } } });
+const OUTPUT_FOLDER = resolve(options['out-dir'] || DIST_FOLDER);
 const BUILD_FOLDER = join(ROOT_DIR, 'dist.build');
 const SOURCE_FOLDER = join(ROOT_DIR, 'src');
 const PLUGIN_FOLDER = join(ROOT_DIR, 'plugins');
@@ -30,6 +34,7 @@ const engineSourceFiles =
 [
     `${SOURCE_FOLDER}/engineMath.js`,
     `${SOURCE_FOLDER}/engineUtilities.js`,
+    `${SOURCE_FOLDER}/engineLogo.js`, // before the settings, whose loadingScreen is its drawLoadingScreen
     `${SOURCE_FOLDER}/engineSettings.js`,
     `${SOURCE_FOLDER}/engineObject.js`,
     `${SOURCE_FOLDER}/engineDraw.js`,
@@ -38,7 +43,6 @@ const engineSourceFiles =
     `${SOURCE_FOLDER}/engineTileLayer.js`,
     `${SOURCE_FOLDER}/engineParticles.js`,
     `${SOURCE_FOLDER}/engineWebGL.js`,
-    `${SOURCE_FOLDER}/engineLogo.js`,
 ];
 const enginePluginFiles =
 [
@@ -55,6 +59,7 @@ const enginePluginFiles =
     `${PLUGIN_FOLDER}/tweenSystem.js`,
     `${PLUGIN_FOLDER}/sceneSystem.js`,
     `${PLUGIN_FOLDER}/parallax.js`,
+    `${PLUGIN_FOLDER}/camera.js`,
     `${PLUGIN_FOLDER}/pathFinder.js`,
     `${PLUGIN_FOLDER}/math3d.js`,
     `${PLUGIN_FOLDER}/render3d.js`,
@@ -112,16 +117,17 @@ await buildAll();
 
 try
 {
-    // every step is done: dist is given what was built, and loses what is no longer built
+    // every step is done: dist is given what was built, and loses what is no longer built; a folder given with
+    // --out-dir may hold a game's own files, so nothing in it is removed
     fs.mkdirSync(OUTPUT_FOLDER, { recursive: true });
     const built = fs.readdirSync(BUILD_FOLDER);
     for (const file of built)
         fs.copyFileSync(join(BUILD_FOLDER, file), join(OUTPUT_FOLDER, file));
-    for (const file of fs.readdirSync(OUTPUT_FOLDER))
+    for (const file of OUTPUT_FOLDER === DIST_FOLDER ? fs.readdirSync(OUTPUT_FOLDER) : [])
         built.includes(file) || fs.rmSync(join(OUTPUT_FOLDER, file), { recursive: true, force: true });
     fs.rmSync(BUILD_FOLDER, { recursive: true, force: true });
 }
-catch (e) { handleError(e, 'Failed to put the build in dist!'); }
+catch (e) { handleError(e, `Failed to put the build in ${OUTPUT_FOLDER}!`); }
 
 console.log(`Engine built in ${((Date.now() - startTime)/1e3).toFixed(2)} seconds! ✨`);
 
@@ -254,12 +260,13 @@ function uglifyBuildStep(filename)
 };
 
 // Process an ES module with Uglify, compressed so the guarded debug calls are dropped, Closure does that for the
-// script build before its Uglify step
+// script build before its Uglify step; the pure annotations are kept, so a game's bundler can still leave out a
+// plugin's tables, made by calls marked pure, when the game uses nothing of that plugin
 function uglifyModuleBuildStep(filename)
 {
     try
     {
-        runTool('uglify-js/bin/uglifyjs', [filename, '-c', '--module', '-o', filename]);
+        runTool('uglify-js/bin/uglifyjs', [filename, '-c', '--module', '--annotations', '-o', filename]);
     }
     catch (e) { handleError(e,'Failed to run Uglify minification step!'); }
 };
@@ -272,7 +279,13 @@ function uglifyModuleBuildStep(filename)
 function stripDebugCallsStep(filename)
 {
     const source = fs.readFileSync(filename, 'utf8');
-    fs.writeFileSync(filename, source.replace(/(?<!function )\b(ASSERT\w*|LOG)\(/g, 'false&&$1('), {flag: 'w+'});
+    // and what the release build's debug constant, false, guards: debug && warn(...), if (debug) and !debug, which
+    // the minifiers do not fold on their own, so every debug only warning and its text shipped in the min builds
+    const guarded = source.replace(/(?<!function )\b(ASSERT\w*|LOG)\(/g, 'false&&$1(')
+        .replace(/(?<![.\w$])debug(?=\s*&&)/g, 'false')
+        .replace(/\bif \(debug\)/g, 'if (false)')
+        .replace(/!debug\b(?![\w$])/g, '!false');
+    fs.writeFileSync(filename, guarded, {flag: 'w+'});
 }
 
 // Add license to top of file

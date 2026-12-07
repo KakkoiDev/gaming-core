@@ -22,8 +22,8 @@
 let newgrounds;
 
 // Engine internal variables not exposed to documentation
-const newgroundsUnlocksToResend = new Set; // pending medals whose request did not reach the server
-const newgroundsUnlocksRefused = new Set; // medals the server refused this visit, asked again they answer no unsent
+const newgroundsUnlocksToResend = /* @__PURE__ */ new Set; // pending medals whose request did not reach the server
+const newgroundsUnlocksRefused = /* @__PURE__ */ new Set; // medals the server refused this visit, asked again they answer no unsent
 const newgroundsSecureComponents = ['Medal.unlock', 'ScoreBoard.postScore']; // the calls encrypted with a cipher
 const newgroundsSessionErrors = [104, 110, 111]; // expired session, login required, session canceled
 const newgroundsTimeoutMS = 15e3; // how long a request may take before it fails
@@ -130,7 +130,8 @@ class NewgroundsPlugin
 {
     /** Create the global newgrounds object
      *  - Logs a view right away, for a guest and a logged in player alike, so a game does not have to
-     *  - Create the medals first: they take their name and icon from the server once it answers, and when logged in they are locked here until it does
+     *  - Create the medals first: they take their name and icon from the server once it answers, and when logged in they are locked here until it does,
+     *    so unlock one after await newgrounds.ready, or a medal the player already has pops up again
      *  - Call medalsInit too, before or after: an unlock asserts without it, and it keeps the medals while not logged in
      *  @param {string} app_id   - The Newgrounds App ID
      *  @param {string} [cipher] - The encryption key from the app's settings, AES-128 as Base64; medal unlocks and posted
@@ -165,6 +166,8 @@ class NewgroundsPlugin
         this.scoreboards = [];
         /** @type {Map<number, 'failed'|'notSave'>} */
         this.loadFailures = new Map; // why each slot's last load gave undefined, see loadFailure
+        /** @type {Map<number, Promise<void>>} */
+        this.slotChains = new Map; // each slot's last save or load, the next waits for it, so they land in order
         /** @property {{id: number, name: string, url: string, supporter: boolean}|null} - The logged in player once ready, null when not logged in
          *  @type {{id: number, name: string, url: string, supporter: boolean}|null} */
         this.user = null;
@@ -302,13 +305,14 @@ class NewgroundsPlugin
 
     /** Send message to post score
      *  @param {number} id    - The scoreboard id
-     *  @param {number} value - The score value, a whole number
+     *  @param {number} value - The score value, rounded to a whole number as Wavedash's is
      *  @return {Promise<Object>} - The response JSON object, undefined when the call failed; result.data.success says whether
      *    it posted, which needs a logged in player; an answer that the session is gone makes the game play as not logged
      *    in, and one that timed out may still have posted */
     postScore(id, value)
     {
-        return this.call('ScoreBoard.postScore', {'id':id, 'value':value}).then(response=>
+        ASSERT(isNumber(value), 'Newgrounds postScore: value must be a number', value);
+        return this.call('ScoreBoard.postScore', {'id':id, 'value':round(value)}).then(response=>
         {
             response?.result?.data?.success && newgroundsNotifyPage('ScoreBoard.postScore', id);
             newgroundsSessionLost(response) && this.dropSession();
@@ -322,7 +326,7 @@ class NewgroundsPlugin
      *  @param {boolean} [social] - If true, only the scores of the user and their friends, the logged in player when user is left out
      *  @param {number} [skip]    - Number of scores to skip over
      *  @param {number} [limit]   - Number of scores to include in the list
-     *  @param {string} [period]  - 'D' today, which the server assumes when left out, 'W' this week, 'M' this month, 'Y' this year or 'A' all time
+     *  @param {'D'|'W'|'M'|'Y'|'A'} [period]  - 'D' today, which the server assumes when left out, 'W' this week, 'M' this month, 'Y' this year or 'A' all time
      *  @return {Promise<Object>} - The response JSON object, undefined when the call failed; the scores are in
      *    result.data.scores, each with user.name, value and formatted_value; without a user or social it is the whole board
      */
@@ -349,9 +353,41 @@ class NewgroundsPlugin
         try { text = JSON.stringify(data); } catch (error) {}
         if (text === undefined)
             return console.warn('Newgrounds cloudSave: slot ' + slot + ' was given a value JSON can not hold'), false;
-        const response = await this.call('CloudSave.setData', {'id':slot, 'data':text});
-        newgroundsSessionLost(response) && this.dropSession();
-        return !!response?.result?.data?.['success'];
+        return this.slotInOrder(slot, async ()=>
+        {
+            if (!this.session_id) return false; // the session was lost while it waited, as a save before it found
+            const response = await this.call('CloudSave.setData', {'id':slot, 'data':text});
+            newgroundsSessionLost(response) && this.dropSession();
+            return !!response?.result?.data?.['success'];
+        });
+    }
+
+    /** Run a slot's save or load after the last one of that slot is done, so a save then a load reads what was
+     *  saved, and two saves land in the order they were made, as Newgrounds answers each call in its own time; one
+     *  that takes longer than the request timeout lets the next go, a stalled request where the browser has no
+     *  AbortSignal.timeout too, so a save that timed out may still land after a later one
+     *  @template T
+     *  @param {number} slot
+     *  @param {function(): Promise<T>} task
+     *  @param {number} [bound] - How long it may take once sent before the next goes, in ms: a load makes two
+     *  requests, so it waits twice the request timeout
+     *  @return {Promise<T>}
+     *  @ignore */
+    slotInOrder(slot, task, bound=newgroundsTimeoutMS + 1e3)
+    {
+        const key = +slot, previous = this.slotChains.get(key) ?? Promise.resolve();
+        const run = previous.then(task, task);
+        // its time starts when it is sent, once the one before it settled, not when it is queued, or a call behind
+        // a slow one would be let go while the slow one is still out and land before it
+        const done = previous.then(()=> new Promise((resolve)=>
+        {
+            const timer = setTimeout(resolve, bound);
+            /** @type {any} */ (timer)?.unref?.(); // a test's process is not kept open by it
+            run.then(resolve, resolve).finally(()=> clearTimeout(timer));
+        }));
+        this.slotChains.set(key, done);
+        done.then(()=> this.slotChains.get(key) === done && this.slotChains.delete(key));
+        return run;
     }
 
     /** Load the value a cloud save slot holds: null when Newgrounds says it holds none, undefined when it could not be
@@ -366,7 +402,7 @@ class NewgroundsPlugin
     async cloudLoad(slot)
     {
         ASSERT(isNumber(slot), 'Newgrounds cloudLoad: slot must be a number', slot);
-        const {value, failure} = await this.loadSlot(slot);
+        const {value, failure} = await this.slotInOrder(slot, ()=> this.loadSlot(slot), 2 * newgroundsTimeoutMS + 1e3);
         failure ? this.loadFailures.set(+slot, failure) : this.loadFailures.delete(+slot);
         return value;
     }

@@ -45,7 +45,7 @@ engineInit(gameInit, gameUpdate, gameUpdatePost, gameRender, gameRenderPost, [],
 ```
 
 `gameInput()` and `gameInputInit()` are the GameKit card's `inputUpdate()` and `inputInit()`, renamed
-because LittleJS 1.27.0 already has internal globals with those names.
+because LittleJS 1.31.0 already has internal globals with those names.
 
 ## Blocks
 

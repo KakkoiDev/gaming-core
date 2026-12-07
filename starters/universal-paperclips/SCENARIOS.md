@@ -1,5 +1,7 @@
 # Paperclip Maximizer
 
+## Scenarios
+
 ### UP-01 Make and sell clips using wire
 - Given a new game
 - When I make a clip and let the market run

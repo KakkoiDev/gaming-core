@@ -1,7 +1,7 @@
 /**
  * LittleJS Wavedash Plugin
- * - The Wavedash twin of the Newgrounds plugin: achievements, leaderboards and cloud saves, the same shape so a game
- *   can switch, and stats and presence of Wavedash's own
+ * - The Wavedash twin of the Newgrounds plugin: achievements and cloud saves the same shape, so a game can switch
+ *   those, leaderboards with their own arguments and results, and stats and presence of Wavedash's own
  * - Wavedash serves the game's page and puts its SDK in window.Wavedash before the game runs, so nothing is bundled;
  *   off Wavedash (local, itch, GitHub Pages) there is none, and every call does nothing
  * - Make the plugin when the game can draw, at the end of gameInit: Wavedash.init is called then, and until it is
@@ -116,7 +116,7 @@ class WavedashMedal extends Medal
 class WavedashPlugin
 {
     /** Start the Wavedash SDK when the game is on Wavedash, and make its leaderboards
-     *  @param {Object<string, {lowerWins?: boolean, display?: string}>} [leaderboards] - The game's leaderboards by
+     *  @param {Object<string, {lowerWins?: boolean, display?: 'number'|'seconds'|'milliseconds'|'ticks'}>} [leaderboards] - The game's leaderboards by
      *    name: lowerWins for times and golf, where a lower score is better, higher wins when left out; display how
      *    Wavedash shows a score, 'number', 'seconds', 'milliseconds' or 'ticks' (60 a second), 'number' when left out
      */
@@ -130,12 +130,12 @@ class WavedashPlugin
          *  has made or found it, undefined when it could not
          *  @type {Object<string, Promise<string|undefined>>} */
         this.leaderboards = Object.create(null); // no inherited names, a board may be called constructor
-        /** @type {Object<string, {lowerWins?: boolean, display?: string}>} */
+        /** @type {Object<string, {lowerWins?: boolean, display?: 'number'|'seconds'|'milliseconds'|'ticks'}>} */
         this.leaderboardSettings = leaderboards; // how each one sorts and shows its scores, read as its own entries
         /** @type {Set<string>} */
         this.achievementsSent = new Set; // the achievements Wavedash took this visit, or refused for good
         /** @type {Object<string, number>} */
-        this.achievementTries = Object.create(null); // how many times each one not taken yet was sent
+        this.achievementTries = Object.create(null); // how many retries each one not taken yet was sent in
         /** @type {number|undefined} */
         this.achievementRetry = undefined; // the timer that sends refused ones again
         /** @type {Promise<boolean>|undefined} */
@@ -315,7 +315,9 @@ class WavedashPlugin
         const answer = await wavedashWait('cloudLoad', track(this.call('readLocalFile', path)));
         const bytes = answer instanceof Uint8Array || answer instanceof ArrayBuffer || typeof answer == 'string' ?
             answer : answer?.['data'];
-        const text = !bytes ? '' : typeof bytes == 'string' ? bytes : new TextDecoder().decode(bytes);
+        // bytes of another kind than a string or a buffer, if the SDK ever answers so, are a read that failed
+        const text = typeof bytes == 'string' ? bytes : ArrayBuffer.isView(bytes) || bytes instanceof ArrayBuffer ?
+            new TextDecoder().decode(bytes) : '';
         if (!text) return failed('could not read slot ' + slot);
         try { return {value: JSON.parse(text), failure: undefined}; }
         catch (error)
@@ -432,9 +434,11 @@ class WavedashPlugin
 
     /** Send every unlocked WavedashMedal's achievement Wavedash has not taken yet, again every two seconds while it
      *  refuses some, as it does until it has loaded the player's achievements; one refused for about a minute is
-     *  taken as an identifier Wavedash does not have, said once in the console, and not sent again this visit
+     *  taken as an identifier Wavedash does not have, said once in the console, and not sent again this visit; only
+     *  the retries count, so many unlocked at once do not use them up
+     *  @param {boolean} [retry] - Sent by the retry timer
      *  @ignore */
-    sendAchievements()
+    sendAchievements(retry=false)
     {
         if (!this.isActive() || debugMedals) return;
         let refused = false;
@@ -445,7 +449,7 @@ class WavedashPlugin
             const result = this.call('setAchievement', achievement, true);
             if (result === true || result?.['success'] === true)
                 this.achievementsSent.add(achievement);
-            else if ((this.achievementTries[achievement] = (this.achievementTries[achievement] || 0) + 1) < wavedashRetries)
+            else if ((this.achievementTries[achievement] = (this.achievementTries[achievement] || 0) + +retry) < wavedashRetries)
                 refused = true;
             else
             {
@@ -455,6 +459,6 @@ class WavedashPlugin
             }
         });
         clearTimeout(this.achievementRetry);
-        this.achievementRetry = refused ? setTimeout(()=> this.sendAchievements(), wavedashRetryMS) : undefined;
+        this.achievementRetry = refused ? setTimeout(()=> this.sendAchievements(true), wavedashRetryMS) : undefined;
     }
 }

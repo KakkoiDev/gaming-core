@@ -24,6 +24,9 @@ for dir in starters/genres/*/; do
   python3 $T/scenarios.py check "$dir/SCENARIOS.md" --tests "tests/e2e/genres/$id.cjs" --junit "$J"
 done
 echo "== controls"
-python3 $T/e2e_coverage.py --pages "$OUT/controls/*.html" --tests "tests/e2e/**/*.cjs"
+# the runner's test modules only: the standalone scripts (classics.cjs, slingshot.cjs) launch their own browser on pages
+# the runner never captures (maze-chase, an outside chat's preview), so their controls cannot be matched here
+RUNNER_TESTS=$(grep -L "require('playwright')" tests/e2e/*.cjs tests/e2e/genres/*.cjs)
+python3 $T/e2e_coverage.py --pages "$OUT/controls/*.html" --tests $RUNNER_TESTS
 echo "== flaky patterns"
 python3 $T/flaky_lint.py tests/e2e.cjs tests/e2e/*.cjs tests/e2e/genres/*.cjs

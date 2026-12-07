@@ -59,7 +59,7 @@ test('a Color or Vector2 default is copied for each object', () =>
     assert.deepEqual([...same], [false, false]);
 });
 
-test('a string x,y is a Vector2 where the default is one, and left a string where it is not', () =>
+test('a string x,y is a Vector2 where the default is one, and keeps a number default where it is not', () =>
 {
     const { run } = engine();
     const values = run(`${coinCode}
@@ -71,7 +71,8 @@ test('a string x,y is a Vector2 where the default is one, and left a string wher
                 '{"name":"value","type":"string","value":"2,3"}],')
             .replace('"id":2,', '"id":2,"properties":[{"name":"offset","type":"string","value":"up"}],')});
         [isVector2(a.offset), a.offset.x, a.offset.y, a.value, b.offset.x, b.offset.y];`);
-    assert.deepEqual([...values], [true, 2, -3.5, '2,3', 1, 2], 'one it can not read keeps the default');
+    // text over a number default keeps the default, as the 3D loader does (full pass 13 L-E4)
+    assert.deepEqual([...values], [true, 2, -3.5, 0, 1, 2], 'one it can not read keeps the default');
 });
 
 test('a Tiled 1.9 map\'s class field names the type, and an empty color property is left at its default', () =>
@@ -158,6 +159,33 @@ test('a Vector2 string must be exactly two numbers, anything else keeps the defa
     assert.deepEqual(JSON.parse(JSON.stringify(values)), [[1, 2], [1, 2], [1, 2], [1, 2], [2, 3]]);
 });
 
+test('a Tiled list, its items kept as {type, value}, is read as a list, in a class and a list too', () =>
+{
+    // as Tiled 1.12 writes a list property, issue 188
+    const { run, warnings } = engine();
+    const item = (type, value, extra={})=> ({ type, value, ...extra });
+    const r = JSON.parse(run(`(()=>
+    {
+        const defaults = { counts: [0], tints: [hsl(0, 0, 1)], spots: [vec2()], grid: [[0]], waves: [{ n: 1, k: 2 }],
+            cfg: { hp: 5, drops: ['a'] }, raw: [1] };
+        objectLayersAddType('Unit', class { constructor(pos) { this.pos = pos; } }, defaults);
+        const [unit] = objectLayersLoad(${map([{ id: 1, type: 'Unit', x: 0, y: 0, properties: [
+            { name: 'counts', type: 'list', value: [item('int', 3), item('int', 4)] },
+            { name: 'tints', type: 'list', value: [item('color', '#ff00ff00')] },
+            { name: 'spots', type: 'list', value: [item('string', '2,3')] },
+            { name: 'grid', type: 'list', value: [item('list', [item('int', 7), item('int', 8)])] },
+            { name: 'waves', type: 'list', value: [item('class', { n: 6 }, { propertytype: 'Wave' })] },
+            { name: 'cfg', type: 'class', value: { drops: [item('string', 'b'), item('string', 'c')] } },
+            { name: 'raw', type: 'float', value: [5, 6] }] }])});
+        return JSON.stringify({ counts: unit.counts, tint: [unit.tints[0].r, unit.tints[0].g, unit.tints[0] instanceof Color],
+            spot: [unit.spots[0].x, unit.spots[0].y, unit.spots[0] instanceof Vector2], grid: unit.grid,
+            waves: unit.waves, cfg: unit.cfg, raw: unit.raw });
+    })()`));
+    assert.deepEqual(r, { counts: [3, 4], tint: [0, 1, true], spot: [2, 3, true], grid: [[7, 8]],
+        waves: [{ n: 6, k: 2 }], cfg: { hp: 5, drops: ['b', 'c'] }, raw: [5, 6] });
+    assert.deepEqual(warnings, []);
+});
+
 test('a Tiled property named as a method of the object is left out, so update still runs', () =>
 {
     for (const file of [undefined, 'littlejs.release.js'])
@@ -170,4 +198,30 @@ test('a Tiled property named as a method of the object is left out, so update st
         assert.deepEqual([run('door.update()'), run('door.locked')], ['runs', true], file);
         file || assert.ok(warnings.some((w)=> /update/.test(w)), 'a debug build says why');
     }
+});
+
+test('an object default: a plain one merges member by member, a class with a copy method takes only its own fields,'
+    + ' one with none is kept', () =>
+{
+    const { run, warnings } = engine();
+    const r = JSON.parse(run(`(()=>
+    {
+        class Stat { constructor() { this.hp = 5; } get twice() { return this.hp * 2; }
+            copy() { const s = new Stat; s.hp = this.hp; return s; } }
+        class Bare { constructor() { this.n = 1; } }
+        const defaults = { cfg: { hp: 5, armor: 2 }, stat: new Stat, bare: new Bare, tint: hsl(0, 0, 1) };
+        objectLayersAddType('Unit', class { constructor(pos) { this.pos = pos; } }, defaults);
+        const [unit] = objectLayersLoad(${map([{ id: 1, type: 'Unit', x: 0, y: 0, properties: [
+            { name: 'cfg', type: 'class', value: { hp: 9 } },
+            { name: 'stat', type: 'class', value: { hp: 7, twice: 1, extra: 3 } },
+            { name: 'bare', type: 'class', value: { n: 4 } },
+            { name: 'tint', type: 'class', value: { r: .5 } }] }])});
+        return JSON.stringify({ cfg: unit.cfg, hp: unit.stat.hp, twice: unit.stat.twice, isStat: unit.stat instanceof Stat,
+            extra: 'extra' in unit.stat, own: unit.stat !== defaults.stat, kept: defaults.stat.hp,
+            bare: unit.bare.n, shared: unit.bare === defaults.bare, tint: [unit.tint.r, unit.tint.g],
+            color: unit.tint instanceof Color });
+    })()`));
+    assert.deepEqual(r, { cfg: { hp: 9, armor: 2 }, hp: 7, twice: 14, isStat: true, extra: false, own: true, kept: 5,
+        bare: 1, shared: true, tint: [.5, 1], color: true });
+    assert.ok(warnings.some((w)=> /twice is not a field/.test(w)) && warnings.some((w)=> /no copy method/.test(w)));
 });

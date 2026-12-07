@@ -27,6 +27,24 @@ let cameraAngle = 0;
  *  @memberof Settings */
 let cameraScale = 32;
 
+/** How far a full camera shake moves the view, in world units, see cameraShake
+ *  @type {number}
+ *  @default
+ *  @memberof Settings */
+let cameraShakeDistance = .5;
+
+/** How far a full camera shake turns the view, in radians, see cameraShake
+ *  @type {number}
+ *  @default
+ *  @memberof Settings */
+let cameraShakeAngle = .05;
+
+/** How much camera shake fades each second, 1 takes a full shake to nothing in a second, see cameraShake
+ *  @type {number}
+ *  @default
+ *  @memberof Settings */
+let cameraShakeDecay = 1;
+
 ///////////////////////////////////////////////////////////////////////////////
 // Time settings
 
@@ -307,7 +325,8 @@ let touchGamepadEnable = false;
 /** True if touches outside the gamepad controls should still drive mouse/touch input
  *  - When false (the default), enabling the touch gamepad suppresses touch-to-mouse input entirely
  *  - Set true to also pass touches outside the controls through to the game as mouse/touch input
- *  - Touches on the gamepad controls never drive the mouse regardless of this setting
+ *  - Touches on the gamepad controls never drive the mouse regardless of this setting; one beside a control, in the
+ *    corner around it, is the game's, and while paused only one on the center button presses start
  *  @type {boolean}
  *  @default
  *  @memberof Settings */
@@ -316,15 +335,34 @@ let touchGamepadPassthrough = false;
 /** True if a pinch of two fingers turns the mouse wheel: touchPinch is added to mouseWheel, so what zooms with
  *  the wheel zooms with a pinch, the mouse is between the two fingers, and a second finger lets go of the button
  *  the first pressed, since a pinch is not a drag; turn it off for a game with its own use for two fingers, the
- *  first finger stays the mouse and touchPinch can still be read
+ *  first finger stays the mouse and touchPinch can still be read; a trackpad pinch, a wheel with Ctrl, is a pinch
+ *  too while it is on, and the browser's zoom while it is off
  *  @type {boolean}
  *  @default
  *  @memberof Settings */
 let touchPinchWheel = true;
 
+/** Bends each mouse and touch position as it comes in, for a game that bends the picture after it is drawn, like a
+ *  curved screen, so the mouse points at what is drawn under it: given a screen position, it returns the screen
+ *  position of what shows there; undefined leaves positions as they are; not applied while a level editor is open,
+ *  which draws flat over the picture
+ *  @type {MouseScreenTransform|undefined}
+ *  @memberof Settings */
+let mouseScreenTransform;
+
+/**
+ * @callback MouseScreenTransform - Where on the screen the picture shown at a screen position is drawn
+ *  - It works in canvas pixels from the canvas's top left corner, before the half pixel mousePosScreen takes off
+ *    to be the pixel's number, so a pixel's middle is at its number plus .5
+ * @param {Vector2} pos - The mouse or touch position on the screen
+ * @return {Vector2}
+ * @memberof Settings
+ */
+
 /** Size of center button if touch gamepad should have start button in the center
  *  - Prevents activating when pressed near virtual stick or face buttons
- *  - When the game is paused, any touch will press the button
+ *  - When the game is paused, any touch will press the button, but with touchGamepadPassthrough only the button,
+ *    so the rest of the screen is the game's menu
  *  - Measured in viewport CSS pixels
  *  @type {number}
  *  @default
@@ -390,7 +428,8 @@ let touchGamepadSize = 100;
  *  @memberof Settings */
 let touchGamepadAlpha = .3;
 
-/** How long to display the touch gamepad on screen in seconds, set to 0 to always display
+/** How long to display the touch gamepad on screen in seconds, set to 0 to always display,
+ *  from the start on a touch device; using a real gamepad still hides it until the screen is touched
  *  @type {number}
  *  @default
  *  @memberof Settings */
@@ -452,6 +491,14 @@ let soundDefaultTaper = .7;
  *  @memberof Settings */
 let soundPauseWhenHidden = true;
 
+/** Pause all sound while the window does not have focus, and pick up where it was when it comes back
+ *  - The game keeps running behind another window, only its sound stops
+ *  - Off by default, since many players like the music to play on while they look at something else
+ *  @type {boolean}
+ *  @default
+ *  @memberof Settings */
+let soundPauseWhenBlurred = false;
+
 ///////////////////////////////////////////////////////////////////////////////
 // Setters for global variables
 
@@ -467,22 +514,60 @@ function setCameraPos(pos)
 /** Set angle of camera in world space
  *  @param {number} angle
  *  @memberof Settings */
-function setCameraAngle(angle) { cameraAngle = angle; }
+function setCameraAngle(angle)
+{
+    ASSERT(isNumber(angle) && Number.isFinite(angle), 'camera angle must be a finite number');
+    cameraAngle = angle;
+}
 
 /** Set scale of camera in world space
- *  @param {number} scale
+ *  @param {number} scale - Pixels per world unit, above 0
  *  @memberof Settings */
-function setCameraScale(scale) { cameraScale = scale; }
+function setCameraScale(scale)
+{
+    ASSERT(scale > 0, 'camera scale must be above 0');
+    cameraScale = scale;
+}
+
+/** Set how far a full camera shake moves the view, in world units
+ *  @param {number} distance
+ *  @memberof Settings */
+function setCameraShakeDistance(distance)
+{
+    ASSERT(isNumber(distance) && distance >= 0, 'camera shake distance must be 0 or more');
+    cameraShakeDistance = distance;
+}
+
+/** Set how far a full camera shake turns the view, in radians
+ *  @param {number} angle
+ *  @memberof Settings */
+function setCameraShakeAngle(angle)
+{
+    ASSERT(isNumber(angle) && angle >= 0, 'camera shake angle must be 0 or more');
+    cameraShakeAngle = angle;
+}
+
+/** Set how much camera shake fades each second
+ *  @param {number} decay
+ *  @memberof Settings */
+function setCameraShakeDecay(decay)
+{
+    ASSERT(isNumber(decay) && decay >= 0, 'camera shake decay must be 0 or more, below 0 it grows forever');
+    cameraShakeDecay = decay;
+}
 
 /** Set scale applied to engine time
  *  - 0 freezes the game like a pause, gameUpdatePost and input still run so the game can set it back
- *  - Above 1 the fixed step runs that many updates each frame, so a large scale costs as many updates
- *  @param {number} scale - 0 or more
+ *  - Above 1 the fixed step runs that many updates each frame, so a large scale costs as many updates; past 100,
+ *    about 300 updates a frame, a frame that falls behind does not catch up, so the page never freezes on a huge one,
+ *    and a pause set during a catch up drops the rest of that frame's ticks
+ *  @param {number} scale - 0 or more, finite
  *  @memberof Settings */
 function setTimeScale(scale)
 {
-    ASSERT(scale >= 0, 'time scale must be 0 or more');
-    timeScale = max(0, scale); // a negative scale would build a debt of time the game then waits out
+    ASSERT(scale >= 0 && scale < Infinity, 'time scale must be 0 or more and finite');
+    // a negative scale would build a debt of time the game then waits out, an endless one never end its frame
+    Number.isFinite(scale) && (timeScale = max(0, scale));
 }
 
 /** Set if tiles should be colorized when using canvas2d
@@ -559,7 +644,11 @@ function setTilesPixelated(pixelated) { tilesPixelated = pixelated; }
  *  // render at native resolution, capped so phones don't pay for 3x
  *  setCanvasPixelRatio(min(devicePixelRatio, 2));
  *  @memberof Settings */
-function setCanvasPixelRatio(pixelRatio) { canvasPixelRatio = pixelRatio; }
+function setCanvasPixelRatio(pixelRatio)
+{
+    ASSERT(pixelRatio === undefined || pixelRatio > 0, 'pixel ratio must be above 0, or undefined to track the device');
+    canvasPixelRatio = pixelRatio;
+}
 
 /** Get the pixel ratio currently applied to the canvas backing store
  *  - Resolves canvasPixelRatio, falling back to devicePixelRatio when it is undefined
@@ -583,7 +672,11 @@ function setShowSplashScreen(show) { showSplashScreen = show; }
 /** Set the loading screen, drawn after the splash while the game loads, once that takes more than half a second
  *  @param {LoadingScreenCallback} [callback] - Draws on mainContext given the part done, 0 to 1; undefined for none
  *  @memberof Settings */
-function setLoadingScreen(callback) { loadingScreen = callback; }
+function setLoadingScreen(callback)
+{
+    ASSERT(!callback || typeof callback == 'function', 'setLoadingScreen takes a function or undefined');
+    loadingScreen = callback;
+}
 
 /** Set to disable rendering, audio, and input for servers, must be set before engineInit
  *  @param {boolean} headless
@@ -592,7 +685,7 @@ function setHeadlessMode(headless) { headlessMode = headless; }
 
 /** Set if the engine only advances when engineStep is called
  *  Set before engineInit for a test or a server; turned on in a running game it stops the loop, and turned off
- *  again it starts the loop from real time
+ *  again it starts the loop from real time; engineStep works once engineInit's promise has resolved
  *  @param {boolean} [enable]
  *  @memberof Settings */
 function setEngineManualStep(enable=true)
@@ -642,6 +735,13 @@ function setGLEnable(enable)
         console.warn('Can not enable WebGL if it was disabled on start.');
         return;
     }
+    if (glContext?.isContextLost())
+    {
+        // it has no textures till the context comes back, which turns WebGL on or off as asked here
+        glEnableBeforeLoss = enable;
+        return;
+    }
+    !enable && glEnable && glFlush(); // what was queued is drawn, not kept for when it is on again
     glEnable = enable;
     if (glCanvas) // hide glCanvas if WebGL is disabled
         glCanvas.style.display = enable ? '' : 'none';
@@ -652,8 +752,9 @@ function setGLEnable(enable)
  *  @memberof Settings */
 function setGLCircleSides(sides)
 {
-    ASSERT(isNumber(sides) && sides >= 3, 'circles need at least 3 sides');
-    glCircleSides = sides;
+    ASSERT(isNumber(sides) && sides >= 3 && sides < Infinity, 'circles need at least 3 sides, and not Infinity');
+    // whole, as the rings are kept by their count, and more could not be seen, and Infinity would never finish
+    glCircleSides = clamp(round(sides), 3, 1e4);
 }
 
 /** Set default size of tiles in pixels
@@ -673,7 +774,11 @@ function setTileDefaultPadding(padding) { tileDefaultPadding = padding; }
 /** Default amount of pixels smaller to draw tiles to prevent neighbor bleeding
  *  @param {number} bleed
  *  @memberof Settings */
-function setTileDefaultBleed(bleed) { tileDefaultBleed = bleed; }
+function setTileDefaultBleed(bleed)
+{
+    ASSERT(isNumber(bleed) && bleed >= 0, 'tile bleed must be 0 or more');
+    tileDefaultBleed = bleed;
+}
 
 /** Set if collisions are enabled, between objects and with tiles
  *  @param {boolean} enable
@@ -683,7 +788,11 @@ function setEnablePhysicsSolver(enable) { enablePhysicsSolver = enable; }
 /** Set default object mass for collision calculations
  *  @param {number} mass
  *  @memberof Settings */
-function setObjectDefaultMass(mass) { objectDefaultMass = mass; }
+function setObjectDefaultMass(mass)
+{
+    ASSERT(isNumber(mass) && mass >= 0, 'object mass must be 0 or more');
+    objectDefaultMass = mass;
+}
 
 /** Set the fraction of velocity objects keep each frame, 1 keeps all of it, 0 stops at once
  *  @param {number} damp
@@ -709,17 +818,29 @@ function setObjectDefaultAngleDamping(damp)
 /** Set how much to bounce when a collision occurs
  *  @param {number} restitution
  *  @memberof Settings */
-function setObjectDefaultRestitution(restitution) { objectDefaultRestitution = restitution; }
+function setObjectDefaultRestitution(restitution)
+{
+    ASSERT(isNumber(restitution) && restitution >= 0, 'object restitution must be 0 or more');
+    objectDefaultRestitution = restitution;
+}
 
 /** Set the fraction of sliding speed objects keep each frame on the ground, 1 is no friction, 0 stops at once
  *  @param {number} friction
  *  @memberof Settings */
-function setObjectDefaultFriction(friction) { objectDefaultFriction = friction; }
+function setObjectDefaultFriction(friction)
+{
+    ASSERT(friction >= 0 && friction <= 1, 'friction must be 0 to 1, the fraction of sliding speed kept each frame');
+    objectDefaultFriction = friction;
+}
 
 /** Set max speed to avoid fast objects missing collisions
- *  @param {number} speed
+ *  @param {number} speed - 0 or more
  *  @memberof Settings */
-function setObjectMaxSpeed(speed) { objectMaxSpeed = speed; }
+function setObjectMaxSpeed(speed)
+{
+    ASSERT(speed >= 0, 'max speed must be 0 or more');
+    objectMaxSpeed = speed;
+}
 
 /** Set how much gravity to apply to objects
  *  @param {Vector2} newGravity
@@ -733,7 +854,11 @@ function setGravity(newGravity)
 /** Set the scale for the emit rate of particles, 0 disables particle emitters
  *  @param {number} scale
  *  @memberof Settings */
-function setParticleEmitRateScale(scale) { particleEmitRateScale = scale; }
+function setParticleEmitRateScale(scale)
+{
+    ASSERT(isNumber(scale) && scale >= 0, 'particle emit rate scale must be 0 or more');
+    particleEmitRateScale = scale;
+}
 
 /** Set if gamepads are enabled
  *  @param {boolean} enable
@@ -770,6 +895,19 @@ function setTouchGamepadEnable(enable) { touchGamepadEnable = enable; }
  *  @memberof Settings */
 function setTouchPinchWheel(enable) { touchPinchWheel = enable; }
 
+/** Set how mouse and touch positions are bent as they come in, to match a picture bent after it is drawn
+ *  - Only what is drawn into the bent picture lines up with the mouse; what is drawn flat over it, the debug overlay
+ *    among them, does not, and the level editors, which draw flat too, get the mouse unbent
+ *  @param {MouseScreenTransform} [transform] - Undefined leaves positions as they are
+ *  @example
+ *  setMouseScreenTransform(postProcessCurveMouse(.1)); // the mouse follows postProcessCurve(.1)
+ *  @memberof Settings */
+function setMouseScreenTransform(transform)
+{
+    ASSERT(!transform || typeof transform == 'function', 'setMouseScreenTransform takes a function or undefined');
+    mouseScreenTransform = transform;
+}
+
 /** Set if touches outside the gamepad controls should still drive mouse/touch input
  *  @param {boolean} passthrough
  *  @memberof Settings */
@@ -777,7 +915,7 @@ function setTouchGamepadPassthrough(passthrough) { touchGamepadPassthrough = pas
 
 /** Set if touch gamepad should have start button in the center
  *  - Set size to enable the center button
- *  - When the game is paused, any touch will press the button
+ *  - When the game is paused, any touch will press the button, but with touchGamepadPassthrough only the button
  *  @param {number} size
  *  @memberof Settings */
 function setTouchGamepadCenterButtonSize(size) { touchGamepadCenterButtonSize = size; }
@@ -793,6 +931,7 @@ function setTouchGamepadButtonCount(count)
 }
 
 /** Set if the touch gamepad should have a left analog stick (or dpad)
+ *  - Turning it on sets the left button count to 0, and turning it off does not set it back
  *  @param {boolean} enable
  *  @memberof Settings */
 function setTouchGamepadLeftStick(enable)
@@ -814,6 +953,7 @@ function setTouchGamepadLeftButtonCount(count)
 }
 
 /** Set if the touch gamepad right side is an analog stick (or dpad) instead of face buttons
+ *  - Turning it on sets the button count to 0, and turning it off does not set it back
  *  @param {boolean} rightStick
  *  @memberof Settings */
 function setTouchGamepadRightStick(rightStick)
@@ -843,7 +983,8 @@ function setTouchGamepadSize(size) { touchGamepadSize = size; }
  *  @memberof Settings */
 function setTouchGamepadAlpha(alpha) { touchGamepadAlpha = alpha; }
 
-/** Set how long to display the touch gamepad on screen in seconds, set to 0 to always display
+/** Set how long to display the touch gamepad on screen in seconds, set to 0 to always display,
+ *  from the start on a touch device; using a real gamepad still hides it until the screen is touched
  *  @param {number} time
  *  @memberof Settings */
 function setTouchGamepadDisplayTime(time) { touchGamepadDisplayTime = time; }
@@ -878,7 +1019,8 @@ function setSoundIgnoreSilentSwitch(ignore)
  *  @memberof Settings */
 function setSoundVolume(volume)
 {
-    ASSERT(isNumber(volume) && abs(volume) < Infinity, 'setSoundVolume: volume must be a finite number, 1 is full', volume);
+    ASSERT(isNumber(volume) && volume >= 0 && volume < Infinity,
+        'setSoundVolume: volume must be a finite number, 0 or more, 1 is full', volume);
     soundVolume = volume;
     audioUpdateVolume(); // update gain immediately, sound off or not
 }
@@ -893,10 +1035,15 @@ function setSoundDefaultRange(range) { soundDefaultRange = range; }
  *  @memberof Settings */
 function setSoundDefaultTaper(taper) { soundDefaultTaper = taper; }
 
-/** Set if all sound pauses while the page is hidden
+/** Set if all sound pauses while the page is hidden, taking effect at once
  *  @param {boolean} pause
  *  @memberof Settings */
-function setSoundPauseWhenHidden(pause) { soundPauseWhenHidden = pause; }
+function setSoundPauseWhenHidden(pause) { soundPauseWhenHidden = pause; audioPageChange(); audioPageSettingChange?.(); }
+
+/** Set if all sound pauses while the window does not have focus, taking effect at once
+ *  @param {boolean} pause
+ *  @memberof Settings */
+function setSoundPauseWhenBlurred(pause) { soundPauseWhenBlurred = pause; audioPageChange(); audioPageSettingChange?.(); }
 
 /** Set if watermark with FPS should be shown
  *  @param {boolean} show
@@ -908,10 +1055,16 @@ function setDebugWatermark(show) { debugWatermark = show; }
  *  @memberof Debug */
 function setDebugLineWidth(width) { debugLineWidth = width; }
 
-/** Set key code used to toggle debug mode, Esc by default
- *  @param {string} key
+/** Set key code used to toggle debug mode, Esc by default, '' for none
+ *  @param {string} key - A key code like 'Escape' or 'Backquote', with a capital, not a character like '`'
  *  @memberof Debug */
-function setDebugKey(key) { debugKey = key; }
+function setDebugKey(key)
+{
+    // asked here, where a game sets it, not at every frame's keyWasPressed, an engine line far from the mistake
+    ASSERT(key === '' || typeof key === 'string' && key.length > 1 && key[0] >= 'A' && key[0] <= 'Z',
+        "setDebugKey: a key code like 'Escape' or 'Backquote', with a capital, or '' for none", key);
+    debugKey = key;
+}
 
 /** Set if the debug keys work while the overlay is closed, the number keys and the +/- time keys
  *  @param {boolean} [enable]

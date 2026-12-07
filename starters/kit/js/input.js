@@ -1,7 +1,7 @@
 /*
     GameKit input glue (from the designer's GameKit card), on top of gaming-core's input layer js/gc-input.js:
     the game id, the device in use written on .game as data-device, touch, and prompts as HTML.
-    The card's inputInit() and inputUpdate() are named gameInputInit() and gameInput() here: LittleJS 1.27.0 has
+    The card's inputInit() and inputUpdate() are named gameInputInit() and gameInput() here: LittleJS 1.31.0 has
     internal globals with the card's names, and replacing them stops the engine's own input.
     gcInput holds, saves and resets every binding (under '<game-id>.input'); there is no other copy.
 */

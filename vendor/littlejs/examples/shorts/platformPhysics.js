@@ -16,16 +16,15 @@ class Player extends EngineObject
         this.velocity.x += input.x * (this.groundObject ? .06 : .01);
         if (this.groundObject && input.y > 0)
             this.velocity.y = .5;
-        // follow it, keeping the view over the level, 42 units across
-        const w = min(getCameraSize().x/2, 21);
-        cameraPos = vec2(clamp(this.pos.x, w, 42 - w), 7);
     }
 
-    // asked about a one way tile only when it would land on it
+    // asked about a one way tile only when it would land on it; dropping
+    // passes one under the feet, not the turned door beside it
     collideWithTile(data, pos)
     {
         const tile = layer.getData(pos)?.tile;
-        return !(this.dropping && layer.oneWayTiles.has(tile));
+        const below = pos.y + 1 <= this.pos.y - this.size.y / 2 + .1;
+        return !(this.dropping && below && layer.oneWayTiles.has(tile));
     }
 
     // and the same for a one way object
@@ -100,6 +99,11 @@ function gameInit()
 
     new Lift(vec2(26, 5));
     player = new Player(vec2(2, 2));
+
+    // the camera follows the player and keeps the view over the level
+    const camera = new FollowCamera(player);
+    camera.boundsMin = vec2();
+    camera.boundsMax = layer.size;
 }
 
 /* info
@@ -120,6 +124,13 @@ and with solid objects. Its `update` reads `keyDirection()`, adds to
 sets `velocity.y` to jump, but only when `groundObject`, what it stands
 on, is set.
 
+### The camera
+A `FollowCamera` follows the player and sets `cameraPos` each frame.
+`boundsMin` and `boundsMax`, the level's corners, keep the view over
+the level, so it stops at the level's ends, and where the level is
+smaller than the view, as it is from bottom to top, the view sits in
+its middle.
+
 ### One way platforms
 The level is a `TileCollisionLayer`. Tile 10, the bricks, is the
 ground and tile 1, drawn orange, is the platforms.
@@ -139,7 +150,8 @@ lift are the way back over it.
 For a one way tile it is asked only when the tile would stop it, when
 it lands, so returning `false` there drops it through. The player does
 that while Down is held, for the tiles in `layer.oneWayTiles`, the
-tiles made one way. `collideWithObject` does the same for the lift.
+tiles made one way, and only for one under its feet, so the door is
+still a door. `collideWithObject` does the same for the lift.
 
 ### The lift
 A solid object can be one way too, with `oneWay = vec2(0, 1)`. The lift
@@ -168,7 +180,9 @@ the player keeps sliding after the keys are let go. A layer's
   last 1 to 3, three quarter turns.
 - Make the ice a trampoline: add `ice.restitution = 1;`.
 - Make the crate light: `crate.mass = 3;` to `crate.mass = .3;`.
-- Make the lift faster: `.06` to `.12`.
+- Make the lift faster: `cos(time) * .06` to `cos(time) * .12`.
+- Let the view leave the level: remove the two lines that set
+  `boundsMin` and `boundsMax`.
 
 ## See also
 Platformer Game is the smallest platformer, and Platforming Game in the

@@ -30,6 +30,7 @@ let glContext;
  *  @type {number}
  *  @memberof WebGL */
 let glMaxTextureSize = 0;
+const glCanvasAsked = /* @__PURE__ */ new Vector2(-1, -1); // the size last asked of the canvas, it may be made smaller
 
 /** A texture size this device can make: the size asked for, or the largest it supports when that is smaller
  *  - The engine sizes the textures it makes itself through this, the shadow maps and the like, so a size a device
@@ -59,6 +60,12 @@ let glRenderTargetBase;
 // set by the light system's shadow pass, which draws the world with its own camera, so a screen space
 // WebGL draw in a render() is skipped instead of landing somewhere in the world
 let glSkipScreenSpace = false;
+
+// a texture bound in place of every one asked for, the light system's normal pass draws an object's normal map with it
+let glTextureOverride;
+
+// additive batches are dropped, not drawn, the light system's normal pass sets it, since what adds light hides nothing
+let glSkipAdditive = false;
 
 // WebGL internal constants
 const gl_ARRAY_BUFFER_SIZE = 5e5;
@@ -173,9 +180,12 @@ function glInit(rootElement)
             info.glTexture = glCreateTexture(info.image, info.wrap, info.pixelated);
         pluginList.forEach(plugin=>plugin.glContextRestored?.());
 
-        // a tile layer drawn on the GPU only had its tiles in the lost texture, it draws them again
+        // a tile layer drawn on the GPU only had its tiles in the lost texture, it draws them again, then every canvas
+        // layer can draw what it held again
         for (const o of engineObjects)
             o instanceof TileLayer && o.isUsingWebGL && !o.destroyed && o.redraw();
+        for (const o of engineObjects)
+            o instanceof CanvasLayer && o.hasWebGL() && !o.destroyed && o.onContextRestored();
     });
 
     function initWebGL()
@@ -322,14 +332,21 @@ function glPreRender(clear=true)
     if (!glRenderTarget)
     {
         // set to same size as main canvas, only when it changes because
-        // setting it reallocates the drawing buffer and invalidates the frame
-        if (glCanvas.width !== bufferSizeX || glCanvas.height !== bufferSizeY)
+        // setting it reallocates the drawing buffer and invalidates the frame; a buffer the browser made smaller, a
+        // large canvas at a high pixel ratio, makes the canvas that size, so every reader of its size has the real one
+        if (glCanvasAsked.x !== bufferSizeX || glCanvasAsked.y !== bufferSizeY)
         {
+            glCanvasAsked.set(bufferSizeX, bufferSizeY);
             glCanvas.width = bufferSizeX;
             glCanvas.height = bufferSizeY;
+            const madeX = glContext.drawingBufferWidth, madeY = glContext.drawingBufferHeight;
+            if (madeX && madeY && (madeX < bufferSizeX || madeY < bufferSizeY))
+                glCanvas.width = madeX, glCanvas.height = madeY;
         }
     }
-    glContext.viewport(0, 0, bufferSizeX, bufferSizeY);
+    // the canvas, the buffer the browser made, which it clamps for a canvas too large; a render target is its own size
+    glRenderTarget ? glContext.viewport(0, 0, bufferSizeX, bufferSizeY) :
+        glContext.viewport(0, 0, glCanvas.width, glCanvas.height);
     clear && glClearCanvas();
 
     // build the transform matrix
@@ -395,6 +412,7 @@ function glClearCanvas()
 function glSetTexture(texture)
 {
     if (!glContext) return;
+    texture = glTextureOverride || texture;
     if (texture !== glActiveTexture)
     {
         // must flush cache with the old texture to set a new one
@@ -492,21 +510,25 @@ function glCreateProgram(vsSource, fsSource)
         console.error('LittleJS: a shader failed to build\n' + log);
         glFailedPrograms.add(program);
     }
+    // the shaders live on in the program, deleted they go with it, so one made again leaves none behind
+    glContext.deleteShader(vertexShader);
+    glContext.deleteShader(fragmentShader);
     return program;
 }
 
-// a uniform location, looked up once per program
+// a uniform location, looked up once per program, a null one too, for a uniform the compiler left out
 function glUniformLocation(program, name)
 {
     let cache = glUniformLocations.get(program);
-    cache || glUniformLocations.set(program, cache = {});
-    return cache[name] ??= glContext.getUniformLocation(program, name);
+    cache || glUniformLocations.set(program, cache = Object.create(null));
+    return name in cache ? cache[name] : cache[name] = glContext.getUniformLocation(program, name);
 }
 
 // a Shader's 2D program, compiled the first time a batch needs it: the snippet's mainImage gives the surface
 // color, then the sprite's color and additive color apply as the engine's own fragment shader does
 function glShaderProgram(shader)
 {
+    ASSERT(!!shader.fragmentCode, 'a Shader of vertex code alone is for 3D, 2D draws need its mainImage');
     shader.program || glShaderTrack(shader);
     const program = shader.program ||= glCreateProgram(gl_VERTEX_SOURCE,
         '#version 300 es\n' +
@@ -515,13 +537,76 @@ function glShaderProgram(shader)
         'uniform vec3 iResolution;' +    // canvas size in pixels
         'uniform float iTime;' +         // engine time
         'uniform bool premultipliedTexture;' + // is the texture premultiplied, a render target or a smooth image
+        glUniformDeclarations(shader, shader.fragmentCode) + // the shader's own
         'in vec2 v,l;in vec4 d,e;out vec4 c;' +
         // main first, the snippet's mainImage declared for it, so a define in the snippet can not reach main's names
         'void mainImage(out vec4,vec2);' +
-        'void main(){vec4 t;mainImage(t,v);' + gl_FRAGMENT_TINT_SOURCE + '}\n' + // a define needs its own line
+        'void main(){vec4 t;mainImage(t,v);' + (shader.noTint ?
+            // the texel as it is with the draw's alpha, or for an untextured draw, its color in the additive slot
+            'c=d.a>0.?vec4(t.rgb,t.a*d.a):e;if(premultipliedTexture)c.rgb*=c.a;' :
+            gl_FRAGMENT_TINT_SOURCE) + '}\n' + // a define needs its own line
         '#define localUV l\n' +
         shader.fragmentCode + '\n');
     return glFailedPrograms.has(program) ? glShader : program;
+}
+
+// the GLSL type of a Shader uniform's value, or undefined for one that can not be a uniform; a vector or matrix is
+// known by its shape, so this core file needs no plugin's class
+function glUniformType(value)
+{
+    if (typeof value == 'number') return 'float';
+    if (typeof value == 'boolean') return 'bool';
+    if (value instanceof Color) return 'vec4';
+    if (value instanceof Vector2) return 'vec2';
+    if (value && isNumber(value.x) && isNumber(value.y) && isNumber(value.z)) return 'vec3';
+    const list = value?.m?.length === 16 ? value.m : value;
+    const n = list && typeof list != 'string' && isNumber(list.length) ? list.length : 0;
+    return {2: 'vec2', 3: 'vec3', 4: 'vec4', 9: 'mat3', 16: 'mat4'}[n];
+}
+
+// a uniform's value as the numbers sent, a copy, so a vector changed after it was given does not change the shader
+function glUniformData(value, type)
+{
+    if (type === 'float') return +value;
+    if (type === 'bool') return value ? 1 : 0;
+    if (value instanceof Color) return new Float32Array([value.r, value.g, value.b, value.a]);
+    if (value instanceof Vector2) return new Float32Array([value.x, value.y]);
+    if (type === 'vec3' && isNumber(value.x)) return new Float32Array([value.x, value.y, value.z]);
+    return Float32Array.from(value.m || value);
+}
+
+// the declarations of a Shader's uniforms for one of its snippets, those it names: a stage that does not use one
+// does not declare it, so a uniform can share a name with something of the engine's in the other stage, like the
+// vertex stage's tint
+function glUniformDeclarations(shader, code)
+{
+    let declarations = '';
+    for (const name in shader.uniformTypes)
+        if (new RegExp('\\b' + name + '\\b').test(code))
+            declarations += 'uniform ' + shader.uniformTypes[name] + ' ' + name + ';';
+    return declarations;
+}
+
+// send a Shader's uniforms to one of its programs, which is in use, when they changed since that program was last
+// sent them; uniformLocation gives a name's place in the program, the renderer's own cached lookup
+const glUniformVersions = new WeakMap;
+function glShaderSendUniforms(shader, program, uniformLocation)
+{
+    if (glUniformVersions.get(program) === shader.uniformsVersion) return;
+    glUniformVersions.set(program, shader.uniformsVersion);
+    const gl = glContext;
+    for (const name in shader.uniformValues)
+    {
+        const location = uniformLocation(name), v = shader.uniformValues[name], type = shader.uniformTypes[name];
+        if (!location) continue; // left out by the compiler, the snippet does not use it
+        if (type === 'float') gl.uniform1f(location, /** @type {number} */ (v));
+        else if (type === 'bool') gl.uniform1i(location, /** @type {number} */ (v));
+        else if (type === 'vec2') gl.uniform2fv(location, /** @type {Float32Array} */ (v));
+        else if (type === 'vec3') gl.uniform3fv(location, /** @type {Float32Array} */ (v));
+        else if (type === 'vec4') gl.uniform4fv(location, /** @type {Float32Array} */ (v));
+        else if (type === 'mat3') gl.uniformMatrix3fv(location, false, /** @type {Float32Array} */ (v));
+        else gl.uniformMatrix4fv(location, false, /** @type {Float32Array} */ (v));
+    }
 }
 
 // a Shader compiled again after dispose is kept for a lost context again
@@ -537,9 +622,9 @@ function glShaderDispose(shader)
     const i = glShaderObjects.indexOf(shader);
     i < 0 || glShaderObjects.splice(i, 1);
     if (glContext && !headlessMode)
-        for (const program of [shader.program, shader.program3D])
+        for (const program of [shader.program, shader.program3D, shader.shadowProgram3D])
             program && glContext.deleteProgram(program);
-    shader.program = shader.program3D = undefined;
+    shader.program = shader.program3D = shader.shadowProgram3D = undefined;
 }
 
 /** Create WebGL texture from an image and init the texture settings
@@ -558,6 +643,10 @@ function glCreateTexture(image, wrap=false, pixelated=tilesPixelated)
     let mipMap = false;
     if (image?.width)
     {
+        // past the GPU's limit the upload fails and every tile of it draws black, so it is said, as a failed load is
+        glMaxTextureSize && max(image.width, image.height) > glMaxTextureSize &&
+            console.warn('LittleJS: an image of ' + image.width + 'x' + image.height + ' is larger than this GPU\'s ' +
+                glMaxTextureSize + ' pixel textures, it draws black; split it or pack it smaller');
         glSetTextureData(texture, image, pixelated);
         glContext.bindTexture(glContext.TEXTURE_2D, texture);
         // WebGL2 makes mipmaps at any size, a texture that becomes a render target keeps them only at powers of two
@@ -619,9 +708,9 @@ function glSetTextureData(texture, image, pixelated=tilesPixelated)
 {
     if (!glContext) return;
 
-    // build the texture, after drawing what was queued with the old image
+    // build the texture, after drawing what was queued with the old image, or into the texture as the target
     ASSERT(image?.width > 0, 'Invalid image data.');
-    texture === glActiveTexture && glFlush();
+    (texture === glActiveTexture || texture === glRenderTarget) && glFlush();
     glContext.bindTexture(glContext.TEXTURE_2D, texture);
     if (typeof ImageBitmap != 'undefined' && image instanceof ImageBitmap)
     {
@@ -645,6 +734,47 @@ function glSetTextureData(texture, image, pixelated=tilesPixelated)
     // keep mipmaps in sync with new level 0 data, for any texture that has them
     if (glMipmappedTextures.has(texture))
         glContext.generateMipmap(glContext.TEXTURE_2D);
+
+    // rebind active texture
+    glContext.bindTexture(glContext.TEXTURE_2D, glActiveTexture);
+}
+
+/** Set part of a WebGL texture's data, its size unchanged, restores the active texture when done
+ *  - x and y are texture pixels from the top left, as a tile's pos is
+ *  - Uploaded premultiplied or straight as the whole texture was, and its mipmaps are made again the next time
+ *    it is drawn from
+ *  @param {WebGLTexture} texture
+ *  @param {Uint8Array|Uint8ClampedArray|ImageData|HTMLImageElement|HTMLCanvasElement|OffscreenCanvas|ImageBitmap} pixels -
+ *    RGBA bytes, width * height * 4 of them, or an image put in at its own size
+ *  @param {number} [x]
+ *  @param {number} [y]
+ *  @param {number} [width] - Width of a byte array's rectangle, which it needs, an image's own is used
+ *  @param {number} [height] - Height of a byte array's rectangle, which it needs, an image's own is used
+ *  @memberof WebGL */
+function glSetTextureSubData(texture, pixels, x=0, y=0, width, height)
+{
+    if (!glContext) return;
+
+    // after drawing what was queued with the old pixels, or into the texture as the target
+    (texture === glActiveTexture || texture === glRenderTarget) && glFlush();
+    glContext.bindTexture(glContext.TEXTURE_2D, texture);
+    if (typeof ImageBitmap != 'undefined' && pixels instanceof ImageBitmap)
+    {
+        // a bitmap ignores the unpack flag, as in glSetTextureData
+        const context = createCanvasContext(pixels.width, pixels.height);
+        context.drawImage(pixels, 0, 0);
+        pixels = context.canvas;
+    }
+    glContext.pixelStorei(glContext.UNPACK_PREMULTIPLY_ALPHA_WEBGL, glPremultipliedTextures.has(texture));
+    ASSERT(!ArrayBuffer.isView(pixels) || width > 0 && height > 0,
+        'glSetTextureSubData: a byte array needs the width and height of its rectangle');
+    if (ArrayBuffer.isView(pixels))
+        glContext.texSubImage2D(glContext.TEXTURE_2D, 0, x, y, width, height,
+            glContext.RGBA, glContext.UNSIGNED_BYTE, pixels);
+    else
+        glContext.texSubImage2D(glContext.TEXTURE_2D, 0, x, y, glContext.RGBA, glContext.UNSIGNED_BYTE, pixels);
+    glContext.pixelStorei(glContext.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    glMipmappedTextures.has(texture) && glMipmapsStale.add(texture);
 
     // rebind active texture
     glContext.bindTexture(glContext.TEXTURE_2D, glActiveTexture);
@@ -689,6 +819,8 @@ function glUnregisterTextureInfo(textureInfo)
  *  @memberof WebGL */
 function glFlush()
 {
+    if (glSkipAdditive && glBatchAdditive)
+        glBatchCount = 0; // left out of the light system's normal pass
     if (glEnable && glContext && glBatchCount)
     {
         // a render target holds premultiplied color, a batch drawing one takes its color as it is
@@ -712,11 +844,13 @@ function glFlush()
                 const uniform = (name)=> glUniformLocation(program, name);
                 glContext.uniformMatrix4fv(uniform('m'), false, glTransform);
                 glContext.uniform1f(uniform('iTime'), time);
-                // a render target is the size glPreRender gave its viewport
-                const width = glRenderTarget ? mainCanvasSize.x : glCanvas.width;
-                const height = glRenderTarget ? mainCanvasSize.y : glCanvas.height;
+                // a render target is the size glPreRender gave its viewport, the light system's lightmap its own
+                const base = !glRenderTarget && glRenderTargetBase?.[1];
+                const width = glRenderTarget ? mainCanvasSize.x : base ? base.x : glCanvas.width;
+                const height = glRenderTarget ? mainCanvasSize.y : base ? base.y : glCanvas.height;
                 glContext.uniform3f(uniform('iResolution'), width, height, 1);
                 glContext.uniform1i(uniform('premultipliedTexture'), +premultiplied);
+                program === glShader || glShaderSendUniforms(glBatchShader, program, uniform);
                 if (program === glShader)
                     glShaderPremultiplied = premultiplied; // a Shader that did not build draws with the engine's
             }
@@ -753,7 +887,8 @@ function glCopyToContext(context)
     if (!glEnable || !glContext) return;
 
     glFlush();
-    context.drawImage(glCanvas, 0, 0);
+    // at the main canvas's size, which a buffer the browser clamped is smaller than
+    context.drawImage(glCanvas, 0, 0, mainCanvas.width, mainCanvas.height);
 }
 
 /** Set anti-aliasing for WebGL canvas
@@ -985,8 +1120,8 @@ function glSetRenderTarget(texture, clear=false)
 }
 
 /** Clear out a rectangle area of the WebGL canvas or render target
- *  - In framebuffer pixels from the bottom left: backing store pixels on the canvas, texture pixels in a
- *    render target
+ *  - In framebuffer pixels: backing store pixels from the bottom left on the canvas, texture pixels from the top
+ *    left in a render target, where draws are flipped so row 0 is the top of the picture
  *  @param {number} x
  *  @param {number} y
  *  @param {number} width

@@ -6,6 +6,45 @@ Notable changes to the **littlejs** Claude Code plugin. Follows [Keep a Changelo
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-11-19
+
+Ships engine **1.31.0** (up from 1.29.1).
+
+### Changed
+
+- Engine 1.31.0, three releases of new features: `MeshCollider` makes any mesh part of the 3D level's collision (ramps, stairs, loaded models), moving `HeightMap` / `MeshCollider` / `VoxelMap` solids are lifts, 3D billboards and particles are lit, a `Shader` takes uniforms of the game's own (`shader.setUniform`), `InstancedMesh3D.setDataAt` for per-instance shader data, icons in text (`setTextIcon('coin', tile(5))`, then `':coin:'` in any drawn text), `engineIsFrozen()`, `uiSystem.isPressOverUI(button)`, a `GLTFObject`'s `color` and `transparent`, `readSaveData` giving back a `vec2` / `vec3` / `Color` where its default is one, pinch zoom and async `onRestart` in the level editors, and much faster 3D collision. `littlejs.js` is now about 2.6MB.
+- Behavior changes in the engine: 3D sprites, particles and `drawBillboard` are lit (set `emissive = 1` for the old look); 3D ground steeper than an object's `groundAngle` is slid down and not walked, on a `HeightMap` too; two 3D solids with mass trade momentum; `render3D.pick` and `engineObjectsRaycast3D` give back a glTF model or prefab, not its part; a 2D level object type made by an arrow function is called `make(pos, properties)`; `mousePosScreen` is half a pixel less; a `Timer` of a whole number of frames elapses on the frame it ends. Debug builds assert on more mistakes, like a key name with no capital (`'space'`). Nothing in the plugin's templates or examples was affected.
+- The conventions skill and AGENTS.md note the lit billboards, the 3D slope rule and capitalized key names; the level editor skill notes the arrow function call and async `onRestart`.
+- `examples/3dGame/` is refreshed from the engine: it survives the level editor taking out or replacing the terrain, and the engine sound stops when the level restarts.
+- `reference.md` is the engine's 1.31.0 reference (about 2800 lines) and the `custom-level-editor` skill bundles the 1.31.0 `EDITOR.md` and editor examples (the 3D one adds a walkable ramp with mesh collision); the skills' size notes follow.
+
+## [1.5.0] - 2026-11-03
+
+### Added
+
+- `templates/platformerGame.html`, a platformer pattern reference with no image files. The level is built in code on a `TileCollisionLayer`, which draws its own cells as colored blocks, and has one-way ledges (`layer.setOneWay`), a little grace time to jump after leaving a ledge, and pits that send you back to the start. The engine's `FollowCamera` follows the player with a dead zone, look-ahead and level bounds, and a hard landing shakes the view with `cameraShake`. AGENTS.md, the README and the new-game skill's template table list it for platformers and side-scrollers.
+
+## [1.4.0] - 2026-11-03
+
+Ships engine **1.29.1** (up from 1.27.0).
+
+### Changed
+
+- Engine 1.29.1, four releases of new features: a camera plugin with `FollowCamera` (smoothing, dead zone, look ahead, level bounds) and `ThirdPersonCamera3D`, `cameraShake(amount, direction)`, normal maps for the 2D light system, `CanvasLayer` drawing in world space and `scroll`, tile layers that draw their changed cells without `redraw()`, `textureInfo.updateData`, `randPick` and `randWeighted`, `FirstPersonCamera3D` on a gamepad, 3D shaders that move vertices, `mesh.setVertexData`, Box2D one-way platforms, conveyor belts and `preSolve`, child objects whose `pos` and `angle` can be set, and much more precise TypeScript types. `littlejs.js` is now about 2.2MB.
+- Behavior changes in the engine: `CameraControl3D` and `FirstPersonCamera3D` set `render3D.camera` in `updateCamera()`, after every object has moved; `setData` / `clearData` with no `redraw` argument now draw the cell on the next render; a `TileLayer`'s `drawRect` / `drawTile` follow its angle and mirror. Removed: `audioSuspendedWhenHidden`. Nothing in the plugin's templates or examples was affected.
+- Screen shake is now the engine's `cameraShake`. AGENTS.md and the skills recommend it, and `FollowCamera` for a 2D camera that follows the player, instead of a hand-lerped `cameraPos`.
+- `templates/menuGame.html` follows its player with a `FollowCamera` (smoothing and a dead zone) over a dotted ground, Space shakes the view, and its SCREEN SHAKE option now really turns the shake off. `examples/pong/` shakes a little on each paddle hit and more on a score.
+
+### Fixed
+
+- `examples/pong/` scored a point for the right player only once the ball was half again as far past the left edge as the right edge needs, so the left side's point came late. Both sides now score at the field's edge.
+
+### Removed
+
+- `gameFx.js`'s own screen shake (`addScreenShake`, `setScreenShakeEnabled`, `isScreenShakeEnabled`) and the engine plugin it registered. It nudged `cameraPos` every frame, which fights a `FollowCamera`; use `cameraShake`. Games scaffolded earlier keep their own copy of `gameFx.js` and are not affected.
+- `examples/3dGame/` is refreshed from the engine: the island is a 3D level, so Esc then 0 opens the 3D level editor on it, and the ball rolls the way a `ThirdPersonCamera3D` faces.
+- `reference.md` is the engine's 1.29.1 reference (about 2700 lines); the `littlejs-api` skill's size note and the new-game skill's engine size check follow.
+
 ## [1.3.1] - 2026-10-14
 
 ### Changed

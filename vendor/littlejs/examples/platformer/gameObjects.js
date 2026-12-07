@@ -163,6 +163,9 @@ export class Enemy extends GameObject
         if (this.destroyed)
             return;
 
+        // one that fell out of the level is gone, it was not beaten
+        if (this.pos.y < -9)
+            return this.destroy();
         Game.addToScore();
         GameEffects.sound_score.play(this.pos);
         GameEffects.makeDebris(this.pos, this.color);
@@ -351,10 +354,12 @@ export class Bullet extends LJS.EngineObject
         return true; 
     }
 
-    collideWithTile(data, pos)
+    collideWithTile(data, pos, isHit)
     {
         if (data <= 0)
             return false;
+        if (!isHit)
+            return true; // a tile only asked about, solid, nothing broken
 
         // a bullet is where it meets the wall, so the sparks start there
         GameEffects.destroyTile(pos);

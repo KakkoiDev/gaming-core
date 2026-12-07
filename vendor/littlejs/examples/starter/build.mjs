@@ -29,6 +29,9 @@ const dataFiles =
     // add your game's data files here
 ];
 
+// the versions this build runs, as the repository pins them: a newer bestzip hides its cli
+const toolVersions = {'google-closure-compiler': '20230502', 'uglify-js': '3.17', bestzip: '2', roadroller: '2.1'};
+
 console.log(`Building ${PROGRAM_NAME}...`);
 const startTime = Date.now();
 
@@ -136,5 +139,11 @@ function runTool(binPath, args, options)
 function toolPath(binPath)
 {
     try { return require.resolve(binPath); }
-    catch { throw new Error(`${binPath.split('/')[0]} is not installed, run "npm install" first`); }
+    catch (error)
+    {
+        // a copy outside the repository has no package.json, so the tool is named to install, with its version
+        const name = binPath.split('/')[0], install = `npm install --save-dev ${name}@${toolVersions[name]}`;
+        throw new Error(error.code === 'MODULE_NOT_FOUND' ? `${name} is not installed, run "${install}" first` :
+            `the ${name} installed is a version this build can not run, run "${install}"`);
+    }
 }

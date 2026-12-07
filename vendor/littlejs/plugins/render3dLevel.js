@@ -15,22 +15,34 @@
 
 const LEVEL3D_VERSION = 1; // the format a level's littlejs3D names
 
-/** A 3D level as it is saved, what level3DLoad takes and the 3D level editor edits
- *  @typedef {Object} Level3D
- *  @property {number} [littlejs3D] - The format's version, 1
- *  @property {Array<Object>} objects - Each {id, type, pos, rotation, scale, properties}, all but type optional
- *  @property {Object} [scene] - The scene block: sky, ambient, sunDirection, sunColor, fog, fogColor, shadows, lensFlare,
- *    skyBox, environment
- *  @property {Object} [voxels] - A block map: {pos, size, blocks}
- *  @property {Object} [terrain] - A height map: {pos, size, height, color, heights, paint}
- *  @property {Object} [prefabs] - The level's own prefabs by name, each {objects, attached}
- *  @memberof Level3D */
+// the level format, Level3D and its parts, is typed in src/engineEditor.js, where the editor's own types see it
 
-// the types a level's objects are made from, by name
-const level3DTypes = new Map;
+// the types a level's objects are made from, by name, the built-in ones to start with; made by a call a bundler may
+// leave out when nothing reads it, so a game with no 3D level does not keep the classes the built-ins make
+const level3DTypes = /* @__PURE__ */ level3DBuiltInTypes();
 
 // the scale each object had when it was made, the level's scale multiplies it
-const level3DBaseScale = new WeakMap;
+const level3DBaseScale = /* @__PURE__ */ new WeakMap;
+
+// how far from the place it was given each object put itself when it was made, unturned, as a type that lifts its
+// body to stand on the ground does, so the loader, the editor and a prefab keep that offset, scaled and turned with
+// the object
+const level3DBaseOffset = /* @__PURE__ */ new WeakMap;
+
+// an object's constructor offset scaled and turned as it is, so it is the same part of its body whatever its turn and
+// size: a type that stands by its feet has them under it turned and scaled too, and a prefab unpacked moves nothing
+function level3DOffsetOf(o, rotation=o.rotation3D)
+{
+    let offset = level3DBaseOffset.get(o);
+    if (!offset) return vec3();
+    // by the scale it has over the one it was made with, along its own axes
+    const base = level3DBaseScale.get(o), scale = o.scale3D;
+    const by = (n, b)=> b ? n / b : 1;
+    if (base && (scale.x !== base.x || scale.y !== base.y || scale.z !== base.z))
+        offset = vec3(offset.x * by(scale.x, base.x), offset.y * by(scale.y, base.y), offset.z * by(scale.z, base.z));
+    return rotation.x || rotation.y || rotation.z ? buildMatrix(undefined, rotation).transformDirection(offset) :
+        offset.copy();
+}
 
 /** Add a type of object, so level3DLoad makes one wherever a level has an object of that type
  *  - The name is a string because minified builds rename classes
@@ -38,13 +50,23 @@ const level3DBaseScale = new WeakMap;
  *    called as make(pos3D, properties), for what is not an object, like a player start
  *  - properties is the defaults with the object's own values over them, and each of the type's own is also set on
  *    what was made; a property the type has no default for is in properties and is not set
+ *  - An object default, plain or of a class, takes a level's object member by member, so a member the level leaves
+ *    out keeps the default's and {} is the whole default, as 2D's class properties are
+ *  - A list over a list default is read item by item as the default's item there, its last past its end, so a list
+ *    of vectors or Colors needs a default with one item of that kind, [vec3()], and an empty default, [], takes the
+ *    items as written, a vector as a plain array
  *  - Give a class a constructor of its own that takes the position: one that hands every argument on to
  *    EngineObject3D would hand it the properties as its mesh
  *  - An EngineObject3D then gets the object's rotation, and its scale times the scale it was made with
+ *  - A constructor may put the body away from the position it is given, lifted by half its height to stand on its
+ *    feet: that offset is kept, scaled and turned with the object, through a reload, the 3D editor's moves and
+ *    landing, and a prefab; one worked out from where it ends up, as sticking itself to the ground, is kept as the offset it had
+ *    when made, so the editor shows it where a move puts it, not where a reload would
  *  - Adding a name again replaces it, Box, Sphere, Cylinder and Light too
  *  @param {string} name - The type the objects have in the level
- *  @param {Function} make - A class made at each object's position, or a function called with it
- *  @param {Object<string, any>} [defaults] - Properties of each one made, the level editor shows inputs for them
+ *  @param {(function(Vector3, ObjectProperties): unknown)|(function(new: unknown, Vector3, ObjectProperties))} make - A
+ *  class made at each object's position, or a function called with it
+ *  @param {ObjectProperties} [defaults] - Properties of each one made, the level editor shows inputs for them
  *  @param {TileInfo} [tileInfo] - An icon for the level editor
  *  @memberof Level3D
  *  @example
@@ -56,23 +78,32 @@ function level3DAddType(name, make, defaults={}, tileInfo)
     ASSERT(typeof make === 'function', 'make must be a class or function');
     ASSERT(!!defaults && typeof defaults === 'object', 'defaults must be an object');
     level3DTypes.set(String(name), {make, defaults, tileInfo});
+    level3DPrefabs.delete(String(name)); // no longer a prefab, so a level's load does not take it away or replace it
 }
 
 /** Add a type that is a mesh and nothing more, a static prop with no class to write, for a built mesh or a model
- *  - Each object has a color and a solid property, solid collides as the box around the mesh
+ *  - Each object has a color, a solid property, which collides as the box around the mesh, and a meshCollision
+ *    property, which makes the level's ground and walls of the mesh's own triangles in its place, with a
+ *    MeshCollider as its child, so what moves over it follows its shape: a ramp, a rock, a bridge
  *  @param {string} name - The type the objects have in the level
  *  @param {Mesh} mesh - Shared by every object of the type
  *  @param {TileInfo} [tileInfo] - Its texture
  *  @param {Color} [color] - Its color, an object's own color property goes over it
+ *  @param {boolean} [meshCollision] - Whether objects of the type collide by the mesh's triangles unless they say not
  *  @memberof Level3D
  *  @example
- *  level3DAddMesh('Tree', treeMesh, tile(4)); */
-function level3DAddMesh(name, mesh, tileInfo, color=WHITE)
+ *  level3DAddMesh('Tree', treeMesh, tile(4));
+ *  level3DAddMesh('Ramp', rampMesh, tile(2), WHITE, true); */
+function level3DAddMesh(name, mesh, tileInfo, color=WHITE, meshCollision=false)
 {
     ASSERT(mesh instanceof Mesh, 'mesh must be a Mesh');
     ASSERT(isColor(color), 'color must be a color');
-    level3DAddType(name, function(pos, properties) { return level3DMakeShape(pos, properties, mesh, tileInfo); },
-        {color, solid: false}, tileInfo);
+    level3DAddType(name, function(pos, properties)
+    {
+        const o = level3DMakeShape(pos, properties, mesh, tileInfo);
+        properties.meshCollision && o.addChild(new MeshCollider(mesh));
+        return o;
+    }, {color, solid: false, meshCollision: !!meshCollision}, tileInfo);
 }
 
 /** Make the objects of a level, each from the type added for its name
@@ -82,6 +113,10 @@ function level3DAddMesh(name, mesh, tileInfo, color=WHITE)
  *  - A Color property is a #rrggbb or #rrggbbaa string, a Vector2 or Vector3 an array, as the default says
  *  - An object whose type was not added is skipped, with a warning in debug builds
  *  - What a file written by hand gets wrong uses the default: a value that is not of its default's type
+ *  - An object over an object default is merged into it member by member, so {} is the whole default, and a vector
+ *    member in it is written as an array too
+ *  - A list over a list default is read item by item as the default's item there, its last past its end, an item of
+ *    another kind keeping the default's with a warning; an empty default takes the items as written
  *  - An object its type can not make is skipped with an error in debug builds, where asserts throw, and the rest
  *    of the level is made
  *  - A level may hold a map of blocks, in a voxels block: pos, its corner, size, its cells along x, y and z, and
@@ -97,16 +132,30 @@ function level3DAddMesh(name, mesh, tileInfo, color=WHITE)
  *    horizon and straight down, ambient, how much of them lights the scene, .5 when not given, sunDirection and
  *    sunColor, fog, its start and end, fogColor, the horizon color when not given, shadows, lensFlare, the
  *    sun's lens flare, and skyBox and environment, each six image urls as loadCubeMap takes them, which load in
- *    the background and are set when they have; what the block leaves out stays as the game set it, and a level
- *    with no block changes nothing
+ *    the background and are set when they have; what the block leaves out stays as the game set it, and the
+ *    next level, with a block or none, puts back what this block set, each setting the game has not changed since
+ *  - The 3D editor keeps the HeightMap and VoxelMap made here through its edits, so a game may hold them, but a voxel
+ *    resize or a terrain of another shape is a new map, and a map whose block is taken out is out of the world
+ *    until an undo: a game that holds one takes it again in onRestart, or looks it up when the one it holds is
+ *    destroyed or not in engineObjects, as examples/3d does
+ *  - In a 3D editing session what the editor places or makes again, its maps too, joins the list this gives back,
+ *    and leaves it when taken out, so a game that unloads the level by its list takes the editor's objects with it:
+ *    keep this array as given, not a filtered or spread copy, for the editor to add to and take from; an object made
+ *    again takes its old one's place in it and one taken out is spliced, so look an object up again rather than
+ *    keep its index
  *  @param {Level3D} level - The level, the level editor edits this same object
- *  @return {Array<any>} - What each object's type made, a function that made nothing is left out
+ *  @return {Array<any>} - What each object's type made, an object of the game's, so the level can be unloaded by
+ *    it; a function that made nothing, or gave back a value of the engine's, as a marker's position, is left out
  *  @memberof Level3D */
 function level3DLoad(level)
 {
     ASSERT(!!level && typeof level === 'object', 'a level is an object, {} for a new one');
     ASSERT(!(level.littlejs3D > LEVEL3D_VERSION), 'the level was made by a newer LittleJS');
+    level3DSceneUndo(); // the last level's scene block goes first, what the game set itself stays
     editor3DLevelLoaded(level); // debug builds: the 3D editor takes the level, its autosaved edits go in first
+    // the last level's own prefabs it does not have are no longer types; a prefab the editor opens as a level of its
+    // own keeps them, its instances are of the level's prefabs
+    level3DPrefabLevels.has(level) || level3DPrefabsDrop(level.prefabs);
     level3DPrefabsAdd(level.prefabs);
     level3DSceneApply(level.scene);
     const made = [], map = level3DVoxelMap = level3DVoxelsMake(level.voxels);
@@ -120,6 +169,7 @@ function level3DLoad(level)
         editor3DObjectMade(object, result); // debug builds link it for the 3D editor
         result && made.push(result);
     }
+    editor3DLevelMade(level, made); // debug builds: the 3D editor keeps what it makes for the level in this list
     return made;
 }
 
@@ -223,6 +273,10 @@ function level3DTerrainShape(terrain)
 function level3DHexColor(hex)
 { return typeof hex === 'string' && /^#([0-9a-f]{6}|[0-9a-f]{8})$/i.test(hex) ? new Color().setHex(hex) : undefined; }
 
+// a member's text as a 3D level file writes it, a color as #rrggbb or #rrggbbaa, where Tiled puts the alpha first
+const level3DFromText = (value, fallback)=> isColor(fallback) ? level3DHexColor(value) :
+    objectPropertyFromText(value, fallback);
+
 // a number of a level that is a real one, not NaN or Infinity, which JSON writes as 1e999
 const level3DFinite = (v)=> typeof v === 'number' && isFinite(v);
 
@@ -295,16 +349,59 @@ function level3DTerrainMake(terrain)
 
 // the sky domes levels made, a level's sky takes the place of the one before and disposes it; a dome the game made
 // itself is left whole, for the game to put back
-const level3DSkies = new WeakSet;
+const level3DSkies = /* @__PURE__ */ new WeakSet;
+
+// what the last level's scene block set: each renderer field it changed, the value before, the value it set, a copy
+// of that when it is a color or vector, and the flare; the next level puts back only a field that still holds the
+// block's value, so what the game set itself, before or since, stays as it set it
+const level3DSceneSet = /* @__PURE__ */ new Map;
+let level3DSceneFlareBefore;
+
+// a field still holds the block's value: the very dome, cube map, color or vector the block set, a color or vector
+// unchanged since, as a game's day cycle changes the sun's in place; a number or flag the game set back to the
+// block's value counts as the block's, there is no telling them apart
+function level3DSceneSame(value, kept)
+{
+    const was = kept.copy;
+    return value === kept.after && (!was || (isColor(was) ? value.r === was.r && value.g === was.g &&
+        value.b === was.b && value.a === was.a : value.x === was.x && value.y === was.y && value.z === was.z));
+}
+
+// set a renderer field for a scene block, kept so the next level can put it back
+function level3DSceneSetField(field, value)
+{
+    const r = render3D, copy = isColor(value) || isVector3(value) ? value.copy() : undefined;
+    const kept = level3DSceneSet.get(field);
+    kept ? (kept.after = value, kept.copy = copy) : level3DSceneSet.set(field, {before: r[field], after: value, copy});
+    r[field] = value;
+}
+
+// put back what the last level's block set and is still as it set it; a sky box or environment still loading for it
+// lands no more
+function level3DSceneUndo()
+{
+    const r = render3D;
+    ++level3DSceneCubeLoads.skyBox, ++level3DSceneCubeLoads.environment;
+    if (r)
+        for (const [field, kept] of level3DSceneSet)
+        {
+            const {before, after} = kept;
+            if (!level3DSceneSame(r[field], kept)) continue; // the game set it since
+            field === 'sky' && level3DSkies.has(after) && after !== before && after.dispose(); // a dome a level made
+            r[field] = before;
+        }
+    level3DSceneSet.clear();
+    level3DSceneFlareBefore === undefined || level3DSceneFlare(level3DSceneFlareBefore);
+    level3DSceneFlareBefore = undefined;
+}
 
 // set the scene a level's scene block gives: sky as its top, horizon and bottom colors, with ambient how much of
 // them lights the scene, sunDirection and sunColor, fog as its start and end with fogColor, the horizon without one,
 // and shadows; a setting the block does not have, or has wrong, stays as it is
 function level3DSceneApply(scene)
 {
-    // a sky box or environment an earlier scene is still loading does not land on this one's
-    ++level3DSceneCubeLoads.skyBox, ++level3DSceneCubeLoads.environment;
-    const r = render3D;
+    level3DSceneUndo(); // the last level's block goes, and a sky box or environment it still loads lands no more
+    const r = render3D, set = level3DSceneSetField;
     if (!r || !scene || typeof scene !== 'object') return;
     const color = level3DHexColor;
     const sky = isArray(scene.sky) && scene.sky.length === 3 ? scene.sky.map(color) : [];
@@ -312,32 +409,36 @@ function level3DSceneApply(scene)
     {
         // as setSky does, without disposing a dome that is the game's own
         const [top, horizon, bottom] = sky, ambient = level3DFinite(scene.ambient) ? scene.ambient : .5;
-        level3DSkies.has(r.sky) && r.sky.dispose();
-        level3DSkies.add(r.sky = buildSky(top, horizon, bottom));
-        r.fogColor = horizon.copy();
-        r.ambientColor = top.scale(ambient, 1);
-        r.ambientGroundColor = bottom.scale(ambient, 1);
+        const dome = buildSky(top, horizon, bottom);
+        level3DSkies.add(dome);
+        set('sky', dome);
+        set('fogColor', horizon.copy());
+        set('ambientColor', top.scale(ambient, 1));
+        set('ambientGroundColor', bottom.scale(ambient, 1));
     }
     const sun = level3DVector(scene.sunDirection);
     if (sun && sun.lengthSquared())
-        r.sunDirection = sun;
-    r.sunColor = color(scene.sunColor) || r.sunColor;
+        set('sunDirection', sun);
+    color(scene.sunColor) && set('sunColor', color(scene.sunColor));
     const fog = scene.fog;
     if (isArray(fog) && fog.length === 2 && fog.every(level3DFinite))
-        r.fogStart = fog[0], r.fogEnd = fog[1];
-    r.fogColor = color(scene.fogColor) || r.fogColor;
+        set('fogStart', fog[0]), set('fogEnd', fog[1]);
+    color(scene.fogColor) && set('fogColor', color(scene.fogColor));
     if (typeof scene.shadows === 'boolean')
-        r.shadows = scene.shadows;
+        set('shadows', scene.shadows);
     if (typeof scene.lensFlare === 'boolean')
+    {
+        level3DSceneFlareBefore = !!level3DSunFlare && !level3DSunFlare.destroyed;
         level3DSceneFlare(scene.lensFlare);
+    }
     level3DSceneCubeMap('skyBox', scene.skyBox);
     level3DSceneCubeMap('environment', scene.environment);
 }
 
 // the cube maps scene blocks loaded, by their six urls, the four used last, so the same ones load once; a load that
 // failed is not kept, and is tried again by the next scene that names it
-const level3DSceneCubeMaps = new Map;
-const level3DSceneCubeLoaded = new WeakMap; // the cube map each of their loads gave, once it has
+const level3DSceneCubeMaps = /* @__PURE__ */ new Map;
+const level3DSceneCubeLoaded = /* @__PURE__ */ new WeakMap; // the cube map each of their loads gave, once it has
 
 // which load each of render3D.skyBox and environment waits for: every scene applied, or the editor putting the
 // game's back, moves it on, and a load that finishes after is dropped
@@ -365,7 +466,8 @@ function level3DSceneCubeMap(field, urls)
         old.then((map)=> map !== render3D.skyBox && map !== render3D.environment && map.dispose(), ()=> {});
     }
     // set when it has loaded, unless a newer scene came, or the game set the field itself meanwhile
-    const landed = (map)=> load === level3DSceneCubeLoads[field] && render3D[field] === before && (render3D[field] = map);
+    const landed = (map)=> load === level3DSceneCubeLoads[field] && render3D[field] === before &&
+        level3DSceneSetField(field, map); // kept, so the next level puts the game's back
     cube.then(landed, (error)=>
     {
         level3DSceneCubeMaps.get(key) === cube && level3DSceneCubeMaps.delete(key);
@@ -395,28 +497,38 @@ function level3DVector(value, fallback)
         vec3(value[0], value[1], value[2]) : fallback;
 }
 
-// the defaults of an object's type, a Color or vector copied for each object, then its own properties over them,
+// the defaults of an object's type, copied for each object, then its own properties over them,
 // each read as its default is; one the file got wrong, a value not of its default's type, keeps the default, and
 // one the type has no default for is kept as it is
 function level3DProperties(type, object)
 {
-    const properties = {}, own = object.properties;
+    const properties = {}, own = object.properties, set = (key, value)=> objectPropertySet(properties, key, value);
     for (const [key, value] of Object.entries(type.defaults))
-        properties[key] = value?.copy ? value.copy() : value;
+        set(key, objectPropertyCopy(value));
     for (const [key, value] of Object.entries(own && typeof own === 'object' ? own : {}))
     {
-        const d = type.defaults[key];
+        const d = objectPropertyDefault(type.defaults, key); // the type's own, not one every object has
+        // a color or a vector as a level file writes it, or as code has it, given to level3DSpawn, copied
         if (isColor(d))
-            level3DHexColor(value) && (properties[key] = level3DHexColor(value));
+            isColor(value) ? set(key, value.copy()) : level3DHexColor(value) && set(key, level3DHexColor(value));
         else if (isVector3(d))
-            properties[key] = level3DVector(value, properties[key]);
+            set(key, isVector3(value) ? value.copy() : level3DVector(value, properties[key]));
         else if (isVector2(d))
-            isArray(value) && value.length === 2 && value.every(level3DFinite) &&
-                (properties[key] = vec2(value[0], value[1]));
+            isVector2(value) ? set(key, value.copy()) :
+                isArray(value) && value.length === 2 && value.every(level3DFinite) && set(key, vec2(value[0], value[1]));
         else if (typeof d === 'number')
-            level3DFinite(value) && (properties[key] = value);
-        else if (d === undefined || typeof value === typeof d)
-            properties[key] = value;
+            level3DFinite(value) && set(key, value);
+        else if (d && typeof d === 'object' && (isArray(d) ? isArray(value) : objectPropertyPlain(value)))
+            // a plain object, as a file has, over its default member by member, as 2D's class properties are, so a
+            // member the file left out keeps the default's; an instance given from code, to level3DSpawn, is copied
+            // as itself below; a list over a list with each item read as the default's, so a list of vectors comes
+            // back vectors
+            set(key, objectLayersMergeClass(d, value, (text)=> objectLayersWarnOnce(undefined, 'level3D ' + object.type +
+                ' ' + key + text, `level3DLoad: ${object.type} ${object.id}'s ${key}${text}`), '', level3DFromText));
+        else if (d === undefined ||
+            typeof value === typeof d && (d === null || value !== null && isArray(value) === isArray(d)))
+            set(key, objectPropertyCopy(value)); // null and a list are objects to typeof, but neither is a
+                                                 // default's object, nor an object a default's list
     }
     return properties;
 }
@@ -453,17 +565,23 @@ function level3DMakeAt(object, pos, rotation, scale)
             o.destroy();
         return;
     }
-    if (!result || typeof result !== 'object') return;
+    // what it made is an object of the game's, and not a marker's position given back, as in 2D
+    if (!objectLayersIsMade(result) || result instanceof Vector3)
+        return;
     if (result instanceof EngineObject3D)
     {
         level3DBaseScale.set(result, result.scale3D.copy());
+        result instanceof Prefab3D || level3DBaseOffset.set(result, result.pos3D.subtract(pos));
         result.rotation3D = rotation.copy();
         result.scale3D = result.scale3D.multiply(scale);
+        // its offset scaled and turned with it
+        result instanceof Prefab3D || (result.pos3D = pos.add(level3DOffsetOf(result)));
     }
 
     // the type's own properties are set on it, one the type has no default for could be a field of the engine's
+    // as a 2D level's are, so one named as a method, or a getter with no setter, is left out and not a throw
     for (const key in type.defaults)
-        result[key] = properties[key];
+        objectPropertyAssign(result, key, properties[key], object.type + ' ' + object.id, 'level3DLoad');
     // a prefab's instance makes its parts now that it is where it goes
     result instanceof Prefab3D && result.placeAt(pos);
     return result;
@@ -475,15 +593,26 @@ function level3DMakeAt(object, pos, rotation, scale)
  *  @param {Vector3} [pos3D]
  *  @param {Vector3} [rotation3D] - In radians, as an object has it
  *  @param {Vector3} [scale3D] - Times the scale the type makes it with
- *  @param {Object<string, any>} [properties] - Over the type's defaults
- *  @return {any} - What the type made, a Prefab3D for a prefab, undefined when there is no such type
+ *  @param {ObjectProperties} [properties] - Over the type's defaults; a color or a vector may be a Color or a vector,
+ *    or written as a level file has it, a hex string or an array; a value not of its default's type keeps the default;
+ *    each is copied for the object, a list or a plain object with what is in it, as a level file's are, so the object
+ *    has its own and not the one passed; a plain object over an object default is merged into it member by member,
+ *    and a list over a list default item by item, as a level file's are, and an instance of a class, at any depth,
+ *    is copied with its copy method, or shared when it has none; keep defaults to numbers, text, true or false,
+ *    Colors, vectors, and lists and plain objects of those
+ *  @return {any} - What the type made, a Prefab3D for a prefab, undefined when there is no such type or it made no
+ *    object of the game's
  *  @memberof Level3D
  *  @example
  *  level3DAddPrefab('House', await fetchJSON('house.json'));
- *  level3DSpawn('House', vec3(10, 0, 0), vec3(0, PI/2, 0)); */
+ *  level3DSpawn('House', vec3(10, 0, 0), vec3(0, PI/2, 0));
+ *  level3DSpawn('Crate', vec3(0, 1, 0), undefined, undefined, {color: RED}); */
 function level3DSpawn(type, pos3D=vec3(), rotation3D=vec3(), scale3D=vec3(1), properties)
 {
     ASSERT(isVector3(pos3D) && isVector3(rotation3D) && isVector3(scale3D), 'pos3D, rotation3D and scale3D are vec3');
+    // from code a type that is not there is a slip, where a level file may hold one of an older build
+    ASSERT(level3DTypes.has(type), 'level3DSpawn: no type named ' + type + ', add it with level3DAddType, ' +
+        'level3DAddMesh or level3DAddPrefab');
     return level3DMakeAt(properties ? {type, properties} : {type}, pos3D.copy(), rotation3D, scale3D);
 }
 
@@ -493,14 +622,18 @@ function level3DSpawn(type, pos3D=vec3(), rotation3D=vec3(), scale3D=vec3(1), pr
 // the prefabs by name: how an instance is built, its objects, fromLevel, true for one a level's own prefabs
 // block added, which one the game adds takes the place of, and source, the object it was added from, which the
 // level editor knows a level that is a prefab by
-/** @type {Map<string, {attached: boolean, objects: Array<Object>, fromLevel: boolean, source: Object}>} */
-const level3DPrefabs = new Map;
+/** @type {Map<string, {attached: boolean, objects: Array<Level3DObject>, fromLevel: boolean, source: Object}>} */
+const level3DPrefabs = /* @__PURE__ */ new Map;
 
 // how many prefabs deep an instance being made is, a prefab that holds itself is stopped; and how many of those
 // are attached: a prefab inside an attached one is attached too, or its parts would be left behind in the world
 let level3DPrefabDepth = 0, level3DPrefabAttached = 0;
 // the prefabs being made, one inside the next, so one that holds itself is caught where it does, however many times
 const level3DPrefabMaking = [];
+// the parts one instance makes, its prefabs inside it counted too, at most LEVEL3D_PREFAB_PARTS, so a small file of
+// prefabs that each hold several of the next can not make millions of objects
+let level3DPrefabParts = 0;
+const LEVEL3D_PREFAB_PARTS = 1e4;
 
 /** Add a prefab: a small level, its objects placed about its own origin, to place many times under one name
  *  - It is a type from then on: a level's object of that type, the level editor's Place list and level3DSpawn make
@@ -514,8 +647,7 @@ const level3DPrefabMaking = [];
  *    by hand does
  *  - Adding a name again replaces it
  *  @param {string} name - The type its instances have in a level
- *  @param {{objects: Array<Object>, attached?: boolean}} prefab - Its objects, about its own origin, and whether
- *    they are attached
+ *  @param {Level3DPrefab} prefab - Its objects, about its own origin, and whether they are attached
  *  @memberof Level3D
  *  @example
  *  level3DAddPrefab('Tower', {objects: [{type: 'Box', pos: [0, 1, 0], scale: [2, 2, 2]},
@@ -535,6 +667,23 @@ function level3DPrefabSet(name, prefab, fromLevel)
     // a class of its own, so the level editor makes its instances again as it does a class's
     level3DTypes.set(name, {make: class extends Prefab3D { constructor(pos) { super(pos, name); } }, defaults: {},
         tileInfo: undefined});
+}
+
+// the levels the 3D editor made of a prefab to edit it, which leave the prefab types as they are when loaded
+const level3DPrefabLevels = /* @__PURE__ */ new WeakSet;
+
+// take out the prefabs a level added that the given prefabs do not have, and give their names
+function level3DPrefabsDrop(prefabs)
+{
+    const kept = prefabs && typeof prefabs === 'object' && !isArray(prefabs) ? prefabs : {}, removed = new Set;
+    for (const [name, prefab] of level3DPrefabs)
+    {
+        if (!prefab.fromLevel || Object.prototype.hasOwnProperty.call(kept, name) && kept[name]) continue;
+        level3DPrefabs.delete(name);
+        level3DTypes.delete(name);
+        removed.add(name);
+    }
+    return removed;
 }
 
 // add a level's own prefabs, each unless the game added one of that name or it is a plain type's name
@@ -573,7 +722,9 @@ function level3DPrefabPartTransform(instance, object)
  * prefab's objects made
  * - Parts of a prefab that is not attached are objects of their own in the world: moving, turning or sizing the
  *   handle puts them where it now says with its next update, or call placeParts; destroying it destroys them
- * - Parts of an attached prefab are its children and move with it as one body
+ * - Parts of an attached prefab are its children and move with it as one body; its color multiplies the color of
+ *   the parts that draw their mesh, Box, Sphere, Cylinder, a mesh type and a glTF model, while a part that draws
+ *   itself, a class of the game's own, a light's glow or particles, keeps its own
  * @extends EngineObject3D
  * @memberof Level3D
  */
@@ -596,9 +747,9 @@ class Prefab3D extends EngineObject3D
          *  separate parts, and for an attached prefab the middle of the box around its parts, where its handle
          *  is, as an object's place is the middle of its body */
         this.originOffset = vec3();
-        /** @type {Array<{id?: number, type: string, pos?: Array<number>, rotation?: Array<number>, scale?: Array<number>|number, properties?: Object}>} */
+        /** @type {Array<Level3DObject>} */
         this.partObjects = []; // the prefab's object of each part
-        this.partsPlaced = ''; // where the handle was when its parts were last placed, undefined parts not made
+        this.partsPlaced = ''; // where the handle was when its parts were last placed, '' before they are
         this.partsMade = false;
     }
 
@@ -629,7 +780,7 @@ class Prefab3D extends EngineObject3D
             part.rotation3D = to.rotation;
             part.scale3D = (level3DBaseScale.get(part) ?? vec3(1)).multiply(to.scale);
             // a prefab inside this one goes by its origin, which is not where an attached one's handle is
-            part instanceof Prefab3D ? part.placeAt(to.pos) : part.pos3D = to.pos;
+            part instanceof Prefab3D ? part.placeAt(to.pos) : part.pos3D = to.pos.add(level3DOffsetOf(part));
         });
     }
 
@@ -650,6 +801,7 @@ class Prefab3D extends EngineObject3D
             debug && console.error(`level3DLoad: the prefab ${this.prefabName} holds itself, left out there`);
             return;
         }
+        level3DPrefabDepth || (level3DPrefabParts = 0); // an instance of its own, not a part of another
         level3DPrefabMaking.push(this.prefabName);
         ++level3DPrefabDepth;
         this.attached && ++level3DPrefabAttached;
@@ -658,6 +810,12 @@ class Prefab3D extends EngineObject3D
             const low = vec3(Infinity), high = vec3(-Infinity), children = [];
             for (const object of prefab.objects)
             {
+                if (++level3DPrefabParts > LEVEL3D_PREFAB_PARTS)
+                {
+                    level3DPrefabParts == LEVEL3D_PREFAB_PARTS + 1 && debug && console.error('level3DLoad: the prefab ' +
+                        this.prefabName + ' makes more than ' + LEVEL3D_PREFAB_PARTS + ' parts, the rest left out');
+                    break;
+                }
                 const local = {pos: level3DVector(object.pos, vec3()), scale: level3DVector(object.scale, vec3(1)),
                     rotation: level3DVector(object.rotation, vec3()).scale(PI / 180)};
                 const at = this.attached ? local : level3DPrefabPartTransform(this, object);
@@ -666,8 +824,13 @@ class Prefab3D extends EngineObject3D
                 this.parts.push(part);
                 this.partObjects.push(object);
                 if (!this.attached || !(part instanceof EngineObject3D)) continue;
-                // a child rides with its parent and has no collision of its own
+                // a child rides with its parent and has no collision of its own, nor do the level shapes under it, a
+                // mesh collision type's MeshCollider, which collide as the level whatever their parents' flags
                 part.setCollision(false, false, false);
+                /** @type {Array<EngineObject>} */
+                const shapes = [part];
+                for (const o of shapes)
+                    shapes.push(...o.children), o instanceof EngineObject3D && render3DLevelLeave(o);
                 children.push(part);
                 // the corners of its box as it is turned; its place is its middle, a prefab inside this one too
                 const box = buildMatrix(part.pos3D, part.rotation3D, part.size3D.multiply(part.scale3D));
@@ -737,24 +900,31 @@ function level3DMakeShape(pos, properties, mesh, tileInfo, asSphere=false)
 // the cylinder all Cylinder objects share, built the first time one is made
 let level3DCylinderMesh;
 
-level3DAddType('Box', function(pos, properties) { return level3DMakeShape(pos, properties, render3D.boxMesh); },
-    {color: WHITE, tile: -1, solid: true});
-level3DAddType('Sphere', function(pos, properties)
-    { return level3DMakeShape(pos, properties, render3D.sphereMesh, undefined, true); },
-    {color: WHITE, tile: -1, solid: true});
-level3DAddType('Cylinder', function(pos, properties)
-    { return level3DMakeShape(pos, properties, level3DCylinderMesh ||= buildCylinder()); },
-    {color: WHITE, tile: -1, solid: true});
-// a light, a spotlight with a cone: cone is the angle in degrees from its forward out to the edge of its beam, the
-// object's rotation aims it, softness is how much of the cone fades, shadows makes it the one that casts them, and
-// lensFlare gives it a lens flare; not flare, since a property is also set on the object, where flare is the flare
-level3DAddType('Light', function(pos, properties)
+// the built-in types, as level3DAddType would add them, in a map of their own that becomes level3DTypes
+function level3DBuiltInTypes()
 {
-    const light = new Light3D(pos, properties.radius, properties.color, properties.intensity);
-    light.coneAngle = max(properties.cone, 0) * PI / 180;
-    light.coneSoftness = properties.softness;
-    if (properties.shadows && render3D)
-        render3D.shadowLight = light;
-    properties.lensFlare && light.addFlare();
-    return light;
-}, {color: WHITE, radius: 5, intensity: 1, cone: 0, softness: .2, shadows: false, lensFlare: false});
+    const types = new Map, add = (name, make, defaults)=> types.set(name, {make, defaults, tileInfo: undefined});
+    add('Box', function(pos, properties) { return level3DMakeShape(pos, properties, render3D.boxMesh); },
+        {color: WHITE, tile: -1, solid: true});
+    add('Sphere', function(pos, properties)
+        { return level3DMakeShape(pos, properties, render3D.sphereMesh, undefined, true); },
+        {color: WHITE, tile: -1, solid: true});
+    add('Cylinder', function(pos, properties)
+        { return level3DMakeShape(pos, properties, level3DCylinderMesh ||= buildCylinder()); },
+        {color: WHITE, tile: -1, solid: true});
+    // a light, a spotlight with a cone: cone is the angle in degrees from its forward out to the edge of its beam,
+    // the object's rotation aims it, softness is how much of the cone fades, shadows makes it the one that casts
+    // them, and lensFlare gives it a lens flare; not flare, since a property is also set on the object, where flare
+    // is the flare
+    add('Light', function(pos, properties)
+    {
+        const light = new Light3D(pos, properties.radius, properties.color, properties.intensity);
+        light.coneAngle = max(properties.cone, 0) * PI / 180;
+        light.coneSoftness = properties.softness;
+        if (properties.shadows && render3D)
+            render3D.shadowLight = light;
+        properties.lensFlare && light.addFlare();
+        return light;
+    }, {color: WHITE, radius: 5, intensity: 1, cone: 0, softness: .2, shadows: false, lensFlare: false});
+    return types;
+}

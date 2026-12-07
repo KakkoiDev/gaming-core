@@ -29,7 +29,7 @@ class AudioEffect
         ASSERT(isNumber(mix), 'mix must be a number');
 
         /** @property {number} - Wet/dry balance, 0 is fully dry and 1 is fully wet */
-        this.mix = clamp(mix);
+        this.mix = clamp(audioFinite(mix, 1)); // not a number is fully wet, as setMix takes it
         if (!audioContext) return; // no audio outside a browser, where the engine runs headless
 
         /** @property {GainNode} - Connect sounds to this node */
@@ -56,7 +56,7 @@ class AudioEffect
     setMix(mix, fadeTime=0)
     {
         ASSERT(isNumber(mix), 'mix must be a number');
-        this.mix = mix = clamp(mix);
+        this.mix = mix = clamp(audioFinite(mix, 1)); // not a number is fully wet, not silence
         if (!audioContext) return;
         this.rampParam(this.dryGain.gain, 1-mix, fadeTime);
         this.rampParam(this.wetGain.gain, mix, fadeTime);
@@ -72,7 +72,8 @@ class AudioEffect
     rampParam(param, value, fadeTime=0)
     {
         audioParamRamp(param, value, fadeTime);
-        if (!fadeTime) return;
+        fadeTime = audioFinite(fadeTime, 0); // not a number or endless is at once, as the ramp takes it
+        if (!(fadeTime > 0)) return;
         const keepAlive = new ConstantSourceNode(audioContext, { offset: 0 });
         keepAlive.connect(this.input);
         keepAlive.onended = ()=> keepAlive.disconnect();
@@ -137,8 +138,9 @@ class AudioFilter extends AudioEffect
         /** @property {BiquadFilterNode} - The filter node */
         this.node = audioContext.createBiquadFilter();
         this.node.type = type;
-        this.node.frequency.value = frequency;
-        this.node.Q.value = q;
+        // a value that is not finite throws in the browser, a release build past the asserts takes the default
+        this.node.frequency.value = audioFinite(frequency, 350);
+        this.node.Q.value = audioFinite(q, 1);
         this.connectEffect(this.node);
     }
 
@@ -149,7 +151,8 @@ class AudioFilter extends AudioEffect
     {
         ASSERT(isNumber(frequency) && frequency >= 0, 'frequency must be positive or zero');
         if (!audioContext) return;
-        this.rampParam(this.node.frequency, frequency, fadeTime);
+        // not finite is the browser's default, 350 Hz, as the constructor takes it, not 0, which silences a lowpass
+        this.rampParam(this.node.frequency, audioFinite(frequency, 350), fadeTime);
     }
 
     /** Set the resonance at the cutoff
@@ -198,6 +201,8 @@ class AudioReverb extends AudioEffect
         ASSERT(isNumber(duration) && duration > 0, 'duration must be positive');
         ASSERT(isNumber(decay) && decay > 0, 'decay must be positive');
         if (!audioContext) return;
+        // a release build, past the asserts, builds a room of a second rather than one of NaN
+        duration = isFinite(duration) && duration > 0 ? duration : 1, decay = isFinite(decay) && decay > 0 ? decay : 2;
         this.node.buffer = this.createImpulse(duration, decay);
     }
 
@@ -291,7 +296,7 @@ class AudioDistortion extends AudioEffect
         super(mix);
 
         /** @property {number} - How hard the signal is driven, 0 is clean and 1 is crushed */
-        this.amount = clamp(amount);
+        this.amount = clamp(audioFinite(amount, 0)); // not a number is clean
         if (!audioContext) return; // no audio outside a browser, where the engine runs headless
 
         /** @property {WaveShaperNode} - The wave shaper node */
@@ -306,7 +311,7 @@ class AudioDistortion extends AudioEffect
     setAmount(amount)
     {
         ASSERT(isNumber(amount), 'amount must be a number');
-        this.amount = amount = clamp(amount);
+        this.amount = amount = clamp(audioFinite(amount, 0)); // not a number is clean, not a curve of NaN
         if (!audioContext) return;
 
         // soft clip curve, drive grows with the square of amount so low values stay subtle
@@ -348,8 +353,8 @@ class AudioCompressor extends AudioEffect
 
         /** @property {DynamicsCompressorNode} - The compressor node */
         this.node = audioContext.createDynamicsCompressor();
-        this.node.threshold.value = threshold;
-        this.node.ratio.value = ratio;
+        this.node.threshold.value = audioFinite(threshold, -24);
+        this.node.ratio.value = audioFinite(ratio, 12);
         this.connectEffect(this.node);
     }
 
