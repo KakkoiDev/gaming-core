@@ -2,7 +2,7 @@ name: Check
 on: [push, pull_request]
 jobs:
   contracts:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04   # Playwright does not support ubuntu-latest (26.04) yet (2026-12-07)
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -13,7 +13,7 @@ jobs:
           node-version: '22'
       - run: python3 -B tools/check.py
   browser:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04   # Playwright does not support ubuntu-latest (26.04) yet (2026-12-07)
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
