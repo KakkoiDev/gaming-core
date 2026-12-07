@@ -272,13 +272,16 @@ test('a prefab opened from a level made in code is the prefab, not the level\'s 
     assert.deepEqual(json(run, 'level.prefabs.Stack.objects.map((o)=> o.type)'), ['Box', 'Box']);
 });
 
-test('a scene set inside a prefab goes with it, and the level\'s shows again', async ()=>
+test('inside a prefab the level\'s parts, its scene, blocks and terrain, are not edited, Back keeps only objects', async ()=>
 {
     const { run } = await loadGame();
-    run(fileCode + `var fog = render3D.fogEnd; editor3DPrefabEnter(1);
-        editor3DChangeScene(()=> ({fog: [5, 77]})); editor3DStrokeEnd();`);
-    assert.equal(run('render3D.fogEnd'), 77);
-    run('editor3DPrefabBack()');
+    run(fileCode + `var fog = render3D.fogEnd; editor3DPrefabEnter(1);`);
+    const refused = JSON.parse(run(`JSON.stringify([editor3DChangeScene(()=> ({fog: [5, 77]})),
+        editor3DChangePart('voxels', ()=> ({pos: [0, 0, 0], size: [2, 2, 2], blocks: [8, 0]})),
+        editor3DChangePart('terrain', ()=> ({size: [4, 4], heights: [[0, 0], [0, 0]]}))])`));
+    assert.deepEqual(refused, [false, false, false]);
+    assert.equal(run('render3D.fogEnd === fog'), true);
+    run('editor3DStrokeEnd(); editor3DPrefabBack()');
     assert.deepEqual([run('render3D.fogEnd === fog'), run(`'scene' in level`)], [true, false]);
 });
 
@@ -523,4 +526,38 @@ test('a level\'s parts are saved in one order, whatever order they were added in
     run(fileCode + `level.name = 'town'; level.scene = {fog: .1};`);
     const keys = run('editor3DLevelJSON()').match(/^  "\w+"/gm).map((key)=> key.trim());
     assert.deepEqual(keys, ['"littlejs3D"', '"name"', '"scene"', '"prefabs"', '"objects"']);
+});
+
+test('Paste inside a prefab leaves out an instance of it, which would hold itself, and pastes the rest', async ()=>
+{
+    const { run } = await loadGame();
+    run(fileCode + `editor3DSelection.add(1); editor3DSelection.add(2); editor3DCopySelection();
+        editor3DSelection.clear(); editor3DSelection.add(1); editor3DPrefabEnter();`);
+    run('editor3DPaste(); editor3DPrefabBack();');
+    const types = json(run, 'level.prefabs.House.objects.map((o)=> o.type)');
+    assert.ok(!types.includes('House'), 'the house holds no house: ' + types);
+    assert.equal(types.filter((t)=> t === 'Box').length, 3, 'its two boxes and the pasted one');
+});
+
+test('a brush of a type an undo took away is put down, and Place refuses a type the game has not added', async ()=>
+{
+    const { run } = await loadGame();
+    run(fileCode + `editor3DSetOpen(true);
+        editor3DChangePart('prefabs', (p)=> ({...p, Tower: {objects: [{id: 1, type: 'Box'}]}})); editor3DStrokeEnd();
+        editor3DBrush = 'Tower'; editor3DUndo();`);
+    assert.equal(run('level3DTypes.has("Tower")'), false);
+    assert.equal(run('editor3DPlace("Tower", vec3())'), undefined);
+    assert.ok(!json(run, 'list().map((o)=> o.type)').includes('Tower'));
+});
+
+test('Paste leaves out a type an undo took away, and a brush of one is put down before the next click', async ()=>
+{
+    const { run } = await loadGame();
+    run(fileCode + `editor3DSetOpen(true);
+        editor3DChangePart('prefabs', (p)=> ({...p, Tower: {objects: [{id: 1, type: 'Box'}]}})); editor3DStrokeEnd();
+        editor3DPlace('Tower', vec3(4, 0, 0)); editor3DStrokeEnd(); editor3DCopySelection();
+        editor3DUndo(); editor3DUndo(); editor3DBrush = 'Tower'; editor3DUpdate();`);
+    assert.equal(run('editor3DBrush'), undefined, 'the brush is down');
+    assert.equal(run('editor3DPaste()'), false, 'nothing left to paste');
+    assert.ok(!json(run, 'list().map((o)=> o.type)').includes('Tower'));
 });

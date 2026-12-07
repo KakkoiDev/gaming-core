@@ -18,7 +18,10 @@
 /** Audio context used by the engine, undefined outside a browser, where the engine runs headless
  *  @type {AudioContext}
  *  @memberof Audio */
-let audioContext = typeof AudioContext == 'undefined' ? undefined : new AudioContext;
+let audioContext = typeof AudioContext == 'undefined' ? undefined : audioContextMake();
+// made at load, so a browser that refuses one, at its limit of contexts or by a policy, runs with no audio as one
+// without them does, rather than stopping the engine's script
+function audioContextMake() { try { return new AudioContext; } catch { } }
 
 // resume the audio, a refusal caught so it is not an uncaught error in the console, the next gesture tries again
 function audioResume() { audioContext?.resume()?.catch?.(()=> {}); }
@@ -31,7 +34,7 @@ let audioMasterVolume; // the soundVolume the master gain was last set to
 if (audioMasterGain)
 {
     audioMasterGain.connect(audioContext.destination);
-    audioMasterGain.gain.value = audioMasterVolume = soundVolume; // set starting value
+    audioMasterGain.gain.value = max(audioMasterVolume = soundVolume, 0); // set starting value, a negative is silence
     audioContext.addEventListener?.('statechange', audioStateChange);
 }
 
@@ -40,7 +43,7 @@ function audioUpdateVolume()
 {
     // a volume that is not a number, from a slider's text say, is not handed on, where every frame it would throw
     if (audioMasterGain && soundVolume !== audioMasterVolume && isFinite(soundVolume))
-        audioMasterGain.gain.value = audioMasterVolume = soundVolume;
+        audioMasterGain.gain.value = max(audioMasterVolume = soundVolume, 0); // a negative set directly is silence
 }
 
 // the current master effect, kept so setAudioMasterEffect can undo the route it made,
@@ -60,10 +63,14 @@ function audioIsRunning()
 
 function audioInit()
 {
-    if (!soundEnable || headlessMode) return;
+    if (headlessMode) return;
 
-    audioSetSession();
-    document.addEventListener('visibilitychange', audioVisibilityChange);
+    audioSetSession(); // the iPhone session, set with sound off too, as it may be turned on later
+    // the page's pause is listened for with sound off too, a game may turn it on later
+    document.addEventListener('visibilitychange', audioPageChange);
+    addEventListener('blur', audioPageChange); // the window's, focus moving to another window or the page's frame
+    addEventListener('focus', audioPageChange);
+    audioPageChange(); // a page that starts hidden, opened in a background tab, starts paused
 }
 
 // on an iPhone the silent switch mutes the page's sound, unless soundIgnoreSilentSwitch has it play as media,
@@ -75,24 +82,38 @@ function audioSetSession()
         session.type = soundIgnoreSilentSwitch ? 'playback' : 'auto';
 }
 
-// a hidden page stops the game, so its sound stops too, and the audio clock with it so every sound picks up
-// exactly where it was; only a suspend made here is undone, not one the browser holds until the first input
-let audioSuspendedWhenHidden = false;
-function audioVisibilityChange()
+// a hidden page stops the game, so its sound stops too, and with soundPauseWhenBlurred a window without focus, and
+// the audio clock with it so every sound picks up exactly where it was; only a suspend made here is undone, not one
+// the browser holds until the first input
+let audioSuspendedByPage = false, audioSpeechPausedByPage = false;
+// a plugin's own sound that follows the page, the UI's videos, told when a setting changes, which is no page event
+/** @type {(function(): void)|undefined} */
+let audioPageSettingChange;
+function audioPageChange()
 {
+    if (headlessMode) return;
+    const pause = audioPagePaused();
+    // speech is not in the audio context, so it pauses on its own, with no running context too
+    if (typeof speechSynthesis != 'undefined' && pause !== audioSpeechPausedByPage)
+        (audioSpeechPausedByPage = pause) ? speechSynthesis.pause() : speechSynthesis.resume();
     if (!audioContext) return; // a browser with no audio has none to pause
-    if (document.hidden)
+    if (pause)
     {
-        if (!soundPauseWhenHidden || audioContext.state != 'running') return;
-        audioSuspendedWhenHidden = true;
+        if (audioSuspendedByPage || audioContext.state != 'running') return;
+        audioSuspendedByPage = true;
         audioContext.suspend();
     }
-    else if (audioSuspendedWhenHidden)
+    else if (audioSuspendedByPage)
     {
-        audioSuspendedWhenHidden = false;
+        audioSuspendedByPage = false;
         audioResume();
     }
 }
+
+// whether the page's sound should be paused now, hidden or blurred as soundPauseWhenHidden and soundPauseWhenBlurred
+// say, for the engine's audio, speech and a plugin's own, like a UIVideo's
+function audioPagePaused()
+{ return soundPauseWhenHidden && !!document.hidden || soundPauseWhenBlurred && document.hasFocus?.() === false; }
 
 // sound instances whose start failed only because the context was not running, like music started in gameInit
 // before the first input, each with the time it tried; they start once the context runs unless paused or stopped
@@ -110,6 +131,14 @@ function audioWaitingPrune(now=performance.now())
 function audioStateChange()
 {
     if (!audioIsRunning()) return;
+    // a context that starts running while the page is paused, its first input in a page hidden since, is suspended
+    // again, the waiting sounds kept for when the page shows
+    if (audioPagePaused() && !audioSuspendedByPage)
+    {
+        audioSuspendedByPage = true;
+        audioContext.suspend();
+        return;
+    }
     audioWaitingPrune();
     const instances = [...audioWaitingInstances.keys()];
     audioWaitingInstances.clear();
@@ -183,14 +212,14 @@ function audioEffectNode(effectOrNode, key)
 
 // a value for an audio param, which throws on one that is not finite, so a release build, with no asserts to stop it,
 // takes NaN or Infinity as the value given in its place: silent, centered or the normal rate
-const audioFinite = (value, otherwise)=> isFinite(value) ? value : otherwise;
+const audioFinite = (/** @type {number} */ value, /** @type {number} */ otherwise)=> isFinite(value) ? value : otherwise;
 
 // ramp an audio param to a value, cancelling anything already scheduled so stacked calls don't fight;
 // returns when the ramp ends
 function audioParamRamp(param, value, fadeTime=0)
 {
     ASSERT(fadeTime >= 0, 'fadeTime must be positive or zero');
-    value = audioFinite(value, 0), fadeTime = audioFinite(fadeTime, 0);
+    value = audioFinite(value, 0), fadeTime = max(audioFinite(fadeTime, 0), 0); // a negative time is at once
     const startTime = audioContext.currentTime;
     param.cancelScheduledValues(startTime);
     if (fadeTime)
@@ -208,6 +237,7 @@ function audioParamRamp(param, value, fadeTime=0)
 /**
  * @callback SoundLoadCallback - Function called once a sound has loaded, or failed to, which sound.isLoaded() tells
  * @param {Sound} sound
+ * @return {void}
  * @memberof Audio
  */
 
@@ -242,13 +272,9 @@ class Sound
      */
     constructor(asset, randomness, range, taper=soundDefaultTaper, onloadCallback)
     {
-        if (!soundEnable || headlessMode || !audioContext) // a browser with no audio makes none either
-        {
-            // no sound is made: it counts as loaded, so a game that waits for its sounds goes on
-            this.loadedPercent = 1;
-            onloadCallback?.(this);
-            return;
-        }
+        /** @property {number} - Percentage of this sound currently loaded, sounds
+         *  fetched from a url stay at 0 until decoding completes */
+        this.loadedPercent = 0;
         const rangeIsDefault = range === undefined;
         if (rangeIsDefault)
             range = soundDefaultRange;
@@ -272,6 +298,14 @@ class Sound
         this.sampleRate = audioDefaultSampleRate;
         /** @property {number} - How many samples per channel this sound has */
         this.sampleLength = 0;
+
+        if (!soundEnable || headlessMode || !audioContext) // a browser with no audio makes none either
+        {
+            // no sound is made: it counts as loaded, so a game that waits for its sounds goes on
+            this.loadedPercent = 1;
+            onloadCallback?.(this);
+            return;
+        }
         /** @property {AudioBuffer|undefined} - Decoded audio shared by every play of this sound
          *  @type {AudioBuffer|undefined} */
         this.sampleBuffer = undefined;
@@ -279,9 +313,6 @@ class Sound
         /** @ignore
          *  @type {Array<Array<number>|Float32Array>|undefined} */
         this._sampleChannels = undefined;
-        /** @property {number} - Percentage of this sound currently loaded, sounds
-         *  fetched from a url stay at 0 until decoding completes */
-        this.loadedPercent = 0;
         /** @property {SoundLoadCallback|undefined} - function to call when sound is loaded
          *  @type {SoundLoadCallback|undefined} */
         this.onloadCallback = onloadCallback;
@@ -480,7 +511,7 @@ class Sound
     
     /** Loads a sound from a URL and decodes it into sample data
     *  @param {string} filename
-    *  @return {Promise} */
+    *  @return {Promise<void>} */
     async loadSound(filename)
     {
         const response = await loadFetch(filename, 'loadSound'); // named, with the hint for a page opened from disk
@@ -536,9 +567,9 @@ class SoundInstance
         /** @property {Sound} - The sound object */
         this.sound = sound;
         /** @property {number} - How much to scale volume by */
-        this.volume = audioFinite(volume, 0);
+        this.volume = max(audioFinite(volume, 0), 0);
         /** @property {number} - The playback rate to use */
-        this.rate = audioFinite(rate, 1);
+        this.rate = max(audioFinite(rate, 1), 0); // below 0 would run its clock backward
         /** @property {number} - How much to apply stereo panning */
         this.pan = audioFinite(pan, 0);
         /** @property {boolean} - Should the sound loop */
@@ -590,6 +621,7 @@ class SoundInstance
     start(offset=0)
     {
         ASSERT(offset >= 0, 'Sound start offset must be positive or zero');
+        offset = max(audioFinite(offset, 0), 0); // and kept as its clock, so a bad one in a release build is 0
         if (this.isPlaying())
             this.stop();
         this.gainNode = audioContext.createGain();
@@ -632,7 +664,7 @@ class SoundInstance
     {
         ASSERT(volume >= 0, 'Sound volume must be positive or zero');
         ASSERT(fadeTime >= 0, 'Sound fade time must be positive or zero');
-        this.volume = volume = audioFinite(volume, 0);
+        this.volume = volume = max(audioFinite(volume, 0), 0); // a negative one is silence, not inverted
         this.gainNode && audioParamRamp(this.gainNode.gain, volume, fadeTime);
     }
 
@@ -660,7 +692,7 @@ class SoundInstance
             this.startOffset = this.getCurrentTime();
             this.startTime = audioContext.currentTime;
         }
-        this.rate = rate = audioFinite(rate, 1);
+        this.rate = rate = max(audioFinite(rate, 1), 0);
         if (this.source)
             this.source.playbackRate.value = rate;
     }
@@ -755,6 +787,8 @@ class SoundInstance
 ///////////////////////////////////////////////////////////////////////////////
 
 /** Speak text with passed in settings
+ *  - While the page's sound is paused, hidden or blurred as soundPauseWhenHidden and soundPauseWhenBlurred say, it
+ *    says nothing, as a sound played then is not heard, where the browser would say it all at once on return
  *  @param {string} text - The text to speak
  *  @param {number} [volume] - How much to scale volume by
  *  @param {number} [rate] - How quickly to speak
@@ -766,7 +800,7 @@ function speak(text, volume=1, rate=1, pitch=1, language='')
 {
     ASSERT(typeof volume !== 'string', 'speak() signature changed: language is now the last parameter, after pitch');
     if (!soundEnable || headlessMode) return;
-    if (typeof speechSynthesis === 'undefined') return;
+    if (typeof speechSynthesis === 'undefined' || audioPagePaused()) return;
 
     // common languages (not supported by all browsers)
     // en - english,  it - italian, fr - french,  de - german, es - spanish
@@ -775,9 +809,9 @@ function speak(text, volume=1, rate=1, pitch=1, language='')
     // build utterance and speak
     const utterance = new SpeechSynthesisUtterance(text);
     utterance.lang = language;
-    utterance.volume = clamp(volume*soundVolume);
-    utterance.rate = rate;
-    utterance.pitch = pitch;
+    utterance.volume = audioFinite(clamp(max(volume, 0) * max(soundVolume, 0)), 0); // NaN or below 0 is silence
+    utterance.rate = audioFinite(rate, 1); // the browser throws on NaN or Infinity
+    utterance.pitch = audioFinite(pitch, 1);
     speechSynthesis.speak(utterance);
     return utterance;
 }
@@ -803,11 +837,12 @@ function getNoteFrequency(semitoneOffset, rootFrequency=220)
 /**
  * @callback AudioEndedCallback - Function called when a sound ends
  * @param {AudioBufferSourceNode} source
+ * @return {void}
  * @memberof Audio
  */
 
 /** Play cached audio samples with given settings
- *  @param {Array}    sampleChannels - Array of arrays of samples to play (for stereo playback)
+ *  @param {Array<Array<number>|Float32Array>} sampleChannels - Array of arrays of samples to play (for stereo playback)
  *  @param {number}   [volume] - How much to scale volume by
  *  @param {number}   [rate] - The playback rate to use
  *  @param {number}   [pan] - How much to apply stereo panning
@@ -827,8 +862,8 @@ function playSamples(sampleChannels, volume=1, rate=1, pan=0, loop=false, sample
     if (!audioIsRunning())
     {
         // fix stalled audio, don't build a buffer that can't be played;
-        // but a context suspended because the page is hidden stays suspended until it shows
-        if (!audioSuspendedWhenHidden)
+        // but a context suspended because the page is hidden or blurred stays suspended until it comes back
+        if (!audioSuspendedByPage)
             audioResume();
         return;
     }
@@ -838,7 +873,7 @@ function playSamples(sampleChannels, volume=1, rate=1, pan=0, loop=false, sample
 }
 
 /** Copy arrays of samples into a new audio buffer
- *  @param {Array}  sampleChannels - Array of arrays of samples (for stereo playback)
+ *  @param {Array<Array<number>|Float32Array>} sampleChannels - Array of arrays of samples (for stereo playback)
  *  @param {number} [sampleRate=audioDefaultSampleRate] - Sample rate for the sound
  *  @return {AudioBuffer} - The audio buffer holding the samples
  *  @memberof Audio */
@@ -872,13 +907,14 @@ function playAudioBuffer(buffer, volume=1, rate=1, pan=0, loop=false, gainNode, 
     if (!audioIsRunning())
     {
         // fix stalled audio, this sound won't be able to play;
-        // but a context suspended because the page is hidden stays suspended until it shows
-        if (!audioSuspendedWhenHidden)
+        // but a context suspended because the page is hidden or blurred stays suspended until it comes back
+        if (!audioSuspendedByPage)
             audioResume();
         return;
     }
 
-    volume = audioFinite(volume, 0), rate = audioFinite(rate, 1), pan = audioFinite(pan, 0);
+    volume = max(audioFinite(volume, 0), 0), rate = audioFinite(rate, 1), pan = audioFinite(pan, 0);
+    offset = max(audioFinite(offset, 0), 0); // start throws on one not finite or below 0, after the nodes connected
 
     // setup source, many sources can share one buffer
     const source = audioContext.createBufferSource();
@@ -921,7 +957,7 @@ function playAudioBuffer(buffer, volume=1, rate=1, pan=0, loop=false, gainNode, 
 /** Generate and play a ZzFX sound
  *
  *  <a href=https://killedbyapixel.github.io/ZzFX/>Create sounds using the ZzFX Sound Designer.</a>
- *  @param {Array} zzfxSound - Array of ZzFX parameters, ex. [.5,.5]
+ *  @param {...(number|undefined)} zzfxSound - ZzFX parameters, ex. [.5,.5]
  *  @return {AudioBufferSourceNode|undefined} - The audio node of the sound played, undefined if play fails
  *  @memberof Audio */
 function zzfx(...zzfxSound) { return playSamples([zzfxG(...zzfxSound)]); }

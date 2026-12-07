@@ -76,20 +76,29 @@ function loadLevelData()
 {
     // load the level data
     const tileMapData = Game.gameLevelData;
-    tileLayers = LJS.tileLayersLoad(tileMapData, tile(0,16,1), 0, 1);
-    levelSize = tileLayers[0].size;
+    // the Front layer is solid, found by its name, so the layers can be put in
+    // any order in Tiled; an object layer's slot is empty, left out here; not
+    // drawn yet, they are drawn once below, after their tiles are set up
+    tileLayers = LJS.tileLayersLoad(tileMapData, tile(0,16,1), 0, 'Front', false)
+        .filter(Boolean);
+    levelSize = vec2(tileMapData.width, tileMapData.height);
     playerStartPos = vec2(0, levelSize.y); // default player start
-    foregroundTileLayer = tileLayers[0];
+
+    // walls past the level's left and right edges, solid and not drawn, so nothing walks out of view, and
+    // marked so they can not be wall climbed
+    for (const x of [-.5, levelSize.x + .5])
+    {
+        const wall = new LJS.EngineObject(vec2(x, levelSize.y), vec2(1, levelSize.y * 4));
+        wall.setCollision();
+        wall.mass = 0;
+        wall.render = ()=> {};
+        wall.isLevelEdge = true;
+    }
+    foregroundTileLayer = tileLayers.find((layer)=> layer.isSolid);
 
     for (let i=tileLayers.length; i--;)
     {
         const tileLayer = tileLayers[i];
-        const isForeground = i == tileLayers.length - 1;
-        if (isForeground)
-            foregroundTileLayer = tileLayer;
-        else
-            tileLayer.isSolid = false;
-
         for (let x=levelSize.x; x--;) 
         for (let y=levelSize.y; y--;)
         {
@@ -228,9 +237,8 @@ export function decorateTile(pos, tileLayer)
     }
 }
 
-export function getCameraTarget()
+export function getCameraOffset()
 {
     // camera is above player
-    const offset = 100/LJS.cameraScale*LJS.percent(LJS.mainCanvasSize.y, 300, 600);
-    return Game.player.pos.add(vec2(0, offset));
+    return vec2(0, 100/LJS.cameraScale*LJS.percent(LJS.mainCanvasSize.y, 300, 600));
 }

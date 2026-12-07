@@ -14,8 +14,8 @@ import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
-const pages = ['draw2d', 'layers2d', 'parallax', 'canvas2d', 'lights2d', 'lights2dSun', 'shaders', 'focusBlur', 'draw3d', 'depth3d', 'environment', 'shaderFallback', 'spotLight', 'lensFlare',
-    'editorScene', 'contextLoss'];
+const pages = ['draw2d', 'shaderUniforms', 'textureUpdate', 'layers2d', 'canvasLayer', 'canvasLayerScroll', 'parallax', 'canvas2d', 'textIcons', 'lights2d', 'lights2dSun', 'lights2dNormals', 'shaders', 'postFilter', 'focusBlur', 'draw3d', 'vertexShader', 'billboardLighting', 'depth3d', 'environment', 'shaderFallback', 'spotLight', 'lensFlare', 'gltfAlpha', 'gltfExport',
+    'editorScene', 'editors', 'audio', 'missingImage', 'pixelRatio', 'contextLoss'];
 // one Chrome, and this many tabs of it at a time: measured, 4, 6 and 8 take the same 55 seconds, since every tab
 // draws through the one GPU process, and 12 or more are slower; do not raise it, and never start a second Chrome
 const pageTimeout = 60e3, atOnce = 4;
@@ -108,7 +108,7 @@ function startChrome(chrome)
 {
     const profile = mkdtempSync(join(tmpdir(), 'littlejs-smoke-'));
     const child = spawn(chrome, ['--headless=new', '--no-sandbox', '--disable-gpu-sandbox', '--use-angle=swiftshader',
-        '--enable-unsafe-swiftshader', '--mute-audio', '--no-first-run', '--disable-background-timer-throttling',
+        '--enable-unsafe-swiftshader', '--mute-audio', '--autoplay-policy=no-user-gesture-required', '--no-first-run', '--disable-background-timer-throttling',
         '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows', '--window-size=1000,700',
         '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank'], {windowsHide: true});
     const stop = stopChrome = ()=>
@@ -184,6 +184,9 @@ async function runPage(browser, url, name)
     return {name, checks};
 }
 
+// the full examples, each run for a few seconds as the site runs it; the Three.js one loads Three.js from a CDN
+const fullExamples = ['starter', 'breakout', 'platformer', 'puzzle', 'box2d', 'htmlMenu', 'uiSystem', '3d'];
+
 // the shorts, by the file names examples/shorts.js lists
 function shortNames()
 {
@@ -205,8 +208,12 @@ const browser = await startChrome(chrome);
 
 const server = await serve(), base = 'http://127.0.0.1:' + server.address().port + '/test/browser/';
 const only = process.argv.slice(2);
+// a page run again with a parameter, as draw2d on the release and minified builds, named by both
+const pageRuns = ['draw2d?build=release', 'draw2d?build=min'];
 const jobs = [...pages.map((name)=> [name, base + name + '.html']),
-    ...shortNames().map((name)=> ['short ' + name, base + 'short.html?short=' + name])]
+    ...pageRuns.map((run)=> [run.replace('?', ' '), base + run.replace('?', '.html?')]),
+    ...shortNames().map((name)=> ['short ' + name, base + 'short.html?short=' + name]),
+    ...fullExamples.map((name)=> ['example ' + name, base + 'example.html?example=' + name])]
     .filter(([name])=> !only.length || only.some((word)=> name.split(' ').includes(word)));
 
 let failed = 0, passed = 0, next = 0;
@@ -228,7 +235,7 @@ for (const {name, checks} of results)
     for (const check of checks)
     {
         check.ok ? ++passed : ++failed;
-        if (!check.ok || !name.startsWith('short '))
+        if (!check.ok || !name.startsWith('short ') && !name.startsWith('example '))
             console.log((check.ok ? 'ok   ' : 'FAIL ') + name + ': ' + check.name +
                 (check.detail !== undefined ? ' ' + JSON.stringify(check.detail) : ''));
     }

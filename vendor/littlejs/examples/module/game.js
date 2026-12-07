@@ -62,7 +62,7 @@ function gameInit()
         // set tile data
         const pos = vec2(x, y);
         const tileIndex = 1;
-        const direction = LJS.randInt(4)
+        const direction = LJS.randInt(4);
         const mirror = LJS.randBool();
         const color = LJS.randColor();
         const data = new LJS.TileLayerData(tileIndex, direction, mirror, color);
@@ -110,7 +110,7 @@ function gameUpdate()
     {
         // zoom in and out with mouse wheel, an imported variable is set
         // through its setter
-        const scale = LJS.cameraScale - LJS.sign(LJS.mouseWheel)*LJS.cameraScale/5;
+        const scale = LJS.cameraScale * .8 ** LJS.mouseWheel; // a notch a step, a pinch a part of one
         LJS.setCameraScale(LJS.clamp(scale, 10, 300));
     }
 

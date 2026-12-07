@@ -1,7 +1,8 @@
 /*
  * LittleJS 3D Extras Plugin
  * - Things built on the 3D renderer that it does not need in order to draw: the rest of the shape builders,
- *   HeightMap terrain, the camera controls, ParticleEmitter3D and Trail3D, and the OBJ loader
+ *   normalMapFromHeight, HeightMap terrain and MeshCollider, the camera controls, ParticleEmitter3D and Trail3D,
+ *   LensFlare3D, the OBJ loader and CSG
  * - Requires the Render3D plugin and goes after it, everything here is part of its Render3D namespace
  */
 
@@ -41,7 +42,8 @@ function render3DSoftDot()
 /** Make a normal map from a height at each pixel, for bumps and grooves with no image file: the slope at each pixel
  *  from its neighbors' heights, taken around the edges so the map tiles; set it as an object's normalMap
  *  @param {Vector2} size - In pixels
- *  @param {function(number, number): number} heightFunction - The height 0 to 1 at a pixel, x across and y down
+ *  @param {function(number, number): number} heightFunction - The height at a pixel, x across and y down, 0 to 1
+ *    by custom, though only how it changes counts
  *  @param {number} [strength] - How steep the slopes are: a height change of 1 over one pixel leans the normal
  *  by strength
  *  @return {TextureInfo} - Wraps; headless it has no image
@@ -97,7 +99,7 @@ function render3DBevelProfile(corner, d1, d2, t, segments)
 {
     const p1 = [corner[0] + d1[0] * t, corner[1] + d1[1] * t];
     const p2 = [corner[0] + d2[0] * t, corner[1] + d2[1] * t];
-    segments = max(1, segments | 0);
+    segments = max(1, render3DWholeCount(segments, 'bevel segments'));
     if (segments === 1)
         return [p1, p1, p2, p2];
 
@@ -177,6 +179,9 @@ function buildCapsule(size=1, height=1, sides=16, rings=4, smooth=render3D?.smoo
     // the rounded ends alone are already the size tall, so a shorter capsule is only a sphere
     ASSERT(height >= size, 'a capsule is at least as tall as it is wide, the ends take up the size', size, height);
     const profile = [], r = size / 2, straight = max(0, height - size) / 2;
+    rings = render3DWholeCount(rings, 'rings');
+    ASSERT(rings > 0, 'a capsule needs at least 1 ring on each end');
+    rings = max(1, rings); // none would divide by nothing, in a release build too
     for (let i = 0; i <= rings; ++i)
     {
         const a = i / rings * PI / 2;
@@ -202,8 +207,11 @@ function buildCapsule(size=1, height=1, sides=16, rings=4, smooth=render3D?.smoo
  */
 function buildTorus(size=1, tubeSize=.3, sides=16, tubeSides=8, smooth=render3D?.smoothShading)
 {
-    ASSERT(tubeSize <= size, 'the tube must fit inside the torus');
+    ASSERT(tubeSize <= size / 2, 'the tube must fit inside the torus, at most half its size, or the ring turns inside out');
     const profile = [], radius = (size - tubeSize) / 2, tubeRadius = tubeSize / 2;
+    tubeSides = render3DWholeCount(tubeSides, 'tube sides');
+    ASSERT(tubeSides > 2, 'a torus needs at least 3 tube sides');
+    tubeSides = max(3, tubeSides); // fewer would divide by nothing or flatten it, in a release build too
     for (let i = 0; i <= tubeSides; ++i)
     {
         const a = i / tubeSides * 2 * PI;
@@ -438,6 +446,13 @@ function buildText3D(text, size=1, depth=.2, font=engineImageFont)
  * - pos3D is the center of the map, its grid spans mapSize on X and Z around it, and a full value is height above it
  * - getHeight, getNormal, getColor and raycast are in world space, with the map's position taken off
  * - It stays upright and unscaled, its lookups do not turn with it
+ * - A game on a map keeps its bodies on it: one that walks onto it from off its edge is set on the ground there,
+ *   however high the edge stands, so a map that can be left has a wall or lower ground around it
+ * - To be a lift, it moves by its velocity3D, which moves it before the objects and carries what stands on it; one
+ *   moved by setting pos3D, or in its own update, leaves a rider behind, a fast one dropping it through
+ * - A body walking down over a crest keeps the ground from one level shape onto another and from one solid onto
+ *   another, but from a level shape onto a solid ramp going down, or a solid onto one, it hops down, in the air for
+ *   a few frames; join a slope to a level shape with a level shape
  * @extends EngineObject3D
  * @memberof Render3D
  * @example
@@ -468,13 +483,16 @@ class HeightMap extends EngineObject3D
         /** @property {Array<Array<Color>>|undefined} - Vertex colors as [row][column], undefined for white
          *  @type {Array<Array<Color>>|undefined} */
         this.colors = /** @type {Array<Array<Color>>|undefined} */ (colors);
-        /** @property {Vector2} - World size along X and Z */
+        /** @property {Vector2} - World size along X and Z, rebuild() after changing it */
         this.mapSize = mapSize.copy();
-        /** @property {number} - World height of a full value */
+        /** @property {number} - World height of a full value, rebuild() after changing it */
         this.height = height;
+        /** @type {Array<number>} */
+        this.heightRange = [0, 1]; // the lowest and highest of the heights, kept by rebuild
+        /** @type {number} */
+        this.steepestFace = 1; // the normal y of its steepest triangle, kept by rebuild
         /** @property {boolean} - Smooth shading, rebuild() after changing it */
         this.smooth = !!smooth;
-        this.size3D = vec3(mapSize.x, height, mapSize.y);
         this.rebuild();
         render3DLevel.push(this);
     }
@@ -498,6 +516,8 @@ class HeightMap extends EngineObject3D
         const p = this.pos3D;
         x -= p.x, z -= p.z;
         const columns = this.columns, rows = this.rows, h = this.heights;
+        if (!isNumber(x) || !isNumber(z) || columns < 2 || rows < 2)
+            return NaN; // no height for a position that is not one, or a map with no cells, which release builds pass
         const u = clamp((x / this.mapSize.x + .5) * (columns - 1), 0, columns - 1);
         const v = clamp((z / this.mapSize.y + .5) * (rows - 1), 0, rows - 1);
         const i = min(floor(u), columns - 2), j = min(floor(v), rows - 2);
@@ -544,18 +564,23 @@ class HeightMap extends EngineObject3D
      *    cell diagonal it crosses, and a hill it only grazes is still hit
      *  - A ray that starts under the ground crosses on its way out, so the hit is still on the surface
      *  @param {Ray3D} ray - From screenToRay, or any ray
+     *  @param {number} [maxDistance] - How far along the ray to look, in its own units, as far as the map by default
      *  @return {number|undefined} */
-    raycast(ray)
+    raycast(ray, maxDistance=Infinity)
     {
         // in the map's own space, its position taken off the ray
         const p = this.pos3D, origin = ray.origin.subtract(p), direction = ray.direction;
         const size = this.mapSize, height = this.height, length = direction.length();
         if (!length) return;
 
-        // clip to the box around the terrain, from where the ray enters it to where it leaves the map's footprint
-        const start = raycastBox(new Ray3D(origin, direction), vec3(0, height / 2, 0), vec3(size.x, abs(height) + 1e-3, size.y));
+        // clip to the box around the terrain, from where the ray enters it to where it leaves the map's footprint, as
+        // low and high as its values go, outside 0 to 1 too
+        const [lo, hi] = this.heightRange, bottom = min(lo * height, hi * height, 0), top = max(lo * height, hi * height);
+        const start = raycastBox(new Ray3D(origin, direction), vec3(0, (bottom + top) / 2, 0),
+            vec3(size.x, top - bottom + 1e-3, size.y));
         if (start === undefined || !(size.x > 0 && size.y > 0)) return;
-        let end = start + hypot(size.x, size.y, height) / length;
+        if (start > maxDistance) return;
+        let end = min(maxDistance, start + hypot(size.x, size.y, top - bottom) / length);
         if (direction.x)
             end = min(end, (sign(direction.x) * size.x / 2 - origin.x) / direction.x);
         if (direction.z)
@@ -614,8 +639,32 @@ class HeightMap extends EngineObject3D
             (x, z)=> this.getHeight(x + p.x, z + p.z) - p.y, smooth);
     }
 
-    /** Make the mesh again from the heights and colors, after changing them or smooth */
-    rebuild() { this.setMesh(this.buildMesh(this.smooth)); }
+    /** Make the mesh again from the heights and colors, after changing them, smooth, mapSize or height */
+    rebuild()
+    {
+        // the lowest and highest values, which may be outside 0 to 1, for the raycast's box
+        let lo = Infinity, hi = -Infinity;
+        for (const row of this.heights)
+            for (const value of row)
+                lo = min(lo, value), hi = max(hi, value);
+        this.heightRange = [lo, hi];
+        // and the normal y of its steepest triangle, as faceNormal reads them, so a map with nothing steep enough to
+        // be a wall, rolling ground, does none of the wall rule's looking for every body that moves on it
+        const h = this.heights, kx = (this.columns - 1) / this.mapSize.x * this.height;
+        const kz = (this.rows - 1) / this.mapSize.y * this.height;
+        let slope = 0;
+        for (let j = 0; j < this.rows - 1; ++j)
+        for (let i = 0; i < this.columns - 1; ++i)
+        {
+            const a = h[j][i], b = h[j+1][i], c = h[j+1][i+1], d = h[j][i+1];
+            slope = max(slope, ((d - a) * kx) ** 2 + ((b - a) * kz) ** 2, ((c - b) * kx) ** 2 + ((c - d) * kz) ** 2);
+        }
+        this.steepestFace = (slope + 1) ** -.5;
+        // its box, centered on pos3D, reaches a full height above and below, or as far as a value outside 0 to 1, so
+        // it holds the surface rising from it, kept here so a map given a new size or height is found where it is
+        this.size3D = vec3(this.mapSize.x, 2 * abs(this.height) * max(1, abs(lo), abs(hi)), this.mapSize.y);
+        this.setMesh(this.buildMesh(this.smooth));
+    }
 
     /** How far along a ray the surface is, for picking, see raycast
      *  @param {Ray3D} ray
@@ -632,28 +681,178 @@ class HeightMap extends EngineObject3D
     levelSegment3D(from, to)
     {
         // a move above the highest the ground goes misses it, which is most particles most of the time
-        const top = this.pos3D.y + max(this.height, 0);
+        const [lo, hi] = this.heightRange, top = this.pos3D.y + max(lo * this.height, hi * this.height, 0);
         if (from.y > top && to.y > top) return undefined;
         if (from.y < this.getHeight(from.x, from.z)) return undefined; // under from the start, let go
         // the ground is flat in each triangle, not between the ends, so a ridge both ends are above is still met:
         // the exact raycast along the move, which walks every triangle it crosses, the first one it goes under
-        const distance = this.raycast(new Ray3D(from, to.subtract(from)));
+        // no further than the move, or a short one would be walked on across the whole map
+        const distance = this.raycast(new Ray3D(from, to.subtract(from)), 1);
         // over the move, and not a touch where it starts on the surface and leaves it
         if (distance === undefined || distance > 1 || !distance && to.y >= this.getHeight(to.x, to.z)) return undefined;
         return {distance, normal: this.getNormal(from.x + (to.x - from.x) * distance, from.z + (to.z - from.z) * distance)};
     }
 
+    /** The normal of the triangle at a place, not smoothed across the cells as getNormal's, so a cliff one cell wide
+     *  is as steep at its edges as in its middle, for the wall rule
+     *  @param {number} x
+     *  @param {number} z
+     *  @return {Vector3}
+     *  @ignore */
+    faceNormal(x, z)
+    {
+        // the slope of the triangle getHeight reads there, from its corners, flat off the map's edges
+        const p = this.pos3D, columns = this.columns, rows = this.rows, h = this.heights, size = this.mapSize;
+        if (columns < 2 || rows < 2) return vec3(0, 1, 0);
+        const u = (x - p.x) / size.x + .5, v = (z - p.z) / size.y + .5;
+        const cu = clamp(u * (columns - 1), 0, columns - 1), cv = clamp(v * (rows - 1), 0, rows - 1);
+        const i = min(floor(cu), columns - 2), j = min(floor(cv), rows - 2), fu = cu - i, fv = cv - j;
+        const a = h[j][i], b = h[j+1][i], c = h[j+1][i+1], d = h[j][i+1];
+        let du = fu + fv <= 1 ? d - a : c - b, dv = fu + fv <= 1 ? b - a : c - d;
+        (u < 0 || u > 1) && (du = 0), (v < 0 || v > 1) && (dv = 0);
+        const gx = du * (columns - 1) / size.x * this.height, gz = dv * (rows - 1) / size.y * this.height;
+        return vec3(-gx, 1, -gz).normalize();
+    }
+
+    /** Where a move across the map first meets a face that rises past its step: ground steeper than a slope, each
+     *  face measured from where its run of steep ground began, or from the foot, a quarter of a cell at a time, so
+     *  each riser of a stair is measured alone and climbs though they add up past the step, while a cliff is met
+     *  whole however slowly it is walked into and at whatever angle; the face's way across, toward higher ground,
+     *  and how far along the move
+     *  @param {Vector3} from
+     *  @param {Vector3} to
+     *  @param {number} foot - The height of its foot at the start, or of the ground under it when that is higher
+     *  @param {number} step - How much a face may rise
+     *  @param {number} steep - The least normal y that is not a wall
+     *  @param {number} ahead - How far past the end it looks at least, so a slow walk up a cliff is a walk into it
+     *  @param {number} [side] - Half its width, how far past the end it looks when that is more
+     *  @return {{nx: number, nz: number, distance: number}|undefined}
+     *  @ignore */
+    wallAhead(from, to, foot, step, steep, ahead, side=0)
+    {
+        const dx = to.x - from.x, dz = to.z - from.z, length = hypot(dx, dz);
+        if (!length) return;
+        const cell = min(this.mapSize.x / (this.columns - 1), this.mapSize.y / (this.rows - 1));
+        const reach = length + max(ahead, side), count = min(ceil(reach / cell * 4), 1e3);
+        // a face's top, the ground the run of steep ground ends on, counts with it, as a sample may step over the
+        // last of the face; its way across is the face's
+        let base = foot, face;
+        for (let i = 1; i <= count; ++i)
+        {
+            const distance = reach * i / count, x = from.x + dx * distance / length, z = from.z + dz * distance / length;
+            const height = this.getHeight(x, z), n = this.faceNormal(x, z), l = hypot(n.x, n.z);
+            const isSteep = n.y < steep && l;
+            isSteep && (face = {nx: n.x / l, nz: n.z / l, distance});
+            if (face && height > base + step)
+                return {...face, distance};
+            if (!isSteep)
+                base = max(foot, height), face = undefined; // ground it can stand on, where the next face starts
+        }
+    }
+
     /** Keep an object above the ground, called by the engine for each object with collideLevel
      *  @param {EngineObject3D} o
      *  @param {Vector3} oldPos - Where it was before it moved
-     *  @param {boolean} [wasOn] - It stood on this map last frame
+     *  @param {boolean} [wasOn] - It stood on this shape last frame, or on another level shape and no shape grounded it
+     *    this frame, a second pass, so it is followed down from a seam
      *  @ignore */
     levelCollide3D(o, oldPos, wasOn)
     {
-        const p = o.pos3D, m = this.pos3D, size = this.mapSize;
-        if (abs(p.x - m.x) > size.x / 2 || abs(p.z - m.z) > size.y / 2) return; // off the map
+        const p = o.pos3D, m = this.pos3D, size = this.mapSize, hx = size.x / 2, hz = size.y / 2;
         const half = o.size3D.y * abs(o.scale3D.y) / 2;
+        if (abs(p.x - m.x) > hx || abs(p.z - m.z) > hz) return; // off the map
         let ground = this.getHeight(p.x, p.z);
+        // the wall rule, as a MeshCollider's: ground steeper than its groundAngle and than about 45 degrees that it
+        // would rise onto, past its step, the quarter of its height the sweep below lets it take, is a wall to walk
+        // into: it goes on till its side is at the wall, and the rest of the move and the speed into it are taken
+        // back, so it slides along the foot of a cliff and does not walk up it, and a curb lower than its step is
+        // walked over; read where the move first rises past the step, looking that quarter of its height ahead, as
+        // a MeshCollider's step ray is, since at a corner or a move at an angle the slope where it ends faces across
+        // the move, or is the flat top, and a slow walk rises less than its step each frame; one that slid along it
+        // and still rises past the step, into an inside corner, goes only as far as its side reaches the wall
+        if (oldPos && this.steepestFace < min(cos(o.groundAngle), .7))
+        {
+            const foot = max(oldPos.y - half, this.getHeight(oldPos.x, oldPos.z)), step = half / 2;
+            const cell = min(size.x / (this.columns - 1), size.y / (this.rows - 1));
+            const side = min(o.size3D.x * abs(o.scale3D.x), o.size3D.z * abs(o.scale3D.z)) / 2;
+            const steep = min(cos(o.groundAngle), .7), wall = this.wallAhead(oldPos, p, foot, step, steep, half / 2, side);
+            // the part of the move from oldPos to p before its side meets a wall found along it, none when that is up
+            // the steep slope itself, a ramp, which it would creep up a little each frame
+            const oldFoot = oldPos.y - half, upTo = (hit)=>
+            {
+                const dx = p.x - oldPos.x, dz = p.z - oldPos.z, f = clamp((hit.distance - side) / hypot(dx, dz), 0, 1);
+                const x = oldPos.x + dx * f, z = oldPos.z + dz * f;
+                return f && this.getHeight(x, z) > oldFoot + 1e-6 && this.getNormal(x, z).y < steep ? 0 : f;
+            };
+            if (wall)
+            {
+                const {nx, nz} = wall, f = upTo(wall), dx = p.x - oldPos.x, dz = p.z - oldPos.z;
+                let rx = dx * (1 - f), rz = dz * (1 - f);
+                const into = rx * nx + rz * nz;
+                if (into < 0)
+                    rx -= nx * into, rz -= nz * into;
+                p.x = oldPos.x + dx * f + rx, p.z = oldPos.z + dz * f + rz;
+                const corner = this.wallAhead(oldPos, p, foot, step, steep, half / 2, side), g = corner ? upTo(corner) : 1;
+                if (g < 1)
+                    p.x = oldPos.x + (p.x - oldPos.x) * g, p.z = oldPos.z + (p.z - oldPos.z) * g;
+                // the speed into it is taken back once it reached the wall, not while the wall is only ahead of a
+                // move it made whole, as a body coasting toward a cliff does
+                const v = o.velocity3D, vInto = v.x * nx + v.z * nz, cut = f < 1 || into < 0 || g < 1;
+                if (cut && vInto < 0)
+                    v.x -= nx * vInto, v.z -= nz * vInto;
+            }
+            // and along the push, as a MeshCollider's step ray looks: with ground too steep to stand on under it or
+            // under its side, rising away from it, a face that rises past its step out that way, looked for through
+            // that place from its other side, so the treads under it set where a face starts, takes back the part of
+            // the move and the speed up it, so a move along a cliff at a shallow angle, which meets the face only as
+            // a gentle rise along the move, does not climb it, and its side stops at the face; looked at along the
+            // move in steps of half a cell, as a MeshCollider cuts its move, so a fast one does not step over a face
+            // one cell wide; at the first place a face stops it the rest of the move goes on across the face, looked
+            // at the same way from there, fifteen times at most, then it stays where the last face stopped it
+            let startX = oldPos.x, startZ = oldPos.z;
+            const ring = 4 * max(2, ceil(PI * side / 2 / max(.5, cell * 2)));
+            for (let pass = 0; pass < 16; ++pass)
+            {
+                const moveX = p.x - startX, moveZ = p.z - startZ;
+                const steps = min(ceil(hypot(moveX, moveZ) / cell * 2), 64);
+                let hit;
+                for (let k = 1; k <= steps && !hit; ++k)
+                {
+                    const t = k / steps, qx = startX + moveX * t, qz = startZ + moveZ * t;
+                    for (let i = 0; i <= ring && !hit; ++i)
+                    {
+                        // round its side no further apart than half a unit or two cells, and its middle last
+                        const a = i * 2 * PI / ring, r = i < ring ? side : 0, ca = cos(a), sa = sin(a);
+                        const sx = qx + (abs(ca) < 1e-9 ? 0 : ca) * r, sz = qz + (abs(sa) < 1e-9 ? 0 : sa) * r;
+                        const n = this.faceNormal(sx, sz), l = hypot(n.x, n.z);
+                        if (n.y >= steep || !l) continue;
+                        const ux = -n.x / l, uz = -n.z / l, into = (moveX * ux + moveZ * uz) * t;
+                        const along = (sx - qx) * ux + (sz - qz) * uz;
+                        const bx = sx - ux * (along + side), bz = sz - uz * (along + side);
+                        if (into > 0 && along >= 0 && this.wallAhead(vec3(bx, 0, bz),
+                            vec3(bx + ux * 1e-3, 0, bz + uz * 1e-3), foot, step, steep, along + side + half / 2))
+                        {
+                            // back only as far as it takes to leave the face, as a MeshCollider's push, at most the
+                            // move into it
+                            let back = 0;
+                            while (back < into && this.faceNormal(sx - ux * back, sz - uz * back).y < steep)
+                                back += cell / 4;
+                            hit = {ux, uz, x: qx - ux * min(back, into), z: qz - uz * min(back, into)};
+                        }
+                    }
+                }
+                if (!hit) break;
+                // the rest of the move from there, but the part of it into the face, and the speed into it
+                const {ux, uz} = hit, restX = p.x - hit.x, restZ = p.z - hit.z;
+                const restInto = pass < 15 ? max(0, restX * ux + restZ * uz) : 0;
+                p.x = pass < 15 ? hit.x + restX - ux * restInto : hit.x;
+                p.z = pass < 15 ? hit.z + restZ - uz * restInto : hit.z;
+                const v = o.velocity3D, vInto = v.x * ux + v.z * uz;
+                vInto > 0 && (v.x -= ux * vInto, v.z -= uz * vInto);
+                startX = hit.x, startZ = hit.z;
+            }
+            ground = this.getHeight(p.x, p.z);
+        }
         // only the ends of a move are kept above the ground, so a ridge it goes over is met by a sweep, as a
         // particle's move is, a quarter of its height up from its foot, from where it was to where it would stand: a
         // bump lower than that is walked over as before, and it goes up on the near side of anything taller
@@ -669,14 +868,42 @@ class HeightMap extends EngineObject3D
         {
             // one that stood on it and is not rising keeps to it going downhill, as far down as it moved across, so
             // it stays grounded down a slope as steep as 45 degrees instead of falling in small hops
-            const follow = wasOn && o.velocity3D.y <= 0 ? hypot(p.x - oldPos.x, p.z - oldPos.z) : 0;
+            const follow = wasOn && o.velocity3D.y <= this.velocity3D.y ? hypot(p.x - oldPos.x, p.z - oldPos.z) : 0;
             if (p.y - half > ground + follow) return;
         }
-        p.y = ground + half;
-        const v = o.velocity3D;
-        if (v.y < 0)
-            v.y *= -max(o.restitution, this.restitution);
-        o.groundObject = this;
+        // ground steeper than its groundAngle is not ground, as a MeshCollider's steep face is not: it is not stood
+        // on, so a jump can not climb it, and it is pushed out along the slope's normal, not straight up, so gravity
+        // slides it down whatever speed the game gives it across; one at the foot of a cliff, with gentle ground
+        // within half its width downhill, stands there, looked for along that half width, so on stairs with treads
+        // narrower than it the tread behind it is found and not the riser below that
+        const v = o.velocity3D, n = this.getNormal(p.x, p.z), cosGround = cos(o.groundAngle), l = hypot(n.x, n.z);
+        const reach = min(o.size3D.x * abs(o.scale3D.x), o.size3D.z * abs(o.scale3D.z)) / 2;
+        const gentleNear = ()=> [.25, .5, .75, 1].some((k)=>
+            this.getNormal(p.x + n.x / l * reach * k, p.z + n.z / l * reach * k).y >= cosGround);
+        if (n.y >= cosGround || l && gentleNear())
+        {
+            p.y = ground + half;
+            // its fall stopped relative to the map's own speed, so a body on a map that moves, a lift, goes with it
+            const lift = this.velocity3D.y;
+            if (v.y < lift)
+                v.y = lift - (v.y - lift) * max(o.restitution, this.restitution);
+            o.groundObject = this;
+        }
+        else
+        {
+            const depth = (ground + half - p.y) * n.y, into = v.dot(n), x = p.x, z = p.z;
+            p.set(p.x + n.x * depth, p.y + n.y * depth, p.z + n.z * depth);
+            // never under the ground where the push left it, as a pit or a post's normal, read across its cells, can
+            // push it sideways over higher ground; a push onto ground higher than its step, a ledge's top, is not
+            // made, it is lifted where it is, or the lift would carry it up the ledge
+            const pushedGround = this.getHeight(p.x, p.z);
+            if (pushedGround > ground + half / 2)
+                p.x = x, p.z = z, p.y = max(p.y, ground + half);
+            else
+                p.y = max(p.y, pushedGround + half);
+            if (into < 0)
+                v.set(v.x - n.x * into, v.y - n.y * into, v.z - n.z * into);
+        }
     }
 
     /** Keeps an eye on its placement, called automatically each frame */
@@ -693,6 +920,666 @@ class HeightMap extends EngineObject3D
         render3DLevelLeave(this);
         super.destroy(immediate);
     }
+}
+
+///////////////////////////////////////////////////////////////////////////////
+/**
+ * MeshCollider - A level shape made of a mesh's triangles, which objects with collideLevel land on, slide along and
+ * walk up, as on a HeightMap: a level's floors, walls, ramps and rocks, often a low poly mesh made for collision
+ * - It draws nothing: make an EngineObject3D with the same mesh to see it, or with a mesh of its own to show more
+ *   than collides; Debug Physics on the debug overlay draws its edges
+ * - An object collides with it as a capsule as tall as its height and as wide as its narrowest side, so it rides up
+ *   a step and over small bumps, one up to half its radius at a slow walk and up to most of its radius at a run,
+ *   and one with collideAsSphere3D as its sphere; a flat
+ *   wide object, as a plank, is a sphere as thick as it is, at its middle, and its turn is not taken into account
+ * - Its triangles are taken from the mesh in world space where it is, through its pos3D, rotation3D and scale3D, and
+ *   taken again when it moves; call rebuild() after changing the mesh
+ * - Any mesh works, a strip, an indexed one, a loaded model or one given its vertex data; both sides of a triangle
+ *   collide
+ * - A fast object is moved in steps no longer than half its radius, so it does not go through a thin wall, up to 64
+ *   steps a frame, so one moving more than 32 radii a frame may
+ * - Particles with collideLevel hit it, render3D.pick and the camera's wall test hit its triangles, both sides
+ * - A V between two steep faces, a gully, holds an object standing in it only when both faces are in one
+ *   MeshCollider: a gully made of two, or of a MeshCollider beside a HeightMap, lets it sink into the sides and is
+ *   never ground, so make a gully one collider, or a HeightMap
+ * - An object walking across a steep gully, into one of its sides, rides a little up that side and drops back, so it
+ *   is on the ground only part of the time and a jump there may not come; walking along a gully holds it, so make
+ *   one wide enough, or its sides gentle enough, that a body is not pushed into a side to cross it
+ * - A gap that closes on an object, a V floor rising under a ceiling, squeezes it through one or the other, as no
+ *   collider can hold a body in less room than it has; leave a level room for its bodies
+ * - To be a lift, it moves by its velocity3D, which moves it before the objects and carries what stands on it; one
+ *   moved by setting pos3D, or in its own update, leaves a rider behind, a fast one dropping it through
+ * - A body walking down over a crest keeps the ground from one level shape onto another and from one solid onto
+ *   another, but from a level shape onto a solid ramp going down, or a solid onto one, it hops down, in the air for
+ *   a few frames; join a slope to a level shape with a level shape
+ * @extends EngineObject3D
+ * @memberof Render3D
+ * @example
+ * const level = await loadOBJ('level-collision.obj');
+ * new MeshCollider(level.mesh);
+ */
+class MeshCollider extends EngineObject3D
+{
+    /** Make a mesh a level shape, it joins the level's collision
+     *  @param {Mesh} mesh
+     *  @param {Vector3} [pos3D] */
+    constructor(mesh, pos3D=vec3())
+    {
+        ASSERT(mesh instanceof Mesh, 'a MeshCollider needs a Mesh');
+        super(pos3D, mesh);
+        /** @type {Float64Array} */
+        this.triangles = new Float64Array(0); // each triangle's corners in world space, 9 numbers a triangle
+        /** @type {Float64Array} */
+        this.normals = new Float64Array(0);   // each one's unit normal, 3 numbers a triangle
+        this.triangleCount = 0;
+        /** @type {Float64Array|undefined} */
+        this.bakedMatrix = undefined;         // the world matrix the triangles were taken under
+        /** @type {{size: number, cells: Map<number, Array<number>>, big: Array<number>, min: Vector3, max: Vector3,
+         *  seen: Int32Array, stamp: number}|undefined} */
+        this.grid = undefined;                // the triangles by the cells they cover, see meshColliderNear
+        this.movedBy = vec3();                // how far its own velocity moved it in the pass movedPass
+        this.movedPass = -1;
+        render3DLevel.push(this);
+    }
+
+    /** Move by its velocity, as any object, kept for what collides with it after, a lift's move
+     *  @ignore */
+    updatePhysics()
+    {
+        const x = this.pos3D.x, y = this.pos3D.y, z = this.pos3D.z;
+        super.updatePhysics();
+        this.movedBy.set(this.pos3D.x - x, this.pos3D.y - y, this.pos3D.z - z);
+        this.movedPass = engineObjectsUpdateCount;
+    }
+
+    /** Take the triangles from the mesh again, after it changed */
+    rebuild() { this.bakedMatrix = undefined; }
+
+    /** It draws nothing, the game draws what it wants seen
+     *  @return {void} */
+    render3D() {}
+
+    /** Draws its edges while Debug Physics is on, called automatically each frame */
+    update()
+    {
+        super.update();
+        if (!debugPhysics) return;
+        meshColliderBake(this);
+        const t = this.triangles, color = hsl(.3, 1, .5, .6), count = min(this.triangleCount, 5000);
+        for (let i = 0; i < count; ++i)
+        {
+            const k = i * 9, a = vec3(t[k], t[k+1], t[k+2]), b = vec3(t[k+3], t[k+4], t[k+5]);
+            const c = vec3(t[k+6], t[k+7], t[k+8]);
+            debugLine3D(a, b, color), debugLine3D(b, c, color), debugLine3D(c, a, color);
+        }
+    }
+
+    /** Keep an object out of the triangles, called by the engine for each object with collideLevel
+     *  @param {EngineObject3D} o
+     *  @param {Vector3} oldPos - Where it was before it moved
+     *  @param {boolean} [wasOn] - It stood on this shape last frame, or on another level shape and no shape grounded it
+     *    this frame, a second pass, so it is followed down from a seam
+     *  @param {boolean} [fromOther] - That level shape was another, so it is looked for below as far as it moved
+     *  @ignore */
+    levelCollide3D(o, oldPos, wasOn, fromOther) { meshColliderCollide(this, o, oldPos, wasOn, fromOther); }
+
+    /** Where a short move first meets a triangle, for a particle's move in one frame: the part of the move made
+     *  before it, 0 to 1, and the triangle's normal facing back along the move; undefined when it meets none
+     *  @param {Vector3} from
+     *  @param {Vector3} to
+     *  @return {{distance: number, normal: Vector3}|undefined}
+     *  @ignore */
+    levelSegment3D(from, to)
+    {
+        meshColliderBake(this);
+        const dx = to.x - from.x, dy = to.y - from.y, dz = to.z - from.z;
+        const near = meshColliderNear(this, min(from.x, to.x), min(from.y, to.y), min(from.z, to.z),
+            max(from.x, to.x), max(from.y, to.y), max(from.z, to.z));
+        let best = Infinity, normal;
+        for (const i of near)
+        {
+            const d = meshColliderRayTriangle(this.triangles, i * 9, from.x, from.y, from.z, dx, dy, dz);
+            // one starting on a face, as an emitter on the floor makes them, leaves it, whichever way it goes
+            if (d !== undefined && d > 1e-9 && d <= 1 && d < best)
+                best = d, normal = i;
+        }
+        if (normal === undefined) return;
+        const n = this.normals, k = normal * 3, s = n[k] * dx + n[k+1] * dy + n[k+2] * dz > 0 ? -1 : 1;
+        return {distance: best, normal: vec3(n[k] * s, n[k+1] * s, n[k+2] * s)};
+    }
+
+    /** How far along a ray its nearest triangle is, either side, in the ray's own units, for picking and the camera's
+     *  wall test, or undefined
+     *  @param {Ray3D} ray
+     *  @return {number|undefined}
+     *  @ignore */
+    levelRaycast3D(ray)
+    {
+        meshColliderBake(this);
+        const o = ray.origin, d = ray.direction, g = this.grid;
+        if (!g || !this.triangleCount) return;
+        // the box around every triangle first, which most rays miss
+        let enter = 0, exit = Infinity;
+        for (const axis of ['x', 'y', 'z'])
+        {
+            if (!d[axis])
+            {
+                if (o[axis] < g.min[axis] || o[axis] > g.max[axis]) return;
+                continue;
+            }
+            const a = (g.min[axis] - o[axis]) / d[axis], b = (g.max[axis] - o[axis]) / d[axis];
+            enter = max(enter, min(a, b)), exit = min(exit, max(a, b));
+        }
+        if (enter > exit || exit === Infinity) return; // a ray of no direction hits nothing
+        // then the grid's cells along the ray, nearest first, each triangle tested once, until a hit is nearer than the
+        // next cell, so a pick costs the triangles it passes, not all of them
+        const s = g.size, stamp = ++g.stamp, seen = g.seen, tris = this.triangles;
+        let best;
+        const test = (i)=>
+        {
+            if (seen[i] === stamp) return;
+            seen[i] = stamp;
+            const t = meshColliderRayTriangle(tris, i * 9, o.x, o.y, o.z, d.x, d.y, d.z);
+            if (t !== undefined && !(t >= best))
+                best = t;
+        };
+        // a ray through more cells than there are triangles, across a sparse collider, tests them all instead
+        let cells = 1;
+        for (const axis of ['x', 'y', 'z'])
+            cells += abs(d[axis]) * (exit - enter) / s;
+        if (cells > this.triangleCount)
+        {
+            for (let i = 0; i < this.triangleCount; ++i)
+                test(i);
+            return best;
+        }
+        g.big.forEach(test);
+        // the walk keeps to the grid's cells, and starts one cell back on each axis it moves along, since the point
+        // it enters at can round past a face on a cell border, as a floor at y = 0 always is
+        const cell = [0, 0, 0], step = [0, 0, 0], next = [0, 0, 0], delta = [0, 0, 0], lo = [0, 0, 0], hi = [0, 0, 0];
+        ['x', 'y', 'z'].forEach((axis, j)=>
+        {
+            lo[j] = floor(g.min[axis] / s), hi[j] = floor(g.max[axis] / s);
+            step[j] = sign(d[axis]);
+            cell[j] = clamp(floor((o[axis] + d[axis] * enter) / s) - step[j], lo[j], hi[j]);
+            next[j] = d[axis] ? ((cell[j] + (d[axis] > 0 ? 1 : 0)) * s - o[axis]) / d[axis] : Infinity;
+            delta[j] = d[axis] ? s / abs(d[axis]) : Infinity;
+        });
+        // and stops a cell's worth of the ray past where it leaves the box, more than any rounding, so a shallow
+        // pick leaving a terrain through its top does not walk on along the whole row
+        const stop = exit + min(delta[0], delta[1], delta[2]);
+        for (;;)
+        {
+            g.cells.get(render3DGridKey(cell[0], cell[1], cell[2]))?.forEach(test);
+            const j = next[0] <= next[1] && next[0] <= next[2] ? 0 : next[1] <= next[2] ? 1 : 2;
+            if ((best ?? Infinity) <= next[j] || next[j] > stop) break;
+            cell[j] += step[j], next[j] += delta[j];
+            if (cell[j] < lo[j] || cell[j] > hi[j]) break;
+        }
+        return best;
+    }
+
+    /** Destroy it, it leaves the level's collision
+     *  @param {boolean} [immediate] */
+    destroy(immediate)
+    {
+        render3DLevelLeave(this);
+        super.destroy(immediate);
+    }
+}
+
+// take a collider's triangles from its mesh in world space, when its world matrix changed since, and grid them: each
+// triangle in the cells its box covers, cells about the size of a typical triangle, between half a unit and 16
+function meshColliderBake(collider)
+{
+    const m = render3DObjectMatrix(collider).m, baked = collider.bakedMatrix;
+    if (baked)
+    {
+        let same = true;
+        for (let j = 0; same && j < 16; ++j)
+            same = baked[j] === m[j];
+        if (same) return;
+    }
+    collider.bakedMatrix = Float64Array.from(m);
+    const mesh = collider.mesh, data = mesh.vertexData;
+    let indices, place;
+    if (data)
+    {
+        indices = mesh.vertexIndices;
+        place = (i)=> [data[i * RENDER3D_VERTEX_FLOATS], data[i * RENDER3D_VERTEX_FLOATS + 1], data[i * RENDER3D_VERTEX_FLOATS + 2]];
+    }
+    else
+    {
+        const triangles = mesh.getTriangles(), points = mesh.points;
+        indices = triangles.indices;
+        place = (i)=> { const p = points[triangles.vertices[i]]; return [p.x, p.y, p.z]; };
+    }
+    const tris = [], normals = [];
+    for (let j = 0; j + 2 < indices.length; j += 3)
+    {
+        const corners = [indices[j], indices[j+1], indices[j+2]].map((i)=>
+        {
+            const [x, y, z] = place(i);
+            return [m[0]*x + m[4]*y + m[8]*z + m[12], m[1]*x + m[5]*y + m[9]*z + m[13], m[2]*x + m[6]*y + m[10]*z + m[14]];
+        });
+        const [a, b, c] = corners;
+        const ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2], vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2];
+        const nx = uy*vz - uz*vy, ny = uz*vx - ux*vz, nz = ux*vy - uy*vx, length = hypot(nx, ny, nz);
+        if (!(length > 1e-12)) continue; // no area, nothing to push out of
+        tris.push(...a, ...b, ...c);
+        normals.push(nx / length, ny / length, nz / length);
+    }
+    const t = collider.triangles = Float64Array.from(tris), count = collider.triangleCount = tris.length / 9;
+    collider.normals = Float64Array.from(normals);
+
+    // the grid, and the box around every triangle
+    let extent = 0;
+    const lo = vec3(Infinity), hi = vec3(-Infinity);
+    for (let i = 0; i < count; ++i)
+    {
+        const k = i * 9;
+        extent += max(max(t[k], t[k+3], t[k+6]) - min(t[k], t[k+3], t[k+6]), max(t[k+1], t[k+4], t[k+7]) -
+            min(t[k+1], t[k+4], t[k+7]), max(t[k+2], t[k+5], t[k+8]) - min(t[k+2], t[k+5], t[k+8]));
+        for (let c = 0; c < 9; c += 3)
+        {
+            lo.x = min(lo.x, t[k+c]), lo.y = min(lo.y, t[k+c+1]), lo.z = min(lo.z, t[k+c+2]);
+            hi.x = max(hi.x, t[k+c]), hi.y = max(hi.y, t[k+c+1]), hi.z = max(hi.z, t[k+c+2]);
+        }
+    }
+    const size = clamp(count ? extent / count : 1, .5, 16);
+    const grid = collider.grid = {size, cells: new Map, big: [], min: lo, max: hi, seen: new Int32Array(count), stamp: 0};
+    for (let i = 0; i < count; ++i)
+    {
+        const k = i * 9;
+        const x0 = floor(min(t[k], t[k+3], t[k+6]) / size), x1 = floor(max(t[k], t[k+3], t[k+6]) / size);
+        const y0 = floor(min(t[k+1], t[k+4], t[k+7]) / size), y1 = floor(max(t[k+1], t[k+4], t[k+7]) / size);
+        const z0 = floor(min(t[k+2], t[k+5], t[k+8]) / size), z1 = floor(max(t[k+2], t[k+5], t[k+8]) / size);
+        if ((x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1) > 4096) // too big for cells, near everything
+        {
+            grid.big.push(i);
+            continue;
+        }
+        for (let x = x0; x <= x1; ++x)
+        for (let y = y0; y <= y1; ++y)
+        for (let z = z0; z <= z1; ++z)
+        {
+            const key = render3DGridKey(x, y, z), cell = grid.cells.get(key);
+            cell ? cell.push(i) : grid.cells.set(key, [i]);
+        }
+    }
+}
+
+// the triangles whose cells a box touches, each once, in the order they are in the mesh, so a collision comes out the
+// same however the cells hold them; none when the box is clear of every triangle's
+function meshColliderNear(collider, x0, y0, z0, x1, y1, z1)
+{
+    const grid = collider.grid, near = [];
+    if (!grid || x1 < grid.min.x || y1 < grid.min.y || z1 < grid.min.z || x0 > grid.max.x || y0 > grid.max.y ||
+        z0 > grid.max.z)
+        return near;
+    const s = grid.size, stamp = ++grid.stamp, seen = grid.seen;
+    const add = (i)=> seen[i] === stamp || (seen[i] = stamp, near.push(i));
+    grid.big.forEach(add);
+    const cx0 = floor(x0 / s), cy0 = floor(y0 / s), cz0 = floor(z0 / s);
+    const cx1 = floor(x1 / s), cy1 = floor(y1 / s), cz1 = floor(z1 / s);
+    if ((cx1 - cx0 + 1) * (cy1 - cy0 + 1) * (cz1 - cz0 + 1) > 4096)
+        for (let i = 0; i < collider.triangleCount; ++i) add(i); // a box too big for cells meets every triangle
+    else
+        for (let x = cx0; x <= cx1; ++x)
+        for (let y = cy0; y <= cy1; ++y)
+        for (let z = cz0; z <= cz1; ++z)
+            grid.cells.get(render3DGridKey(x, y, z))?.forEach(add);
+    return near.sort((a, b)=> a - b);
+}
+
+// the closest point of a triangle to a point, written into out: Ericson's Real-Time Collision Detection, 5.1.5
+function meshColliderClosestOnTriangle(t, k, px, py, pz, out)
+{
+    const ax = t[k], ay = t[k+1], az = t[k+2];
+    const abx = t[k+3] - ax, aby = t[k+4] - ay, abz = t[k+5] - az, acx = t[k+6] - ax, acy = t[k+7] - ay, acz = t[k+8] - az;
+    const apx = px - ax, apy = py - ay, apz = pz - az;
+    const d1 = abx*apx + aby*apy + abz*apz, d2 = acx*apx + acy*apy + acz*apz;
+    let u, v; // the point as a + u * ab + v * ac
+    const bpx = px - t[k+3], bpy = py - t[k+4], bpz = pz - t[k+5];
+    const d3 = abx*bpx + aby*bpy + abz*bpz, d4 = acx*bpx + acy*bpy + acz*bpz;
+    const cpx = px - t[k+6], cpy = py - t[k+7], cpz = pz - t[k+8];
+    const d5 = abx*cpx + aby*cpy + abz*cpz, d6 = acx*cpx + acy*cpy + acz*cpz;
+    const vc = d1*d4 - d3*d2, vb = d5*d2 - d1*d6, va = d3*d6 - d5*d4;
+    if (d1 <= 0 && d2 <= 0) u = 0, v = 0;
+    else if (d3 >= 0 && d4 <= d3) u = 1, v = 0;
+    else if (vc <= 0 && d1 >= 0 && d3 <= 0) u = d1 / (d1 - d3), v = 0;
+    else if (d6 >= 0 && d5 <= d6) u = 0, v = 1;
+    else if (vb <= 0 && d2 >= 0 && d6 <= 0) u = 0, v = d2 / (d2 - d6);
+    else if (va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0)
+        v = (d4 - d3) / (d4 - d3 + d5 - d6), u = 1 - v;
+    else
+    {
+        const denom = 1 / (va + vb + vc);
+        u = vb * denom, v = vc * denom;
+    }
+    out[0] = ax + abx*u + acx*v, out[1] = ay + aby*u + acy*v, out[2] = az + abz*u + acz*v;
+}
+
+// the closest points of two segments, p to q and r to s, the first's written into out at 0 and the other's at 3:
+// Ericson's Real-Time Collision Detection, 5.1.9
+function meshColliderClosestSegments(px, py, pz, qx, qy, qz, rx, ry, rz, sx, sy, sz, out)
+{
+    const d1x = qx - px, d1y = qy - py, d1z = qz - pz, d2x = sx - rx, d2y = sy - ry, d2z = sz - rz;
+    const wx = px - rx, wy = py - ry, wz = pz - rz;
+    const a = d1x*d1x + d1y*d1y + d1z*d1z, e = d2x*d2x + d2y*d2y + d2z*d2z, f = d2x*wx + d2y*wy + d2z*wz;
+    let s, t;
+    if (a <= 1e-12 && e <= 1e-12)
+        s = t = 0;
+    else if (a <= 1e-12)
+        s = 0, t = clamp(f / e);
+    else
+    {
+        const c = d1x*wx + d1y*wy + d1z*wz;
+        if (e <= 1e-12)
+            t = 0, s = clamp(-c / a);
+        else
+        {
+            const b = d1x*d2x + d1y*d2y + d1z*d2z, denom = a*e - b*b;
+            s = denom ? clamp((b*f - c*e) / denom) : 0;
+            t = (b*s + f) / e;
+            if (t < 0)
+                t = 0, s = clamp(-c / a);
+            else if (t > 1)
+                t = 1, s = clamp((b - c) / a);
+        }
+    }
+    out[0] = px + d1x*s, out[1] = py + d1y*s, out[2] = pz + d1z*s;
+    out[3] = rx + d2x*t, out[4] = ry + d2y*t, out[5] = rz + d2z*t;
+}
+
+// how far along a ray a triangle is, either side, in the ray's own units, or undefined: Moller and Trumbore
+function meshColliderRayTriangle(t, k, ox, oy, oz, dx, dy, dz)
+{
+    const e1x = t[k+3] - t[k], e1y = t[k+4] - t[k+1], e1z = t[k+5] - t[k+2];
+    const e2x = t[k+6] - t[k], e2y = t[k+7] - t[k+1], e2z = t[k+8] - t[k+2];
+    const hx = dy*e2z - dz*e2y, hy = dz*e2x - dx*e2z, hz = dx*e2y - dy*e2x, det = e1x*hx + e1y*hy + e1z*hz;
+    if (abs(det) < 1e-12) return;
+    const sx = ox - t[k], sy = oy - t[k+1], sz = oz - t[k+2], u = (sx*hx + sy*hy + sz*hz) / det;
+    if (u < 0 || u > 1) return;
+    const qx = sy*e1z - sz*e1y, qy = sz*e1x - sx*e1z, qz = sx*e1y - sy*e1x, v = (dx*qx + dy*qy + dz*qz) / det;
+    if (v < 0 || u + v > 1) return;
+    const d = (e2x*qx + e2y*qy + e2z*qz) / det;
+    return d >= 0 ? d : undefined;
+}
+
+// how a capsule's segment, from a to b, is pushed out of a triangle to be radius clear of it, written into push, its
+// length the depth; false when it is clear. The closest points of the two come from the segment's ends against the
+// triangle and its edges against the segment, unless the segment goes through it, which is pushed along the normal
+// to the side its middle is on, out past its deeper end
+const meshColliderPoint = [0, 0, 0], meshColliderPair = [0, 0, 0, 0, 0, 0];
+function meshColliderPush(collider, i, ax, ay, az, bx, by, bz, radius, push)
+{
+    const t = collider.triangles, k = i * 9, n = collider.normals, nk = i * 3;
+    const nx = n[nk], ny = n[nk+1], nz = n[nk+2];
+    const da = nx*(ax - t[k]) + ny*(ay - t[k+1]) + nz*(az - t[k+2]);
+    const db = nx*(bx - t[k]) + ny*(by - t[k+1]) + nz*(bz - t[k+2]);
+    if (min(da, db) > radius || max(da, db) < -radius) return false; // clear of its plane by more than the radius
+    const out = meshColliderPoint;
+    if (da * db < 0)
+    {
+        // it crosses the plane: through the triangle when the crossing is on it
+        const f = da / (da - db), x = ax + (bx - ax) * f, y = ay + (by - ay) * f, z = az + (bz - az) * f;
+        meshColliderClosestOnTriangle(t, k, x, y, z, out);
+        if ((out[0] - x)**2 + (out[1] - y)**2 + (out[2] - z)**2 < 1e-18)
+        {
+            const middle = (da + db) / 2, s = middle >= 0 ? 1 : -1, depth = radius + max(-da * s, -db * s);
+            push[0] = nx * s * depth, push[1] = ny * s * depth, push[2] = nz * s * depth;
+            return true;
+        }
+    }
+    // the nearest of the ends to the triangle and the segment to its edges
+    meshColliderClosestOnTriangle(t, k, ax, ay, az, out);
+    let sx = ax, sy = ay, sz = az, tx = out[0], ty = out[1], tz = out[2];
+    let best = (sx - tx)**2 + (sy - ty)**2 + (sz - tz)**2;
+    if (ax !== bx || ay !== by || az !== bz)
+    {
+        meshColliderClosestOnTriangle(t, k, bx, by, bz, out);
+        let d = (bx - out[0])**2 + (by - out[1])**2 + (bz - out[2])**2;
+        if (d < best)
+            best = d, sx = bx, sy = by, sz = bz, tx = out[0], ty = out[1], tz = out[2];
+        const pair = meshColliderPair;
+        for (let e = 0; e < 9; e += 3)
+        {
+            const f = (e + 3) % 9;
+            meshColliderClosestSegments(ax, ay, az, bx, by, bz, t[k+e], t[k+e+1], t[k+e+2], t[k+f], t[k+f+1], t[k+f+2], pair);
+            d = (pair[0] - pair[3])**2 + (pair[1] - pair[4])**2 + (pair[2] - pair[5])**2;
+            if (d < best)
+                best = d, sx = pair[0], sy = pair[1], sz = pair[2], tx = pair[3], ty = pair[4], tz = pair[5];
+        }
+    }
+    if (best >= radius * radius) return false;
+    const distance = best ** .5;
+    if (distance > 1e-9)
+    {
+        const scale = (radius - distance) / distance;
+        push[0] = (sx - tx) * scale, push[1] = (sy - ty) * scale, push[2] = (sz - tz) * scale;
+    }
+    else
+    {
+        // touching, the way out is the side of the plane its middle is on
+        const s = da + db >= 0 ? 1 : -1;
+        push[0] = nx * s * radius, push[1] = ny * s * radius, push[2] = nz * s * radius;
+    }
+    return true;
+}
+
+// whether a collider rises past a capsule's step in a direction across: a ray that way from its foot raised by its
+// radius, the step it rounds onto, meets a face within twice its radius
+function meshColliderRiseAhead(collider, center, half, radius, dx, dz)
+{
+    const origin = vec3(center.x, center.y - half, center.z);
+    const hit = collider.levelRaycast3D(new Ray3D(origin, vec3(dx, 0, dz)));
+    return hit !== undefined && hit >= 0 && hit <= 2 * radius;
+}
+
+// push a capsule standing at a center out of a collider's triangles near it, the deepest touch first each pass, so the
+// face under it is met before the edges of the ones beside it; it stands on what faces within groundAngle of
+// straight up, a face or an edge of one, as a step's, which lifts it onto the step; a push on such a face goes
+// straight up, so it does not creep down a slope; the rest are walls, their unit normals kept for the velocity
+// - moveX and moveZ, the move across this step, say whether it goes into a steep face, see the wall rule below
+const meshColliderPushed = [0, 0, 0];
+function meshColliderResolve(collider, center, half, radius, groundAngle, walls, moveX=0, moveZ=0)
+{
+    let ground = false, sumX = 0, sumY = 0, sumZ = 0;
+    // the steep faces' pushes: across, their way across, their own normal on the side they push to, their wall
+    // entry, their triangle, and whether the push is on the face, within about 26 degrees of its normal, not off an
+    // edge, so the bend where a ramp in the crease meets the level V still holds it
+    const steep = [];
+    const push = meshColliderPushed, cosGround = cos(groundAngle), n = collider.normals;
+    for (let pass = 0; pass < 8; ++pass)
+    {
+        const near = meshColliderNear(collider, center.x - radius, center.y - half - radius, center.z - radius,
+            center.x + radius, center.y + half + radius, center.z + radius);
+        // two triangles that meet at an edge it touches push the same, a step's front and its top: the one facing
+        // more upward wins the tie, so a step's edge lifts it onto the step rather than bouncing it off as a wall
+        let deepest = -1, depth = 1e-18, up = -Infinity, px = 0, py = 0, pz = 0;
+        for (const i of near)
+        {
+            if (!meshColliderPush(collider, i, center.x, center.y - half, center.z, center.x, center.y + half, center.z,
+                radius, push))
+                continue;
+            const d = push[0]**2 + push[1]**2 + push[2]**2, k = i * 3;
+            const faceUp = n[k+1] * sign(n[k]*push[0] + n[k+1]*push[1] + n[k+2]*push[2]);
+            if (d > depth * (1 + 1e-6) || d > depth * (1 - 1e-6) && faceUp > up)
+                deepest = i, depth = d, up = faceUp, px = push[0], py = push[1], pz = push[2];
+        }
+        if (deepest < 0) break;
+        sumX += px, sumY += py, sumZ += pz;
+        // the triangle's own normal, on the side it pushes to
+        const k = deepest * 3, along = n[k]*px + n[k+1]*py + n[k+2]*pz, length = depth ** .5;
+        if (n[k+1] * sign(along) >= cosGround && py > 0)
+        {
+            ground = true;
+            if (abs(along) > length * .999) // on the face, straight up
+                center.y += depth / py;
+            else // off its edge, as it is
+                center.x += px, center.y += py, center.z += pz;
+        }
+        else
+        {
+            // the wall rule: a face too steep to stand on and steeper than about 45 degrees pushes level, as far as
+            // it takes to leave the face, when the move goes into it and it rises past the body's step, a ray across
+            // at its foot plus its radius, so walking into it does not climb it; otherwise along its normal, so a body
+            // in a V between two steep faces is held there and one on a steep face slides down it, a body with a tiny
+            // groundAngle rolls on a ramp, and a curb lower than its step is walked over
+            const level = px*px + pz*pz, l = level ** .5;
+            if (py > 0 && level > depth * .01 && n[k+1] * sign(along) < .7 && px * moveX + pz * moveZ < 0 &&
+                meshColliderRiseAhead(collider, center, half, radius, -px / l, -pz / l))
+            {
+                const s = depth / level;
+                center.x += px * s, center.z += pz * s;
+                steep.push([px * s, pz * s, px / l, pz / l, n[k] * sign(along), n[k+1] * sign(along),
+                    n[k+2] * sign(along), walls.length, deepest, abs(along) > length * .9]);
+                walls.push(vec3(px / l, 0, pz / l));
+            }
+            else
+            {
+                center.x += px, center.y += py, center.z += pz;
+                const l = hypot(px, pz);
+                l && steep.push([px, pz, px / l, pz / l, n[k] * sign(along), n[k+1] * sign(along),
+                    n[k+2] * sign(along), walls.length, deepest, abs(along) > length * .9]);
+                walls.push(vec3(px / length, py / length, pz / length));
+            }
+        }
+    }
+    // held by faces whose pushes add up to within groundAngle of up, as a V between two steep faces is, it stands
+    // there, so a game's jump takes it out; one steep face alone still slides
+    if (!ground && sumY > 0 && sumY >= cosGround * hypot(sumX, sumY, sumZ)) ground = true;
+    // in a V, two steep faces facing each other across it whose crease, the line along both, is no steeper than
+    // groundAngle: the pushes along the crease of the faces that hold it are taken back, of its place and of the
+    // speed the walls take, so a V whose floor slopes does not carry it down the crease, standing or walking up it,
+    // as a ground face's push is straight up; across the crease they hold it between the faces; a steeper crease is
+    // a chute, which it slides down, or a corner of walls, which holds it, and a face across the crease, an end wall,
+    // keeps its push
+    for (let i = 0; i < steep.length; ++i)
+    for (let j = i + 1; j < steep.length; ++j)
+    {
+        const A = steep[i], B = steep[j];
+        // both facing up: a V of a roof over it, an A-frame, is no ground to stand on
+        if (A[2] * B[2] + A[3] * B[3] > -.5 || !(A[5] > 0) || !(B[5] > 0)) continue;
+        const x3 = A[5] * B[6] - A[6] * B[5], y3 = A[6] * B[4] - A[4] * B[6], z3 = A[4] * B[5] - A[5] * B[4];
+        const length = hypot(x3, y3, z3);
+        if (!(length > 1e-9) || abs(y3) > sin(groundAngle) * length) continue;
+        // a face holds the crease by a push on the face along it, not off an edge, as a riser across the V's is
+        const holds = (e)=> e[9] && abs(e[4] * x3 + e[5] * y3 + e[6] * z3) <= .2 * length;
+        const level = hypot(x3, z3), cx = x3 / level, cz = z3 / level; // the crease's way across, for the pushes
+        // the faces that hold the crease hold it as ground does: their pushes to the side are taken back and it is
+        // lifted straight up clear of them, so walking up a V whose floor rises it rises with it, not sunk into the
+        // sides by two level pushes that cancel; a face across the crease, an end wall, keeps its push
+        let sideX = 0, sideZ = 0;
+        for (const e of steep)
+            holds(e) && (sideX += e[0], sideZ += e[1]);
+        center.x -= sideX, center.z -= sideZ;
+        // lifted by each face's own normal, how far in it is over how upright it is, a face almost upright too, no
+        // more than its radius all told; a lift that leaves it under something pushing it down, a ceiling,
+        // is undone
+        const fromY = center.y;
+        for (let lift = 0; lift < 4; ++lift)
+        {
+            let up = 0;
+            for (const e of steep)
+            {
+                if (!holds(e) || !(e[5] > 0) || !meshColliderPush(collider, e[8], center.x, center.y - half, center.z,
+                    center.x, center.y + half, center.z, radius, push)) continue;
+                const d = push[0] * e[4] + push[1] * e[5] + push[2] * e[6];
+                d > 0 && (up = max(up, d / e[5]));
+            }
+            if (!up) break;
+            center.y = min(center.y + up, fromY + radius);
+        }
+        for (const i of meshColliderNear(collider, center.x - radius, center.y - half - radius, center.z - radius,
+            center.x + radius, center.y + half + radius, center.z + radius))
+            if (!steep.some((e)=> e[8] === i && holds(e)) && meshColliderPush(collider, i, center.x, center.y - half,
+                center.z, center.x, center.y + half, center.z, radius, push) && push[1] < 0 && center.y > fromY)
+            {
+                center.y = fromY;
+                break;
+            }
+        ground = true;
+        for (const e of steep)
+        {
+            if (!holds(e)) continue;
+            const w = walls[e[7]], into = w.x * cx + w.z * cz;
+            w.x -= cx * into, w.z -= cz * into;
+            const wl = w.length();
+            wl && w.scale(1 / wl);
+        }
+        i = steep.length; // once
+        break;
+    }
+    return ground;
+}
+
+// keep an object out of a collider: its move from where it was in steps no longer than half its width, each pushed out
+// of the triangles near it; a fall stopped by ground stands it there and bounces by restitution, a wall takes the
+// speed into it; one that stood on it last frame and is not rising follows it down a slope as far as it moved across
+function meshColliderCollide(collider, o, oldPos, wasOn, fromOther)
+{
+    meshColliderBake(collider);
+    if (!collider.triangleCount) return;
+    const k = o.scale3D, sx = o.size3D.x * abs(k.x), sy = o.size3D.y * abs(k.y), sz = o.size3D.z * abs(k.z);
+    const radius = o.collideAsSphere3D ? max(sx, sy, sz) / 2 : min(sx, sy, sz) / 2;
+    const half = o.collideAsSphere3D ? 0 : max(0, sy / 2 - radius);
+    if (!(radius > 0)) return;
+    // swept from where it was, carried by the collider's own move this pass, a lift's, which moved before it, so the
+    // sweep is its move on the collider and a fast lift does not throw it off or take it through
+    const p = o.pos3D, moved = collider.movedPass === engineObjectsUpdateCount && !render3DSettlingLevel ?
+        collider.movedBy : undefined;
+    const from = oldPos ? moved ? oldPos.add(moved) : oldPos : p;
+    const mx = p.x - from.x, my = p.y - from.y, mz = p.z - from.z, move = hypot(mx, my, mz);
+    // nothing near where it went or came from, which is most objects most of the time; one that stood on another
+    // level shape last frame and is not rising is looked for as far below as it moved across, so walking down off a
+    // map onto a mesh stays on the ground, as the follow below looks that far; not the one it stood on, which would
+    // pull it back down as it climbs a step onto another
+    const g = collider.grid, reach = radius + half;
+    const lift = collider.velocity3D.y; // its own speed, a lift's, which what stands on it goes with
+    const below = fromOther && o.velocity3D.y <= lift ? hypot(mx, mz) + 1e-3 : 0;
+    if (max(p.x, from.x) + radius < g.min.x || min(p.x, from.x) - radius > g.max.x ||
+        max(p.y, from.y) + reach < g.min.y || min(p.y, from.y) - reach - below > g.max.y ||
+        max(p.z, from.z) + radius < g.min.z || min(p.z, from.z) - radius > g.max.z)
+        return;
+    const steps = min(64, max(1, ceil(move / (radius / 2))));
+    const center = from.copy(), walls = [];
+    let ground = false;
+    for (let step = 1; step <= steps; ++step)
+    {
+        center.x += mx / steps, center.y += my / steps, center.z += mz / steps;
+        ground = meshColliderResolve(collider, center, half, radius, o.groundAngle, walls, mx, mz); // where it ends up
+    }
+    if (!ground && wasOn && o.velocity3D.y <= lift)
+    {
+        // down a slope: try it below, as far down as it moved across, in steps of half its radius as the move is,
+        // and keep the first that lands, so a fast one is not pushed through a floor thinner than it or past it
+        const follow = hypot(mx, mz) + 1e-3, down = min(64, ceil(follow / (radius / 2)));
+        for (let i = 1; i <= down; ++i)
+        {
+            const below = vec3(center.x, center.y - follow * i / down, center.z);
+            if (meshColliderResolve(collider, below, half, radius, o.groundAngle, [], mx, mz))
+            {
+                below.y < center.y && (center.set(below.x, below.y, below.z), ground = true);
+                break;
+            }
+        }
+    }
+    p.set(center.x, center.y, center.z);
+    const v = o.velocity3D, restitution = max(o.restitution, collider.restitution);
+    // standing, its fall is stopped first, so the steep faces of a V take back only speed across, and its fall
+    // taken back along them does not leave it a speed down the crease
+    // relative to the collider's own speed, so a body on one that moves, a lift, goes with it
+    ground && v.y < lift && (v.y = lift - (v.y - lift) * restitution);
+    for (const n of walls)
+    {
+        const into = v.dot(n);
+        if (into < 0)
+            v.set(v.x - n.x * into * (1 + restitution), v.y - n.y * into * (1 + restitution), v.z - n.z * into * (1 + restitution));
+    }
+    if (ground)
+        o.groundObject = collider;
 }
 
 // read an image's pixel bytes through the engine's work canvas, as {data, width, height}
@@ -727,7 +1614,7 @@ function render3DImageToArray(image, sample)
 }
 
 // extruded glyph meshes by font, and the pixel bytes of a texture, read once per image
-const render3DGlyphCache = new WeakMap, render3DPixelCache = new WeakMap;
+const render3DGlyphCache = /* @__PURE__ */ new WeakMap, render3DPixelCache = /* @__PURE__ */ new WeakMap;
 function render3DReadPixels(textureInfo)
 {
     const image = textureInfo.image;
@@ -738,9 +1625,15 @@ function render3DReadPixels(textureInfo)
 }
 
 ///////////////////////////////////////////////////////////////////////////////
+// whether the press held is the UI's, begun on a button, a slider or a plain panel, which the camera controls do
+// not turn by: a button's own press over it, and for the left button, the one the UI takes, a UI object held
+const render3DUIHasPress = (button=0)=> !!(button === 0 && uiSystem?.activeObject || uiSystem?.isPressOverUI(button));
+
 /**
  * CameraControl3D - Drag to turn the camera around a point, roll the wheel to zoom
  * - An EngineObject3D, so move its pos3D to follow something, or parent it to an object
+ * - A camera of the camera plugin: the newest made drives the view, after the objects move each update, and only
+ *   the one driving reads the mouse
  * - Destroy it to hand the camera back, and it stops driving the camera
  * - Set persistent to keep it when engineObjectsDestroy clears out a level
  * - Every part of it is a field, so a game can change the buttons, speeds and limits
@@ -778,12 +1671,26 @@ class CameraControl3D extends EngineObject3D
         this.zoomRange = vec2(distance/4, distance*3);
         /** @property {Vector2} - Lowest and highest pitch, so it cannot tip over the top, widened to hold the pitch given */
         this.pitchRange = vec2(min(-.2, pitch), max(1.4, pitch));
+        this.cameraNew = true; // made this update, see cameraUpdatePost
+        this.cameraSnapped = false; // snapped while another drove, see cameraUpdatePost
+        this.activate();
     }
 
-    /** Read the mouse and put the camera on its orbit, called automatically each frame */
+    /** Make this the camera that drives the view */
+    activate() { cameraActivate(this); }
+
+    /** Taking over from another camera, it keeps its own orbit */
+    takeView() {}
+
+    /** Put the camera on its orbit, called by the camera plugin after the objects update */
+    updateCamera() { render3D.camera.orbit(this.getWorldPos3D(), this.distance, this.yaw, this.pitch); }
+
+    /** Read the mouse and turn the orbit, called automatically each frame */
     update()
     {
-        if (mouseIsDown(this.dragButton))
+        // only the camera driving the view reads the mouse, so one under a newer camera keeps its orbit
+        const driving = cameraDriver() === this;
+        if (driving && mouseIsDown(this.dragButton) && !render3DUIHasPress(this.dragButton))
         {
             // the scene follows the drag
             this.yaw -= mouseDeltaScreen.x * this.dragSpeed;
@@ -792,9 +1699,229 @@ class CameraControl3D extends EngineObject3D
         else
             this.yaw += this.idleSpin;
         this.pitch = clamp(this.pitch, this.pitchRange.x, this.pitchRange.y);
-        if (this.zoomSpeed && mouseWheel)
-            this.distance = clamp(this.distance * (1 + sign(mouseWheel) * this.zoomSpeed), this.zoomRange.x, this.zoomRange.y);
-        render3D.camera.orbit(this.getWorldPos3D(), this.distance, this.yaw, this.pitch);
+        if (driving && this.zoomSpeed && mouseWheel)
+            // by how far the wheel turned, a notch a step, a pinch a part of one each frame
+            this.distance = clamp(this.distance * (1 + this.zoomSpeed) ** mouseWheel, this.zoomRange.x, this.zoomRange.y);
+    }
+
+    /** Camera controls draw nothing */
+    render3D() {}
+}
+
+///////////////////////////////////////////////////////////////////////////////
+/**
+ * ThirdPersonCamera3D - A camera on a pole from the player, swinging around behind it as it moves
+ * - The pole starts at a pivot, pivotOffset from the target, usually its head, turns by yaw and pitch, and the camera
+ *   sits at its end, distance away, looking back at the pivot
+ * - autoSwing, on by default, swings it around behind the way the target moves across the ground, eased by
+ *   swingSmoothing, only while the target moves faster than swingSpeed; useFacing swings it behind the target's own
+ *   facing instead, for a player that turns
+ * - The mouse, dragging dragButton or with the pointer locked, and a gamepad stick turn it by hand when
+ *   manualControl is on, and turning by hand holds the swing for swingDelay seconds; turn() does the same for a
+ *   game's own controls
+ * - A wall between the pivot and the camera, the level or a solid object, pulls it in, in front of the wall, and it
+ *   eases back out once clear
+ * - A camera of the camera plugin: the newest made drives the view, after the objects move each update
+ * - Destroy it to hand the camera back
+ * @extends EngineObject3D
+ * @memberof Render3D
+ * @example
+ * const camera = new ThirdPersonCamera3D(player); // follow the player from 6 units back
+ * camera.autoSwing = false;                       // a shooter turns it only by hand
+ */
+class ThirdPersonCamera3D extends EngineObject3D
+{
+    /** Make a third person camera, the view goes to it at once
+     *  @param {EngineObject3D|Vector3} [target] - What to follow, an object or a position
+     *  @param {number} [distance] - How long the pole is
+     *  @param {number} [pitch] - Angle of the pole above level, held to pitchRange, -.4 to 1.2 by default */
+    constructor(target, distance=6, pitch=.3)
+    {
+        ASSERT(!target || target instanceof EngineObject3D || isVector3(target),
+            'ThirdPersonCamera3D: target must be an EngineObject3D or a vec3', target);
+        super(render3D.camera.pos);
+        this.size3D = vec3(); // not a solid thing to pick or collect
+
+        /** @property {EngineObject3D|Vector3|undefined} - What it follows; destroyed or undefined, the camera holds
+         *  @type {EngineObject3D|Vector3|undefined} */
+        this.target = target;
+        /** @property {Vector3} - Where the pole starts from the target, usually its head */
+        this.pivotOffset = vec3(0, 1, 0);
+        /** @property {number} - How long the pole is */
+        this.distance = distance;
+        /** @property {number} - Angle of the pole around the target, 0 puts the camera on the +Z side looking -Z */
+        this.yaw = 0;
+        /** @property {number} - Angle of the pole above level */
+        this.pitch = pitch;
+        /** @property {Vector2} - Lowest and highest pitch */
+        this.pitchRange = vec2(-.4, 1.2);
+        /** @property {number} - Seconds the pivot takes to close most of the gap to the target, 0 sticks to it */
+        this.smoothing = .05;
+        /** @property {boolean} - Swing around behind the way the target moves */
+        this.autoSwing = true;
+        /** @property {number} - Seconds the swing takes to close most of the gap, how tight it is */
+        this.swingSmoothing = .6;
+        /** @property {number} - World units a second the target must move across the ground for it to swing */
+        this.swingSpeed = 1;
+        /** @property {number} - Seconds after turning by hand before it swings on its own again */
+        this.swingDelay = 1;
+        /** @property {boolean} - Swing behind the target's own facing, its getForward3D, instead of the way it moves */
+        this.useFacing = false;
+        /** @property {boolean} - The mouse and a gamepad stick turn it */
+        this.manualControl = true;
+        /** @property {number} - Mouse button that turns it while held, 0 is left and 2 is right */
+        this.dragButton = 2;
+        /** @property {boolean} - Capture the mouse on a press of dragButton, so turning needs no button held; let go
+         *  when another camera drives, unless that one captures it too, or when this one is destroyed */
+        this.lockPointer = false;
+        /** @property {number} - How far a pixel of mouse movement turns it */
+        this.lookSpeed = .003;
+        /** @property {number} - Which gamepad stick turns it, 1 is usually the right one */
+        this.stick = 1;
+        /** @property {number} - Radians a second a stick pushed all the way turns it */
+        this.stickSpeed = 3;
+        /** @property {boolean} - Pull in, in front of a wall between the pivot and the camera */
+        this.collideWalls = true;
+        /** @property {number} - How far in front of a wall it stays */
+        this.wallMargin = .2;
+        /** @property {number} - Seconds it takes to ease most of the way back out once clear of a wall */
+        this.wallSmoothing = .2;
+
+        this.cameraNew = true;          // made this update, see cameraUpdatePost
+        this.cameraSnapped = false; // snapped while another drove, see cameraUpdatePost
+        this.pivot = vec3();            // where the pole starts now, eased toward the target
+        this.poleLength = distance;     // how long the pole is now, shorter at a wall
+        /** @type {Vector3|undefined} */
+        this.targetFrom = undefined;    // where the target was last update, to see which way it moves
+        this.turnTime = -Infinity;      // when it was last turned by hand
+        this.activate();
+        this.snap();
+    }
+
+    /** Make this the camera that drives the view */
+    activate() { cameraActivate(this); }
+
+    /** Taking over from another camera, it starts where that one left the view, looking the way it looked, and eases
+     *  to its target from there */
+    takeView()
+    {
+        this.yaw = render3D.camera.rotation.y;
+        this.pitch = clamp(-render3D.camera.rotation.x, this.pitchRange.x, this.pitchRange.y);
+        this.poleLength = this.distance; // a wall it was pulled in by before is found again on the next update
+        this.pivot = render3D.camera.pos.subtract(this.getPoleDirection().scale(this.poleLength));
+    }
+
+    /** Turn it by hand, as the mouse and stick do, which holds the swing for swingDelay seconds
+     *  @param {number} yaw - Radians to turn around the target
+     *  @param {number} [pitch] - Radians to tilt the pole up */
+    turn(yaw, pitch=0)
+    {
+        this.yaw += yaw;
+        this.pitch = clamp(this.pitch + pitch, this.pitchRange.x, this.pitchRange.y);
+        this.turnTime = time;
+    }
+
+    /** Put it on the target at once, with no easing, for a level start or a teleport, the camera too when this one
+     *  drives it; with no target it stays where the camera is, looking the way it looks */
+    snap()
+    {
+        const pos = this.getTargetPos();
+        if (!pos)
+        {
+            this.takeView();
+            cameraDriver() === this && this.placeCamera(); // one not driving leaves the camera alone
+            return;
+        }
+        this.pivot = pos.add(this.pivotOffset);
+        this.targetFrom = pos.copy();
+        this.poleLength = this.getPoleLimit();
+        // a camera not driving keeps its place for later, and starts from it when it takes over, a cut
+        cameraDriver() === this ? this.placeCamera() : this.cameraSnapped = true;
+    }
+
+    /** Turn, swing and pull in, and set the camera, called by the camera plugin after the objects update */
+    updateCamera()
+    {
+        // by hand, the mouse and a stick
+        if (this.manualControl)
+        {
+            if (this.lockPointer && mouseWasPressed(this.dragButton) && !render3DUIHasPress(this.dragButton))
+                cameraLockRequest(this);
+            const d = mouseDeltaScreen, stick = gamepadStick(this.stick);
+            if ((pointerLockIsActive() || mouseIsDown(this.dragButton) && !render3DUIHasPress(this.dragButton)) && (d.x || d.y))
+                this.turn(-d.x * this.lookSpeed, d.y * this.lookSpeed);
+            if (stick.x || stick.y)
+                this.turn(-stick.x * this.stickSpeed * timeDelta, -stick.y * this.stickSpeed * timeDelta);
+        }
+        this.pitch = clamp(this.pitch, this.pitchRange.x, this.pitchRange.y);
+
+        const pos = this.getTargetPos();
+        if (pos)
+        {
+            // swing behind the way it moves across the ground, or its facing, the short way round
+            const target = this.target, from = this.targetFrom || pos;
+            this.targetFrom = pos.copy();
+            if (this.autoSwing && time - this.turnTime >= this.swingDelay)
+            {
+                const move = pos.subtract(from);
+                const way = this.useFacing && target instanceof EngineObject3D ? target.getForward3D() :
+                    hypot(move.x, move.z) > this.swingSpeed * timeDelta ? move : undefined;
+                if (way && (way.x || way.z))
+                {
+                    const turn = mod(atan2(-way.x, -way.z) - this.yaw + PI, 2*PI) - PI;
+                    // moving back toward the camera swings it less, and straight back not at all: there the short
+                    // way round flips side with each wobble, and with keys that move the way the camera faces, each
+                    // swing turns the move, so it shook from side to side; a facing holds still, so it swings fully
+                    const back = this.useFacing ? 1 : clamp((PI * .9 - abs(turn)) / (PI * .3), 0, 1);
+                    this.yaw += turn * back * cameraSmoothFactor(this.swingSmoothing);
+                }
+            }
+            this.pivot = this.pivot.lerp(pos.add(this.pivotOffset), cameraSmoothFactor(this.smoothing));
+        }
+
+        // a wall pulls the pole in at once, and it eases back out
+        const limit = this.getPoleLimit();
+        this.poleLength = limit < this.poleLength ? limit :
+            this.poleLength + (limit - this.poleLength) * cameraSmoothFactor(this.wallSmoothing);
+        this.placeCamera();
+    }
+
+    // where the target is, undefined with none or a destroyed one
+    getTargetPos()
+    {
+        const target = this.target;
+        if (!target || target instanceof EngineObject3D && target.destroyed) return;
+        return target instanceof EngineObject3D ? target.getWorldPos3D() : target;
+    }
+
+    // the way the pole goes from the pivot, one unit long
+    getPoleDirection()
+    {
+        const c = cos(this.pitch);
+        return vec3(sin(this.yaw) * c, sin(this.pitch), cos(this.yaw) * c);
+    }
+
+    // how long the pole can be, short of the nearest wall along it: the level and solid objects, not counting the
+    // target, its parts or this
+    getPoleLimit()
+    {
+        if (!this.collideWalls) return this.distance;
+        const target = this.target, wall = (o)=>
+        {
+            for (let p = o; p; p = p.parent)
+                if (p === target || p === this) return false;
+            return o.isSolid || render3DLevel.includes(o);
+        };
+        const hit = render3D.pick(new Ray3D(this.pivot, this.getPoleDirection()), engineObjects.filter(wall));
+        return hit && hit.distance < this.distance + this.wallMargin ?
+            max(0, hit.distance - this.wallMargin) : this.distance;
+    }
+
+    // set the camera at the pole's end, looking at the pivot
+    placeCamera()
+    {
+        render3D.camera.orbit(this.pivot, this.poleLength, this.yaw, this.pitch);
+        this.pos3D = render3D.camera.pos.copy();
     }
 
     /** Camera controls draw nothing */
@@ -806,9 +1933,12 @@ class CameraControl3D extends EngineObject3D
  * FirstPersonCamera3D - Look around with the mouse and move with the keys, with the camera at its position
  * - Click to capture the mouse so looking needs no button held, Esc lets it go; holding the button looks too, for touch
  * - WASD or the arrow keys walk level, or move the way it looks when fly is set
+ * - A gamepad's left stick moves and its right stick looks, the touch gamepad's too (moveStick, stick)
  * - An EngineObject3D that moves by velocity3D, so give it a size3D and call setCollision to walk into solid
  *   objects instead of through them; walking keeps velocity3D.y, so render3D.gravity can pull it down
  * - Starts from wherever render3D.camera is, so it can take over from another camera without a jump
+ * - A camera of the camera plugin: the newest made drives the view, after the objects move each update; only the
+ *   one driving reads input, so under a newer camera, a cutscene's, it stands still and still falls
  * - As the child of an EngineObject3D, like a player on a ship, its yaw, pitch and walking are relative to the parent,
  *   so it turns and moves with it
  * - Destroy it to hand the camera back
@@ -843,15 +1973,45 @@ class FirstPersonCamera3D extends EngineObject3D
         this.pitchRange = vec2(-1.5, 1.5);
         /** @property {boolean} - Move the way it looks, up and down included, instead of walking level */
         this.fly = false;
-        /** @property {boolean} - Capture the mouse on a click, so looking needs no button held */
+        /** @property {boolean} - Capture the mouse on a click, so looking needs no button held; let go when another
+         *  camera drives, unless that one captures it too, or when this one is destroyed */
         this.lockPointer = true;
+        /** @property {number} - Mouse button that looks while held, and captures the mouse with lockPointer, 0 is
+         *  left and 2 is right */
+        this.dragButton = 0;
+        /** @property {number} - Which gamepad stick looks around, 1 is usually the right one, -1 for none */
+        this.stick = 1;
+        /** @property {number} - Which gamepad stick moves it, like the keys, 0 is usually the left one, -1 for none */
+        this.moveStick = 0;
+        /** @property {number} - Radians a second a stick pushed all the way turns the view */
+        this.stickSpeed = 3;
         /** @property {number} - Speed of a jump in world units a frame, 0 for none; Space or gamepad button 0 jumps
-         *  while it stands on something, a height map, a voxel map or a solid, see groundObject */
+         *  while it stands on something, a height map, a voxel map, a mesh collider or a solid, see groundObject */
         this.jumpSpeed = 0;
         /** @property {number} - How far above its position the eye is, in its own space, so with a size3D the eye can
          *  sit toward the top of the body instead of its middle; keep it under half the body's height, or the eye is
          *  outside the body and sees through a ceiling it stands under */
         this.eyeHeight = 0;
+        this.cameraNew = true; // made this update, see cameraUpdatePost
+        this.cameraSnapped = false; // snapped while another drove, see cameraUpdatePost
+        this.activate();
+    }
+
+    /** Make this the camera that drives the view */
+    activate() { cameraActivate(this); }
+
+    /** Taking over from another camera, it keeps its own eye */
+    takeView() {}
+
+    /** Put the camera at the eye, called by the camera plugin after the objects update */
+    updateCamera()
+    {
+        // the camera sits at the eye, eyeHeight above where this frame's physics left it, looking the way it does in
+        // its parent's space, since a child's velocity3D moves it in that space too
+        const rotation = vec3(this.pitch, this.yaw, 0);
+        render3D.camera.pos = render3DObjectMatrix(this).transformPoint(vec3(0, this.eyeHeight, 0));
+        render3D.camera.rotation = this.parent instanceof EngineObject3D ?
+            this.parent.getMatrix().multiply(Matrix4.rotation(rotation)).getRotation() : rotation;
     }
 
     /** Move by velocity3D, and fall by render3D.gravity unless flying, called automatically each frame */
@@ -862,49 +2022,42 @@ class FirstPersonCamera3D extends EngineObject3D
         const gravityScale = this.gravityScale;
         if (this.fly)
             this.gravityScale = 0;
-        super.updatePhysics();
-        this.gravityScale = gravityScale;
+        try { super.updatePhysics(); }
+        finally { this.gravityScale = gravityScale; } // a collision callback that throws does not keep it from falling
     }
 
-    /** Read the mouse and keys and put the camera at the eye, called automatically each frame */
+    /** Read the mouse and keys and move, called automatically each frame */
     update()
     {
         // only a root moves by its own physics, a child follows its parent, so gravity would still pull one that flies
         ASSERT(!this.fly || !this.parent, 'a flying FirstPersonCamera3D moves on its own, it cannot be a child');
 
+        // only the camera driving the view reads input, so one under a newer camera, a cutscene's, stands still and
+        // still falls
+        const driving = cameraDriver() === this;
+
         // a click captures the mouse, then it looks around while captured or while a button is held
-        if (this.lockPointer && mouseWasPressed(0))
-            pointerLockRequest();
-        if (pointerLockIsActive() || mouseIsDown(0))
+        if (driving && this.lockPointer && mouseWasPressed(this.dragButton) && !render3DUIHasPress(this.dragButton))
+            cameraLockRequest(this);
+        if (driving && (pointerLockIsActive() || mouseIsDown(this.dragButton) && !render3DUIHasPress(this.dragButton)))
         {
             this.yaw -= mouseDeltaScreen.x * this.lookSpeed;
             this.pitch -= mouseDeltaScreen.y * this.lookSpeed;
         }
+        // a gamepad stick looks too, the touch gamepad's included, its y up
+        const look = driving ? gamepadStick(this.stick) : vec2();
+        this.yaw -= look.x * this.stickSpeed * timeDelta;
+        this.pitch += look.y * this.stickSpeed * timeDelta;
         this.pitch = clamp(this.pitch, this.pitchRange.x, this.pitchRange.y);
 
-        // the keys move it level, or the way it looks when flying, and walking keeps its fall
-        const input = keyDirection();
+        // the keys or a stick move it level, or the way it looks when flying, and walking keeps its fall
+        const input = driving ? keyDirection().add(gamepadStick(this.moveStick)) : vec2();
         const move = vec3(input.x, 0, -input.y).clampLength(1).scale(this.moveSpeed)
             .rotateX(this.fly ? this.pitch : 0).rotateY(this.yaw);
         this.velocity3D = this.fly ? move : vec3(move.x, this.velocity3D.y, move.z);
         // a jump from the ground, level collision sets what it stands on
-        if (this.jumpSpeed && !this.fly && this.groundObject && (keyWasPressed('Space') || gamepadWasPressed(0)))
+        if (driving && this.jumpSpeed && !this.fly && this.groundObject && (keyWasPressed('Space') || gamepadWasPressed(0)))
             this.velocity3D.y = this.jumpSpeed;
-
-        // the camera sits at the eye, eyeHeight above where this frame's physics left it, looking the way it does in
-        // its parent's space, since a child's velocity3D moves it in that space too
-        const rotation = vec3(this.pitch, this.yaw, 0);
-        render3D.camera.pos = render3DObjectMatrix(this).transformPoint(vec3(0, this.eyeHeight, 0));
-        render3D.camera.rotation = this.parent instanceof EngineObject3D ?
-            this.parent.getMatrix().multiply(Matrix4.rotation(rotation)).getRotation() : rotation;
-    }
-
-    /** Let go of the mouse and stop driving the camera
-     *  @param {boolean} [immediate] */
-    destroy(immediate)
-    {
-        this.lockPointer && pointerLockIsActive() && pointerLockExit();
-        super.destroy(immediate);
     }
 
     /** Camera controls draw nothing */
@@ -915,13 +2068,15 @@ class FirstPersonCamera3D extends EngineObject3D
 // a particle is this many floats of its emitter's particleData: position, velocity, start color, end color, start
 // and end size, life, age, angle, spin, and how many trail points it has in trailData
 const RENDER3D_PARTICLE_FLOATS = 21;
-// the position, color and size of the particle being drawn, shared by every emitter so the draw loop makes no objects
-const render3DParticlePos = vec3(), render3DParticleColor = new Color, render3DParticleSize = vec2();
+// the position, color and size of the particle being drawn, shared by every emitter so the draw loop makes no objects;
+// marked pure, so a game with no 3D particles does not keep what they are made of
+const render3DParticlePos = /* @__PURE__ */ vec3(), render3DParticleColor = /* @__PURE__ */ new Color,
+    render3DParticleSize = /* @__PURE__ */ vec2();
 // where a particle was and is, for the level collision
-const render3DParticleFrom = vec3(), render3DParticleTo = vec3();
+const render3DParticleFrom = /* @__PURE__ */ vec3(), render3DParticleTo = /* @__PURE__ */ vec3();
 
 // the emitters inside a particle callback now, whose nested calls each get a view of their own
-const render3DParticlesCalling = new Set;
+const render3DParticlesCalling = /* @__PURE__ */ new Set;
 
 // a particle as a ParticleEmitter3D's callbacks see it, set from the particle for each call
 /** @param {ParticleEmitter3D} emitter
@@ -951,17 +2106,21 @@ function render3DParticleView(emitter)
 /**
  * @callback Particle3DCallback - A function a ParticleEmitter3D calls with one of its particles
  * @param {Particle3D} particle
+ * @return {void}
  * @memberof Render3D
  */
 
 /**
  * @callback Particle3DCollideCallback - Decides whether a particle stops where it hits the level, a filter as in 2D
  * @param {Particle3D} particle
- * @param {EngineObject3D} level - The HeightMap or VoxelMap it hit
+ * @param {EngineObject3D} level - The HeightMap, VoxelMap or MeshCollider it hit
  * @param {Vector3} pos - Where it hit
  * @return {boolean|void} - true to stop it there; a callback that returns nothing lets it pass through
  * @memberof Render3D
  */
+
+// the emitters told their trailTime is past the 10 seconds a trail keeps, once each
+const render3DTrailWarned = /* @__PURE__ */ new WeakSet;
 
 /**
  * ParticleEmitter3D - Spawns camera facing particles, the 3D twin of ParticleEmitter
@@ -978,14 +2137,15 @@ function render3DParticleView(emitter)
  * - An emitter with an emitTime destroys itself once its last particle is gone, like the 2D emitter
  * - Callbacks as the 2D emitter's: particleCreateCallback, particleUpdateCallback, particleCollideCallback and
  *   particleDestroyCallback, each given a Particle3D, one object the emitter reuses for every particle and call
- * - collideLevel, off by default, has particles hit the height maps and voxel maps, bouncing by restitution and
- *   sliding by friction
+ * - collideLevel, off by default, has particles hit the level, height maps, voxel maps and mesh colliders, bouncing
+ *   by restitution and sliding by friction
  * @extends EngineObject3D
  * @memberof Render3D
  * @example
  * // fire: a stream upward, yellow fading to transparent red, additive
  * new ParticleEmitter3D(vec3(), .5, 0, 100, .3, undefined, hsl(.12, 1, .6), hsl(.08, 1, .5), hsl(0, 1, .5, 0), hsl(0, 1, .25, 0), 1, .5, 1.5, .05, .95, 0, .3, .2, true);
  */
+
 class ParticleEmitter3D extends EngineObject3D
 {
     /** Create a particle emitter
@@ -1060,7 +2220,7 @@ class ParticleEmitter3D extends EngineObject3D
         /** @property {boolean} - Additive blending */
         this.additive = additive;
         /** @property {number} - Seconds of each particle's path to draw as a ribbon behind it, 0 draws billboards;
-         *  with engineVariableStep it keeps trailTime * frameRate updates of path */
+         *  with engineVariableStep it keeps trailTime * frameRate updates of path; at most 10 seconds of it */
         this.trailTime = 0;
         /** @property {number} - Radians per frame each particle turns in the camera plane, either way; 0 is no spin */
         this.angleSpeed = 0;
@@ -1076,8 +2236,8 @@ class ParticleEmitter3D extends EngineObject3D
         this.trailData = undefined;
         /** @property {number} - Trail points kept per particle, from trailTime */
         this.trailMax = 0;
-        /** @property {boolean} - Particles hit the level, the height maps and voxel maps, bouncing by restitution and
-         *  sliding along by friction; off by default, it tests each particle's move against the level every frame */
+        /** @property {boolean} - Particles hit the level, height maps, voxel maps and mesh colliders, bouncing by
+         *  restitution and sliding along by friction; off by default, it tests each particle's move against the level every frame */
         this.collideLevel = false;
         /** @property {number} - How much a particle grips where it lands, 0 to 1: its speed along the surface is
          *  cut by this much on each hit, on top of the friction, 1 stops it there */
@@ -1112,6 +2272,26 @@ class ParticleEmitter3D extends EngineObject3D
         /** @type {Vector3|undefined} */
         this.emitFrom = undefined;
         this.emitBehind = 0;
+        // how far it moved the update before, so a fast emitter moving steadily is told from one that jumped
+        this.previousMove = 0;
+    }
+
+    /** Move by its own velocity, with no damping: damping and angleDamping are its particles', not its own */
+    updatePhysics() { this.undamped(()=> super.updatePhysics()); }
+
+    /** Bring its transform up to date, a child moving by its own velocity with no damping as a root does
+     *  @param {boolean} [updateChildren] */
+    updateTransforms(updateChildren=true) { this.undamped(()=> super.updateTransforms(updateChildren)); }
+
+    /** Run a move with its damping set aside, which is its particles'
+     *  @param {function(): void} move
+     *  @ignore */
+    undamped(move)
+    {
+        const damping = this.damping, angleDamping = this.angleDamping;
+        this.damping = this.angleDamping = 1;
+        try { move(); }
+        finally { this.damping = damping, this.angleDamping = angleDamping; }
     }
 
     /** Spawn new particles, move the live ones, and go away when done */
@@ -1121,6 +2301,10 @@ class ParticleEmitter3D extends EngineObject3D
         const matrix = render3DObjectMatrix(this); // the object's own, read only
         this.emitFrom = this.worldPos3D;
         this.worldPos3D = matrix.getTranslation(); // remembered for when the parent is destroyed
+        // a teleport or a respawn, as 2D's: a move past twice objectMaxSpeed and four times its move the update before
+        const move = this.emitFrom ? this.worldPos3D.distance(this.emitFrom) : 0;
+        const jumped = move > 2 * objectMaxSpeed && move > 4 * this.previousMove;
+        this.previousMove = move;
         const scale = render3DMaxScale(matrix.m);
         this.particleView.scale = scale; // the callbacks read it from the view instead of working it out each time
 
@@ -1137,9 +2321,8 @@ class ParticleEmitter3D extends EngineObject3D
             {
                 // the update that ends the emit time adds a hair, as the steps' sum comes out a rounding under it
                 this.emitTimeBuffer += rate * step + (this.emitTime && this.emitElapsed >= this.emitTime ? 1e-6 : 0);
-                // spread along the move since the last update, the last one where it is now; a jump further than
-                // anything travels in an update, twice objectMaxSpeed, a teleport or a respawn, spreads nothing
-                const travelled = this.emitFrom && this.worldPos3D.distance(this.emitFrom) <= 2 * objectMaxSpeed;
+                // spread along the move since the last update, the last one where it is now; a jump spreads nothing
+                const travelled = this.emitFrom && !jumped;
                 const count = floor(this.emitTimeBuffer);
                 try
                 {
@@ -1156,12 +2339,18 @@ class ParticleEmitter3D extends EngineObject3D
             this.destroy();
 
         // the trail storage follows trailTime at the fixed rate, a change starts every trail over, so a varying
-        // timeDelta can not; with engineVariableStep a trail keeps that many updates
-        const trailMax = this.trailTime ? max(1, round(this.trailTime * frameRate)) : 0;
+        // timeDelta can not; with engineVariableStep a trail keeps that many updates, at most ten seconds of them, so
+        // a library file's huge trailScale can not take all the memory; the count is kept once its storage is made
+        const trailMax = this.trailTime ? clamp(round(this.trailTime * frameRate), 1, 600) : 0;
+        if (debug && this.trailTime * frameRate > 600 && !render3DTrailWarned.has(this))
+        {
+            render3DTrailWarned.add(this);
+            console.warn('ParticleEmitter3D: trailTime is at most 10 seconds, the trail is cut there');
+        }
         if (trailMax !== this.trailMax)
         {
-            this.trailMax = trailMax;
             this.trailData = trailMax ? new Float32Array(this.particleData.length / RENDER3D_PARTICLE_FLOATS * trailMax * 3) : undefined;
+            this.trailMax = trailMax;
             for (let k = 20; k < this.particleData.length; k += RENDER3D_PARTICLE_FLOATS)
                 this.particleData[k] = 0;
         }
@@ -1372,14 +2561,12 @@ class ParticleEmitter3D extends EngineObject3D
         // the instanced path: one matrix per particle, its right and up axes the quad's size long, facing the camera,
         // written straight into the batch; the batch draws at the end so the order of the transparent stage holds
         const quad = r.billboardMesh, instanced = texture && r.instancing && !r.capture && render3DCanDraw();
-        let data, textureInfo, uv, lit;
+        let data, textureInfo, uv;
         if (instanced)
         {
             render3DMeshUpload(quad);
             textureInfo = render3DTextureOf(texture);
             uv = render3DGetTileUVs(texture);
-            lit = r.lighting;
-            r.lighting = r.shadowPass && lit; // unlit on screen, in the shadow map the object's flag decides
             r.cullBackFaces = r.mirrored = false;
         }
         const cb = r.cameraBack;
@@ -1412,7 +2599,8 @@ class ParticleEmitter3D extends EngineObject3D
                 else if (instanced)
                 {
                     // the quad's half axes, turned as drawBillboard turns them, doubled for billboardMesh's unit square
-                    const a = render3DBillboardAxes(size, angle, false), k = render3DInstanceSlot(quad, textureInfo);
+                    const a = render3DBillboardAxes(size, angle, false);
+                    const k = render3DInstanceSlot(quad, textureInfo, undefined, !r.shadowPass); // lit as billboards
                     data = quad.instanceData;
                     data[k]    = a[0] * 2; data[k+1] = a[1] * 2; data[k+2]  = a[2] * 2; data[k+3]  = 0;
                     data[k+4]  = a[3] * 2; data[k+5] = a[4] * 2; data[k+6]  = a[5] * 2; data[k+7]  = 0;
@@ -1435,7 +2623,6 @@ class ParticleEmitter3D extends EngineObject3D
         {
             if (instanced)
             {
-                r.lighting = lit;
                 r.flush(); // whatever the stream holds from before this emitter draws first
                 render3DFlushInstances(quad);
             }
@@ -1623,11 +2810,23 @@ function render3DFlareTile(shape)
  * @property {number|Vector2} size - How big across, as a part of the screen's height, a vector for a part wider
  *  than it is tall
  * @property {Color} color - Its color, the alpha how bright
- * @property {string} [shape] - glow, disc, ring, hex, streak or star, a glow when left out
+ * @property {'glow'|'disc'|'ring'|'hex'|'streak'|'star'} [shape] - A glow when left out
  * @property {TileInfo} [tileInfo] - A tile of the game's own to draw in place of a shape, best white on clear
  * @property {number} [angle] - How far it is turned, in radians
  * @memberof Render3D
  */
+
+// what can hide a flare, in one pass over the objects: the 3D objects that are not see through, the voxel maps among
+// them, which say block by block what is, and the rest; a flare is none, it has no mesh to hit
+function render3DFlareBlockers()
+{
+    const maps = [], others = [];
+    for (const o of engineObjects)
+        if (o instanceof EngineObject3D && !(o instanceof LensFlare3D) && !o.destroyed &&
+            !render3DSetting(o, 'transparent') && !render3DSetting(o, 'additive'))
+            (typeof VoxelMap != 'undefined' && o instanceof VoxelMap ? maps : others).push(o);
+    return {maps, others};
+}
 
 /**
  * LensFlare3D - The sun's lens flare, the old kind: a glow at the sun and a row of discs and rings of different
@@ -1675,7 +2874,7 @@ class LensFlare3D extends EngineObject3D
         /** @property {Array<string>|undefined} - The shapes the ghosts are picked from, glow, disc, ring, hex,
          *  streak or star: ['hex'] makes every ghost a hexagon, and a shape listed twice is picked twice as often;
          *  discs, rings and glows when not set
-         *  @type {Array<string>|undefined} */
+         *  @type {Array<'glow'|'disc'|'ring'|'hex'|'streak'|'star'>|undefined} */
         this.shapes = undefined;
         /** @property {number} - Scales the glow at the sun, 0 for none */
         this.glowSize = 1;
@@ -1701,6 +2900,8 @@ class LensFlare3D extends EngineObject3D
          *  plain view, eased; the first update sets it at once, so a sun hidden from the start never shows */
         this.visible = 0;
         this.visibleFound = false; // the first update has found it
+        /** @type {Camera3D|undefined} */
+        this.visibleCamera = undefined; // the camera visible was last found from
         this.renderOrder = 1e9; // over the game's sprites, it is light in the lens
         this.madeKey = '';
         /** @type {Array<LensFlareElement>} */
@@ -1763,11 +2964,12 @@ class LensFlare3D extends EngineObject3D
      *  @ignore */
     flareLook()
     {
-        const source = this.flareSource(), center = mainCanvasSize.scale(.5);
+        // the screen's middle in the pixel convention worldToScreen gives, half a pixel back from half its size
+        const source = this.flareSource(), half = mainCanvasSize.scale(.5), center = half.subtract(vec2(.5));
         const sun = source && render3D.worldToScreen(source.pos);
-        if (!sun || !center.x || !center.y) return;
+        if (!sun || !half.x || !half.y) return;
         // it fades as the sun leaves the screen, gone .3 of half the screen past the edge
-        const off = max(abs(sun.x - center.x) / center.x, abs(sun.y - center.y) / center.y);
+        const off = max(abs(sun.x - center.x) / half.x, abs(sun.y - center.y) / half.y);
         const strength = clamp((1.3 - off) / .5) * this.intensity;
         if (!(strength > 0)) return;
         let tint = this.color.multiply(render3D.sunColor), height = mainCanvasSize.y * this.flareSize;
@@ -1801,16 +3003,21 @@ class LensFlare3D extends EngineObject3D
      *      tileInfo: TileInfo|undefined, angle: number}>} */
     getScreenElements()
     {
-        // one made while the game is paused, as the 3D editor makes them, has had no update to find it, and while
-        // paused nothing updates it, so it is found at once each time it is drawn, as the camera turns
-        if (!this.visibleFound || paused)
+        // one made while the game is held, paused or under a level editor, as the 3D editor makes them, has had no
+        // update to find it, and while held nothing updates it, so it is found at once each time it is drawn, as the
+        // camera turns
+        if (!this.visibleFound || engineIsFrozen())
         {
             this.visibleFound = false;
             this.updateVisible(0);
         }
-        const look = this.visible > 0 && this.flareLook();
+        // drawn from another camera than the update judged it from, the free camera's, it is judged from that one
+        // for this draw, leaving the game's fade as it is
+        const visible = this.visibleCamera === render3D.camera ? this.visible :
+            +(!!this.flareLook() && !(this.occlusion && this.isHidden()));
+        const look = visible > 0 && this.flareLook();
         if (!look) return [];
-        const {sun, center, tint, height} = look, strength = look.strength * this.visible;
+        const {sun, center, tint, height} = look, strength = look.strength * visible;
         return this.getElements().map((e)=>
         {
             const c = e.color.multiply(tint);
@@ -1830,12 +3037,7 @@ class LensFlare3D extends EngineObject3D
         const source = this.flareSource();
         if (!source) return true;
         const ray = new Ray3D(render3D.camera.pos, source.direction), reach = source.distance;
-        const blockers = engineObjects.filter((o)=> o !== this && o instanceof EngineObject3D && !o.destroyed &&
-            !o.transparent && !render3DSetting(o, 'additive'));
-        // a voxel map says block by block what is see through: glass, water and leaves let the sun by, and the
-        // ray goes on to the blocks behind them
-        const maps = /** @type {Array<VoxelMap>} */ (typeof VoxelMap == 'undefined' ? [] :
-            blockers.filter((o)=> o instanceof VoxelMap));
+        const {maps, others} = render3DFlareBlockers();
         for (const map of maps)
             if (map.raycast(ray, reach, (type)=> !map.blockType(type).seeThrough))
                 return true;
@@ -1854,10 +3056,10 @@ class LensFlare3D extends EngineObject3D
                 p.z >= b.min.z && p.z <= b.max.z;
         };
         const near = this.light && reach < Infinity ? min(2, this.light.radius * .4) : 0;
-        let candidates = blockers.filter((o)=> !maps.some((map)=> map === o));
+        let candidates = others;
         for (let tries = 5; tries--;)
         {
-            const hit = render3D.pick(ray, candidates);
+            const hit = render3DPickPart(ray, candidates); // the part, a lamp may be a model's
             if (!hit || hit.distance >= reach) return false;
             if (!(reach - hit.distance <= near && inside(hit.object))) return true;
             candidates = candidates.filter((o)=> o !== hit.object); // its lamp, look past it
@@ -1883,9 +3085,12 @@ class LensFlare3D extends EngineObject3D
     {
         this.visibleFound || render3D.updateMatrices();
         const shows = !!this.flareLook() && !(this.occlusion && this.isHidden());
-        const step = this.fadeTime > 0 && this.visibleFound ? seconds / this.fadeTime : 1;
+        // it eases only from what this camera saw, so after the level editor's camera it is set at once
+        const step = this.fadeTime > 0 && this.visibleFound && this.visibleCamera === render3D.camera ?
+            seconds / this.fadeTime : 1;
         this.visible = clamp(this.visible + (shows ? step : -step));
         this.visibleFound = true;
+        this.visibleCamera = render3D.camera;
     }
 
     /** Draw the flare over the 3D scene, added onto it, called automatically in the 2D pass */
@@ -1948,8 +3153,11 @@ function parseOBJ(text, smooth=render3D?.smoothShading)
                 const corners = parts.slice(1).map(c=> c.split('/'));
                 if (corners.length < 3) break;
                 const facePoints = corners.map(c=> lookup(c[0], positions));
-                ASSERT(facePoints.every(isVector3), 'OBJ face uses a vertex index the file does not have', line);
-                if (!facePoints.every(isVector3)) break; // a release build leaves the face out
+                // and its uv and normal indices, each one given must be one the file has
+                const valid = facePoints.every(isVector3) && corners.every(c=>
+                    (!c[1] || isVector2(lookup(c[1], uvs))) && (!c[2] || isVector3(lookup(c[2], normals))));
+                ASSERT(valid, 'OBJ face uses a vertex, uv or normal index the file does not have', line);
+                if (!valid) break; // a release build leaves the face out
                 const hasNormals = corners.every(c=> c[2]);
                 missingNormals ||= !hasNormals;
                 const faceNormal = hasNormals ? undefined : render3DFaceNormal(facePoints[0], facePoints[1], facePoints[2], facePoints[3]);
@@ -2251,7 +3459,8 @@ function render3DCSGPolygons(mesh, matrix)
     ASSERT(mesh instanceof Mesh, 'CSG takes a Mesh');
     ASSERT(!mesh.doubleSided, 'CSG needs closed meshes, a doubleSided one like buildGrid has no inside');
     const list = new Mesh().combine(mesh, matrix).toIndexed();
-    ASSERT(!list.points.length || render3DMeshIsClosed(list), 'CSG needs closed meshes, every edge shared by two triangles');
+    ASSERT(!list.points.length || render3DMeshIsClosed(list), 'CSG needs closed meshes, every edge shared by two ' +
+        'triangles; a long chain of cuts can leave a small hole, see Mesh.subtract');
     const vertex = (i)=> new Render3DCSGVertex(list.points[i], list.normals[i], list.uvs[i], list.colors[i]);
     const polygons = [];
     for (let t = 0; t < list.indices.length; t += 3)
@@ -2263,19 +3472,52 @@ function render3DCSGPolygons(mesh, matrix)
     return polygons;
 }
 
+// the meshes CSG made, whose edges meet their neighbors at every point, see render3DCSGMesh, each with its counts of
+// points and indices, so one changed since by combine or an add is not trusted, and how many open edges it has
+const render3DCSGResults = /* @__PURE__ */ new WeakMap;
+const render3DCSGCounts = (mesh)=> mesh.points.length + ',' + mesh.indices?.length;
+
+// how many edges of a CSG mesh have no edge back along them, a crack, by where its points are
+function render3DCSGOpen(mesh)
+{
+    const p = mesh.points, ids = mesh.indices, key = (i)=> p[i].x + ',' + p[i].y + ',' + p[i].z;
+    const edges = new Map, count = (edge, add)=> edges.set(edge, (edges.get(edge) || 0) + add);
+    for (let t = 0; t < ids.length; t += 3)
+    for (let e = 0; e < 3; ++e)
+    {
+        const a = key(ids[t + e]), b = key(ids[t + (e + 1) % 3]);
+        a === b || (count(a + '|' + b, 1), count(b + '|' + a, -1));
+    }
+    let open = 0;
+    for (const n of edges.values())
+        n > 0 && (open += n);
+    return open;
+}
+
 // a mesh from CSG polygons: points close together made one, and each edge given the points other polygons have
-// along it, so neighbors meet at every point with no crack between them; each polygon then as a fan of triangles
-function render3DCSGMesh(polygons)
+// along it, so neighbors meet at every point with no crack between them; each polygon then as a fan of triangles;
+// an edge the first mesh had, when that mesh came from CSG and so met its neighbors already, takes only points this
+// operation made, since putting an earlier cut's sliver points into every edge near them again grew the mesh with
+// each cut, even one that missed it; any other edge takes every point on it, one joining two of the first mesh's
+// points too, as the second mesh's edge along a row of them does
+// - originals: the first mesh's points, oldEdges: each of them to the points it has an edge to
+function render3DCSGMesh(polygons, originals=new Set, oldEdges=new Map)
 {
     // points within the epsilon made one, the first found standing for the rest; moving one any farther would take
     // it off its plane by more than the epsilon, and the next cut through it would split it again; a point on an
     // edge, whose ends may each have moved that far, is looked for a few times that far from its line
     const reach = RENDER3D_CSG_EPSILON * 4, placer = render3DCSGPlacer(RENDER3D_CSG_EPSILON), placed = new Set;
     const cellKey = (x, y, z)=> x + ',' + y + ',' + z;
+    // polygons share points, so one is placed once and the same place given it after, with no grid search
+    const placedAt = new Map;
     const place = (p)=>
     {
-        const q = placer(p);
-        placed.add(q); // polygons share points, so one can be placed more than once
+        let q = placedAt.get(p);
+        if (!q)
+        {
+            placedAt.set(p, q = placer(p));
+            placed.add(q);
+        }
         return q;
     };
     const loops = polygons.map(polygon=>
@@ -2290,6 +3532,24 @@ function render3DCSGMesh(polygons)
         loop.length > 1 && loop[0].pos === loop[loop.length - 1].pos && loop.pop();
         return loop;
     });
+
+    // the first mesh's points and edges by where they were placed, as a corner it has once for each face's normal
+    // is one place; one no polygon kept is no place
+    const oldPlaces = new Set, oldPlaceEdges = new Map;
+    for (const p of originals)
+        placedAt.has(p) && oldPlaces.add(placedAt.get(p));
+    for (const [p, others] of oldEdges)
+    {
+        const a = placedAt.get(p);
+        if (a)
+        for (const q of others)
+        {
+            const b = placedAt.get(q);
+            if (!b || b === a) continue;
+            oldPlaceEdges.has(a) || oldPlaceEdges.set(a, new Set);
+            oldPlaceEdges.get(a).add(b);
+        }
+    }
 
     // the places in a coarser grid, sized so a cell holds a few, to find the ones lying along each edge
     const places = [...placed];
@@ -2310,8 +3570,10 @@ function render3DCSGMesh(polygons)
     }
     const onEdge = (a, b)=>
     {
-        // the places strictly between a and b, within reach of the line, in order from a
-        const found = [], ab = b.subtract(a), length2 = ab.lengthSquared();
+        // the places strictly between a and b, within reach of the line, in order from a; an edge the first mesh had
+        // takes only new ones
+        if (!places.length) return [];
+        const old = !!oldPlaceEdges.get(a)?.has(b), found = [], ab = b.subtract(a), length2 = ab.lengthSquared();
         const x0 = floor((min(a.x, b.x) - lo.x - reach) / size), x1 = floor((max(a.x, b.x) - lo.x + reach) / size);
         const y0 = floor((min(a.y, b.y) - lo.y - reach) / size), y1 = floor((max(a.y, b.y) - lo.y + reach) / size);
         const z0 = floor((min(a.z, b.z) - lo.z - reach) / size), z1 = floor((max(a.z, b.z) - lo.z + reach) / size);
@@ -2320,7 +3582,7 @@ function render3DCSGMesh(polygons)
         for (let z = z0; z <= z1; ++z)
             for (const p of grid.get(cellKey(x, y, z)) || [])
             {
-                if (p === a || p === b) continue;
+                if (p === a || p === b || old && oldPlaces.has(p)) continue;
                 const t = p.subtract(a).dot(ab) / length2;
                 if (t <= 0 || t >= 1) continue;
                 if (a.add(ab.scale(t)).distanceSquared(p) < reach ** 2)
@@ -2408,7 +3670,43 @@ function render3DCSGMesh(polygons)
 function render3DMeshCSG(a, b, matrix, operation)
 {
     const polygonsA = render3DCSGPolygons(a), polygonsB = render3DCSGPolygons(b, matrix);
+    // the points and edges of the first mesh as given, when CSG made it and they met already, see render3DCSGMesh
+    const originals = new Set, oldEdges = new Map;
+    const mark = render3DCSGResults.get(a), trusted = mark?.counts === render3DCSGCounts(a);
+    if (trusted)
+    for (const polygon of polygonsA)
+    {
+        const vertices = polygon.vertices;
+        for (let i = 0; i < vertices.length; ++i)
+        {
+            const p = vertices[i].pos, q = vertices[(i + 1) % vertices.length].pos;
+            originals.add(p);
+            oldEdges.has(p) || oldEdges.set(p, new Set);
+            oldEdges.has(q) || oldEdges.set(q, new Set);
+            oldEdges.get(p).add(q);
+            oldEdges.get(q).add(p);
+        }
+    }
+    const result = (polygons)=>
+    {
+        let mesh = render3DCSGMesh(polygons, originals, oldEdges);
+        // trusting the first mesh's edges can leave a crack where a cut took away what was between two runs of them
+        // nearly in a line, the long edge then skipping points now on it; that is made again with every point, kept
+        // when it has fewer, since a crack of rounding an earlier cut left shows in both and the full step grows
+        // only when it has more than its input had, so a crack the full step can not close either is not made twice
+        // at every later cut
+        let open = render3DCSGOpen(mesh);
+        if (trusted && open > mark.open)
+        {
+            const full = render3DCSGMesh(polygons), fullOpen = render3DCSGOpen(full);
+            fullOpen < open && (mesh = full, open = fullOpen);
+        }
+        render3DCSGResults.set(mesh, {counts: render3DCSGCounts(mesh), open});
+        return mesh;
+    };
     const [nearA, farA] = render3DCSGNear(polygonsA, polygonsB), [nearB, farB] = render3DCSGNear(polygonsB, polygonsA);
+    if (!nearA.length && !nearB.length) // the boxes do not meet: both whole, a whole, or nothing
+        return result(operation === 0 ? [...polygonsA, ...polygonsB] : operation === 1 ? polygonsA : []);
     const treeA = new Render3DCSGNode, treeB = new Render3DCSGNode;
     render3DCSGBuild(treeA, polygonsA);
     render3DCSGBuild(treeB, polygonsB);
@@ -2432,5 +3730,5 @@ function render3DMeshCSG(a, b, matrix, operation)
         render3DCSGInvert(treeB);
         polygons = [...flip(clip(treeB, flip(nearA))), ...flip(clip(treeA, flip(clip(treeA, nearB))))];
     }
-    return render3DCSGMesh(polygons);
+    return result(polygons);
 }

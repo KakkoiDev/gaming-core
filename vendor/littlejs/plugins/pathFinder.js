@@ -16,7 +16,7 @@ const PATHFINDER_DIAGONAL_COST = Math.SQRT2;
 
 // Shared 1x1 size vector for per-tile debugRect calls. debugRect copies the
 // argument internally, so reusing one instance is safe.
-const PATHFINDER_TILE_VEC = vec2(1);
+const PATHFINDER_TILE_VEC = /* @__PURE__ */ vec2(1);
 
 ///////////////////////////////////////////////////////////////////////////////
 
@@ -168,7 +168,9 @@ class PathFinder
     }
 
     /** Default extra cost for stepping on a cell. Returns 0 (free) by default.
-     *  Override to add cost-weighted terrain (mud, swamp, etc).
+     *  Override to add cost-weighted terrain (mud, swamp, etc); returning nothing for a cell is a cost of 0, so
+     *  `if (mud) return 3;` is enough; a cell a path must not cross is blocked by isWalkable, and a cost of
+     *  Infinity blocks it too
      *  @param {number} x - Tile x
      *  @param {number} y - Tile y
      *  @return {number} */
@@ -177,13 +179,14 @@ class PathFinder
         return 0;
     }
 
-    /** Get the node at tile coords, or null if out of bounds
+    /** Get the node at tile coords, or null if out of bounds or not whole numbers
      *  @param {number} x
      *  @param {number} y
      *  @return {PathFinderNode|null} */
     getNode(x, y)
     {
-        if (x < 0 || y < 0 || x >= this.size.x || y >= this.size.y) return null;
+        if (!Number.isInteger(x) || !Number.isInteger(y) || x < 0 || y < 0 || x >= this.size.x || y >= this.size.y)
+            return null;
         return this.nodes[x + y * this.size.x];
     }
 
@@ -223,8 +226,11 @@ class PathFinder
         {
             const node = this.nodes[x + y * w];
             node.reset();
-            const walkable = !!this.isWalkable(x, y);
-            const cost = walkable ? max(0, this.getCost(x, y)) : 0;
+            const open = !!this.isWalkable(x, y), extra = open ? this.getCost(x, y) : 0;
+            ASSERT(extra === undefined || isNumber(extra), 'PathFinder getCost must return a number or nothing', extra);
+            // a cost of Infinity is a cell no path crosses, as one isWalkable refuses
+            const walkable = open && extra !== Infinity;
+            const cost = walkable ? max(0, +extra || 0) : 0; // nothing, or not a number, is free ground
             node.walkable = walkable;
             node.cost = cost;
             node.posWorld.set(x + 0.5 + ox, y + 0.5 + oy);
@@ -814,9 +820,13 @@ function pathFinderNearestNode(finder, worldPos, searchRange, test)
 {
     const center = finder.worldToTile(worldPos);
     const centerX = center.x, centerY = center.y;
+    // no ring past the one that reaches the grid's farthest cell holds any, so a range of Infinity is the whole grid
+    searchRange = min(searchRange, max(centerX, finder.size.x - 1 - centerX, centerY, finder.size.y - 1 - centerY));
 
+    // from outside the grid the rings before the first that reaches it hold nothing, so the search starts there
+    const first = max(0, -centerX, centerX - (finder.size.x - 1), -centerY, centerY - (finder.size.y - 1));
     let nearest = null, nearestDistSq = 0;
-    for (let offset = 0; offset <= searchRange; ++offset)
+    for (let offset = first; offset <= searchRange; ++offset)
     {
         // every cell of this ring is more than offset - .5 away along one axis
         const bound = max(0, offset - .5);

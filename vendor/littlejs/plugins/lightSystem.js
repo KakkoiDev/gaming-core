@@ -36,6 +36,9 @@
  *  @type {LightSystemPlugin}
  *  @memberof LightSystem */
 let lightSystem;
+// its hooks are added once; a game makes one light system, a debug build asserts on a second, which would take the
+// old one's place without giving back its textures
+let lightSystemPluginAdded = false;
 
 ///////////////////////////////////////////////////////////////////////////////
 
@@ -69,10 +72,14 @@ class LightSystemPlugin
         this.shadersFailed = false; // a shader did not build on this device, so the system draws nothing
         /** @property {Color} - Baseline color applied to unlit areas of the scene. Defaults to BLACK (pitch dark). Set to a small RGB for a faint ambient. The lightmap is cleared to this color each frame, then lights add on top, then the result multiplies the scene. */
         this.ambientColor = (ambientColor || BLACK).copy();
-        /** @property {Vector2} - Size of the lightmap texture, follows mainCanvasSize (css pixels, so it is not scaled by canvasPixelRatio) unless a size was passed */
+        /** @property {Vector2|undefined} - Size of the lightmap texture, follows mainCanvasSize (css pixels, so it is not scaled by canvasPixelRatio) unless a size was passed; undefined until the system starts when none was; a new size set later makes the lightmap again at it, and turns textureSizeAuto off so the canvas does not set it back
+         *  @type {Vector2|undefined} */
         this.textureSize = textureSize ? textureSize.copy() : undefined;
-        /** @property {boolean} - True when no size was passed, so the lightmap follows mainCanvasSize */
+        /** @property {boolean} - True when no size was passed, so the lightmap follows mainCanvasSize; a textureSize
+         *  set later turns it off, and setting it true again follows the canvas again */
         this.textureSizeAuto = !textureSize;
+        /** @type {Vector2} */
+        this.textureSizeAllocated = vec2(); // the size the lightmap was made at, it is made again when textureSize changes
 
         /** @property {WebGLTexture|undefined} - The lightmap texture
          *  @type {WebGLTexture|undefined} */
@@ -161,6 +168,25 @@ class LightSystemPlugin
         this.directionalPrograms = {}; // its programs and their vertex arrays, by name
         this.shadowMapSizeAllocated = 0;     // sizes the textures were made at, to remake them on a change
         this.shadowTextureSizeAllocated = 0;
+        /** @property {boolean} - Shade objects by their normalMap: each frame every object draws into a normal buffer,
+         *  its normal map turned with it or flat without one, and the lights shade by it with their height; off by
+         *  default and free when off; it about doubles the scene's draw work, and since every surface is shaded, lights
+         *  fall off faster than with it off; a textureSize given that is not the canvas's shape skews a turned
+         *  sprite's normals a little */
+        this.normalMaps = false;
+        this.normalMapsWarned = false; // a debug build has said a normalMap does nothing with normalMaps off
+        this.normalTileWarned = false; // and that a TileInfo normalMap is a tile of a sheet, read whole
+        this.normalMapsChecks = 0;     // renders with normalMaps off, a debug build looks for one every 60
+        /** @property {boolean} - True while the normal pass runs, read only, so a render() can skip parts */
+        this.normalPass = false;
+        /** @property {WebGLTexture|undefined} - The normal buffer, the lightmap's size, each pixel's normal facing the
+         *  screen as a color, made while normalMaps is on, read only
+         *  @type {WebGLTexture|undefined} */
+        this.normalTexture = undefined;
+        /** @type {Vector2|undefined} */
+        this.normalTextureSize = undefined; // the size it was made at, to make it again on a change
+        /** @type {Shader|undefined} */
+        this.normalShader = undefined; // turns a normal map's texel to face the screen, the color left out
 
         // a full texture quad, the vertex shader of the shadow and directional programs
         const quadVertex =
@@ -170,8 +196,9 @@ class LightSystemPlugin
             'out vec2 uv;'+
             'void main(){gl_Position=vec4(p+p-1.,1,1);uv=p;}';
         initLightSystem();
-        engineAddPlugin(undefined, lightSystemRender,
+        lightSystemPluginAdded || engineAddPlugin(undefined, lightSystemRender,
             lightSystemContextLost, lightSystemContextRestored);
+        lightSystemPluginAdded = true;
 
         function initLightSystem()
         {
@@ -198,6 +225,7 @@ class LightSystemPlugin
             glContext.texImage2D(glContext.TEXTURE_2D, 0, glContext.RGBA,
                 lightSystem.textureSize.x, lightSystem.textureSize.y, 0,
                 glContext.RGBA, glContext.UNSIGNED_BYTE, null);
+            lightSystem.textureSizeAllocated = lightSystem.textureSize.copy();
             glContext.texParameteri(glContext.TEXTURE_2D, glContext.TEXTURE_MAG_FILTER, glContext.LINEAR);
             glContext.texParameteri(glContext.TEXTURE_2D, glContext.TEXTURE_MIN_FILTER, glContext.LINEAR);
             glContext.texParameteri(glContext.TEXTURE_2D, glContext.TEXTURE_WRAP_S, glContext.CLAMP_TO_EDGE);
@@ -233,6 +261,10 @@ class LightSystemPlugin
                 'uniform sampler2D gelTexture;'+
                 'uniform vec4 gelRect;'+   // the gel's tile in its texture, corner and size
                 'uniform bool useGel;'+
+                'uniform bool useNormals;'+
+                'uniform sampler2D normalTexture;'+ // each pixel's normal facing the screen, the lightmap's size
+                'uniform float height;'+   // how far the light is above the scene
+                'uniform vec2 screenTurn;'+ // cos and sin of the turn from the world to the screen
                 'in vec2 vWorldPos;'+
                 'in vec2 vUV;'+
                 'out vec4 c;'+
@@ -249,6 +281,11 @@ class LightSystemPlugin
                 'if(useGel){'+
                 'vec2 g=clamp(vec2(dot(d,vec2(forward.y,-forward.x)),dot(d,forward))/(radius*2.)+.5,0.,1.);'+
                 'c.rgb*=texture(gelTexture,gelRect.xy+vec2(g.x,1.-g.y)*gelRect.zw).rgb;}'+
+                // the normal map: how much the surface faces the light, standing its height above the scene
+                'if(useNormals){'+
+                'vec3 n=normalize(texelFetch(normalTexture,ivec2(gl_FragCoord.xy),0).rgb*2.-1.);'+
+                'vec2 s=-d;s=vec2(s.x*screenTurn.x-s.y*screenTurn.y,s.x*screenTurn.y+s.y*screenTurn.x);'+
+                'c.rgb*=max(dot(n,normalize(vec3(s,height))),0.);}'+
                 '}'
             );
             if (lightSystemShadersFailed(lightSystem.lightShader)) return;
@@ -256,6 +293,22 @@ class LightSystemPlugin
             glContext.useProgram(lightSystem.lightShader);
             glContext.uniform1i(glUniformLocation(lightSystem.lightShader, 'shadowTexture'), 1);
             glContext.uniform1i(glUniformLocation(lightSystem.lightShader, 'gelTexture'), 2);
+            glContext.uniform1i(glUniformLocation(lightSystem.lightShader, 'normalTexture'), 3);
+
+            // the normal pass's shader: a normal map's texel turned to face the screen, the way the texture runs on
+            // screen worked out from how its uv changes from pixel to pixel, so a turned, mirrored or scaled sprite and
+            // a turned camera need nothing more; kept through a lost context, the engine builds its program again
+            lightSystem.normalShader ||= new Shader(
+                'void mainImage(out vec4 c,vec2 uv){'+
+                'vec4 n=texture(iChannel0,uv);'+
+                'if(premultipliedTexture&&n.a>0.)n.rgb/=n.a;'+ // a smooth image is uploaded premultiplied
+                'vec3 m=n.rgb*2.-1.;'+                         // right, up the image, out of it
+                'vec2 du=dFdx(uv),dv=dFdy(uv);'+               // how the uv changes a pixel along x and along y
+                'float det=du.x*dv.y-dv.x*du.y;'+              // its inverse says where +u and +v run on screen
+                'vec2 right=vec2(dv.y,-du.y)/det,down=vec2(-dv.x,du.x)/det;'+ // v runs down the image
+                'vec3 s=abs(det)>0.?vec3(m.x*normalize(right)-m.y*normalize(down),m.z):vec3(0,0,1);'+
+                'c=vec4(normalize(s)*.5+.5,n.a);}');
+            lightSystem.normalShader.noTint = true;
 
             // composite shader: fullscreen quad, samples the lightmap
             lightSystem.compositeShader = glCreateProgram(
@@ -319,15 +372,19 @@ class LightSystemPlugin
         {
             const gl = glContext, ls = lightSystem;
             ls.shadowMap = createTexture(ls.shadowMapSize);
-            ls.shadowTextureA = createTexture(ls.shadowTextureSize);
-            ls.shadowTextureB = createTexture(ls.shadowTextureSize);
             ls.shadowMapSizeAllocated = ls.shadowMapSize;
-            ls.shadowTextureSizeAllocated = ls.shadowTextureSize;
+            if (ls.shadows)
+            {
+                // the point lights' own shadow textures, a sun alone needs only the map
+                ls.shadowTextureA = createTexture(ls.shadowTextureSize);
+                ls.shadowTextureB = createTexture(ls.shadowTextureSize);
+                ls.shadowTextureSizeAllocated = ls.shadowTextureSize;
+            }
             // put back the texture the engine tracks
             if (glActiveTexture)
                 gl.bindTexture(gl.TEXTURE_2D, glActiveTexture);
-            if (ls.shadowCopyShader)
-                return; // the programs are kept while the textures are made again
+            if (ls.shadowCopyShader || !ls.shadows)
+                return; // the programs are kept while the textures are made again, and made only for point lights
 
             // copy: the shadow map around the light into the light's texture, light at the center
             ls.shadowCopyShader = glCreateProgram(quadVertex,
@@ -406,7 +463,7 @@ class LightSystemPlugin
             // make the resources the first time, and again when a size changed
             ls.clampTextureSizes();
             if (!ls.shadowMap || ls.shadowMapSize !== ls.shadowMapSizeAllocated
-                || ls.shadowTextureSize !== ls.shadowTextureSizeAllocated)
+                || ls.shadows && (!ls.shadowTextureA || ls.shadowTextureSize !== ls.shadowTextureSizeAllocated))
             {
                 ls.shadowMap && freeShadowTextures();
                 initShadows();
@@ -439,6 +496,9 @@ class LightSystemPlugin
             cameraAngle = 0;
             canvasClearColor = WHITE;
             glSkipScreenSpace = true; // the map's camera would put them anywhere
+            // an additive draw adds nothing to a map of black casters, as a glow or a fire's particles, so its batch
+            // is dropped rather than drawn; a draw that keeps its color, setShadowTransparent, adds as it always has
+            glSkipAdditive = true;
             ls.shadowPass = true;
             try
             {
@@ -452,6 +512,7 @@ class LightSystemPlugin
                     {
                         if (o.destroyed || !casts(o)) continue;
                         glColorMask = 0xff000000;
+                        glSkipAdditive || (glFlush(), glSkipAdditive = true); // after a transparent one left it off
                         setShader(o.shader); // its own Shader as in the main pass, so a snippet that cuts holes casts the same shape
                         o.renderShadow();
                     }
@@ -467,7 +528,7 @@ class LightSystemPlugin
                     if (!ls.backgroundMap)
                     {
                         ls.backgroundMap = createTexture(size);
-                        glActiveTexture && glContext.bindTexture(glContext.TEXTURE_2D, glActiveTexture);
+                        glContext.bindTexture(glContext.TEXTURE_2D, glActiveTexture);
                     }
                     drawMap(ls.backgroundMap, (o)=> o.castBackgroundShadow);
                 }
@@ -477,7 +538,7 @@ class LightSystemPlugin
                 // hand everything back even when a render threw, or every frame after it draws black with no text
                 ls.shadowPass = false;
                 glColorMask = -1;
-                glSkipScreenSpace = false;
+                glSkipScreenSpace = glSkipAdditive = false;
                 glSetRenderTarget();
                 [drawContext, mainCanvasSize, cameraPos, cameraScale, cameraAngle, canvasClearColor, glCustomShader] = saved;
             }
@@ -490,7 +551,7 @@ class LightSystemPlugin
             ls.directionalTextureA = createTexture(size);
             ls.directionalTextureB = createTexture(size);
             ls.directionalTextureSizeAllocated = size;
-            glActiveTexture && gl.bindTexture(gl.TEXTURE_2D, glActiveTexture);
+            gl.bindTexture(gl.TEXTURE_2D, glActiveTexture);
         }
         function freeDirectionalTextures()
         {
@@ -550,7 +611,11 @@ class LightSystemPlugin
                 // small the map or turned the camera
                 'in vec2 g;out vec2 uv;void main(){uv=g*3.-1.;gl_Position=m*vec4(origin+uv*worldSize,1,1);}',
                 header + 'uniform sampler2D s;uniform vec4 color;'+
-                'void main(){c=vec4(texture(s,uv).rgb*color.rgb*color.a,1);}');
+                // with normal maps, how much each pixel faces the sun, toLight its direction facing the screen
+                'uniform bool useNormals;uniform sampler2D normalTexture;uniform vec3 toLight;'+
+                'void main(){c=vec4(texture(s,uv).rgb*color.rgb*color.a,1);'+
+                'if(useNormals)c.rgb*=max(dot(normalize(texelFetch(normalTexture,ivec2(gl_FragCoord.xy),0).rgb*2.-1.),'+
+                'toLight),0.);}');
 
             if (lightSystemShadersFailed(p.seed, p.shadow, p.leak, p.combine, p.add)) return;
             p.seedVAO = createQuadVAO(p.seed, 'p');
@@ -570,6 +635,7 @@ class LightSystemPlugin
             units(p.leak, ['s']);
             units(p.combine, ['s', 't', 'f']);
             units(p.add, ['s']);
+            gl.uniform1i(glUniformLocation(p.add, 'normalTexture'), 3); // the normal buffer, bound for the light pass
         }
         // let go of the textures a directional light made, its work textures and the background map; its programs
         // stay, small, so a sun made again, as a day and night or a level with its own does, compiles nothing
@@ -687,9 +753,90 @@ class LightSystemPlugin
             // hand the engine its state back: unit 0 active with its texture, no framebuffer
             bind(1, null); bind(2, null); bind(3, null);
             gl.activeTexture(gl.TEXTURE0);
-            glActiveTexture && gl.bindTexture(gl.TEXTURE_2D, glActiveTexture);
+            gl.bindTexture(gl.TEXTURE_2D, glActiveTexture);
             gl.bindFramebuffer(gl.FRAMEBUFFER, null);
             gl.enable(gl.BLEND);
+        }
+        // draw every object into the normal buffer, in the order they draw: one with a normal map loaded draws it in
+        // place of its textures through the normal shader, the rest flat, facing the screen, at their own alpha, so
+        // what is in front hides what is behind; additive draws add light and hide nothing, so they are left out
+        function lightSystemNormalPass()
+        {
+            const gl = glContext, ls = lightSystem, size = ls.textureSize;
+            if (!ls.normalTexture || ls.normalTextureSize.x !== size.x || ls.normalTextureSize.y !== size.y)
+            {
+                gl.deleteTexture(ls.normalTexture);
+                ls.normalTexture = gl.createTexture();
+                gl.bindTexture(gl.TEXTURE_2D, ls.normalTexture);
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, size.x, size.y, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+                // unbound when there is no active texture, or a draw with none reads what it draws into
+                gl.bindTexture(gl.TEXTURE_2D, glActiveTexture);
+                ls.normalTextureSize = size.copy();
+            }
+
+            // bound as the lightmap is, at its size with no flip, so the lights read it pixel for pixel
+            gl.bindFramebuffer(gl.FRAMEBUFFER, glFramebuffer);
+            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, ls.normalTexture, 0);
+            gl.viewport(0, 0, size.x, size.y);
+            gl.clearColor(.5, .5, 1, 1); // flat
+            gl.clear(gl.COLOR_BUFFER_BIT);
+            glSetInstancedMode(true);
+
+            const saved = [drawContext, glCustomShader, glAdditive];
+            drawContext = ls.shadowContext; // Canvas2D draws go to the 1x1 canvas, as in the shadow pass
+            glSkipScreenSpace = true;
+            glSkipAdditive = true;
+            glRenderTargetBase = [ls.normalTexture, size];
+            ls.normalPass = true;
+            try
+            {
+                for (const o of engineObjects)
+                {
+                    if (o.destroyed) continue;
+                    // not there until its image has loaded, flat till then; a TileInfo is its texture's
+                    const map = o.normalMap, texture = (map instanceof TileInfo ? map.textureInfo : map)?.glTexture;
+                    // a debug build says once of a tile of a sheet, its own art's or one beside it, read whole: by
+                    // its size, as a tile's padding moves its place, once its texture has loaded, and for 2D objects
+                    const sheet = map instanceof TileInfo && map.textureInfo?.size.x ? map.textureInfo : undefined;
+                    if (debug && sheet && !ls.normalTileWarned && !('pos3D' in o) &&
+                        (map.size.x !== sheet.size.x || map.size.y !== sheet.size.y ||
+                        o.tileInfo?.textureInfo === sheet))
+                    {
+                        ls.normalTileWarned = true;
+                        console.warn('LightSystemPlugin: a normalMap given as a TileInfo is read as its whole ' +
+                            'texture, at the place of the tile drawn, so give it a texture of its own laid out like ' +
+                            'the sheet, not a tile of a sheet');
+                    }
+                    glColorMask = 0xff000000;                // only the draw's own alpha
+                    glColorAdditive = 0xff8080;              // the flat normal, red in the low byte, for what has no texture
+                    glTextureOverride = texture;
+                    setShader(texture ? ls.normalShader : o.shader); // its own Shader as in the shadow pass, so its holes show what is behind
+                    glAdditive && setAdditiveBlendMode(false);
+                    o.renderNormal();
+                }
+                glFlush();
+            }
+            finally
+            {
+                // hand everything back even when a render threw, what it queued is let go of
+                glBatchCount = 0;
+                ls.normalPass = false;
+                glTextureOverride = undefined;
+                glSkipAdditive = glSkipScreenSpace = false;
+                glColorMask = -1;
+                glColorAdditive = 0;
+                glRenderTargetBase = undefined;
+                [drawContext] = saved;
+                setShader(saved[1]);
+                setAdditiveBlendMode(saved[2]);
+                gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+                gl.viewport(0, 0, glCanvas.width, glCanvas.height);
+                gl.bindTexture(gl.TEXTURE_2D, glActiveTexture);
+            }
         }
         function lightSystemRender()
         {
@@ -726,13 +873,21 @@ class LightSystemPlugin
             }
             if (lightSystem.shadersFailed) return;
 
-            // an automatic size follows the canvas, so reallocate the lightmap when
-            // the canvas changed size, after the flush so the batch keeps its texture
-            const size = lightSystem.textureSize;
-            const wantX = glClampTextureSize(mainCanvasSize.x), wantY = glClampTextureSize(mainCanvasSize.y);
-            if (lightSystem.textureSizeAuto && (size.x !== wantX || size.y !== wantY))
+            // an automatic size follows the canvas, and a size given may be set again, so reallocate the lightmap
+            // when the size it should be is not the one it was made at, after the flush so the batch keeps its texture
+            const size = lightSystem.textureSize, made = lightSystem.textureSizeAllocated;
+            // while automatic the size is always the one made, so one that differs the game set: it is the game's
+            // now, as textureSizeAuto false, where the lights drew into a corner of a texture of the canvas's size
+            if (lightSystem.textureSizeAuto && size && made.x && (size.x !== made.x || size.y !== made.y))
+                lightSystem.textureSizeAuto = false;
+            const auto = lightSystem.textureSizeAuto;
+            const wantX = glClampTextureSize(auto ? mainCanvasSize.x : size.x); // to what the device makes
+            const wantY = glClampTextureSize(auto ? mainCanvasSize.y : size.y);
+            if (made.x !== wantX || made.y !== wantY)
             {
+                // a size given past what the device makes is clamped too, as the viewport and the normals read it
                 lightSystem.textureSize = vec2(wantX, wantY);
+                lightSystem.textureSizeAllocated = vec2(wantX, wantY);
                 glContext.bindTexture(glContext.TEXTURE_2D, lightSystem.texture);
                 glContext.texImage2D(glContext.TEXTURE_2D, 0, glContext.RGBA,
                     wantX, wantY, 0,
@@ -740,6 +895,26 @@ class LightSystemPlugin
                 // put back the texture the engine tracks, a draw in renderLight must not sample the lightmap
                 if (glActiveTexture)
                     glContext.bindTexture(glContext.TEXTURE_2D, glActiveTexture);
+            }
+
+            // 1d. the normal pass, at the lightmap's size, when normal maps are on; its buffer goes when they are off
+            if (lightSystem.normalMaps)
+                lightSystemNormalPass();
+            else
+            {
+                if (lightSystem.normalTexture)
+                {
+                    glContext.deleteTexture(lightSystem.normalTexture);
+                    lightSystem.normalTexture = undefined;
+                }
+                // a normal map that does nothing says why, once, in a debug build, looked for once a second, not
+                // every frame; a 3D object's normalMap is its material's, which this does not draw
+                if (debug && !lightSystem.normalMapsWarned && !(lightSystem.normalMapsChecks++ % 60) &&
+                    engineObjects.some((o)=> o.normalMap && !('pos3D' in o) && !o.destroyed))
+                {
+                    console.warn('LightSystemPlugin: an object has a normalMap, turn on lightSystem.normalMaps to see it');
+                    lightSystem.normalMapsWarned = true;
+                }
             }
 
             // 2. bind lightmap as render target, clear to ambientColor
@@ -750,6 +925,11 @@ class LightSystemPlugin
             glContext.viewport(0, 0, lightSystem.textureSize.x, lightSystem.textureSize.y);
             glContext.clearColor(ac.r, ac.g, ac.b, ac.a);
             glContext.clear(glContext.COLOR_BUFFER_BIT);
+
+            // the normal buffer on unit 3 while the lights draw, the engine's tracked texture stays on unit 0
+            glContext.activeTexture(glContext.TEXTURE3);
+            glContext.bindTexture(glContext.TEXTURE_2D, lightSystem.normalTexture || null);
+            glContext.activeTexture(glContext.TEXTURE0);
 
             // 3. walk engineObjects calling renderLight() — additive blend
             //    (lightmap accumulates raw additive color contributions)
@@ -791,6 +971,10 @@ class LightSystemPlugin
                     gl.uniform2f(glUniformLocation(as, 'origin'), lightSystem.shadowMapOrigin.x, lightSystem.shadowMapOrigin.y);
                     gl.uniform1f(glUniformLocation(as, 'worldSize'), lightSystem.shadowMapWorldSize);
                     gl.uniform4f(glUniformLocation(as, 'color'), c.r, c.g, c.b, c.a);
+                    // toward the sun, turned to face the screen as the normals do, its height above for each unit across
+                    const d = sun.sunDirection.normalize().rotate(-cameraAngle), k = 1 / hypot(1, sun.height);
+                    gl.uniform1i(glUniformLocation(as, 'useNormals'), lightSystem.normalTexture ? 1 : 0);
+                    gl.uniform3f(glUniformLocation(as, 'toLight'), d.x*k, d.y*k, sun.height*k);
                     gl.activeTexture(gl.TEXTURE1);
                     gl.bindTexture(gl.TEXTURE_2D, lightSystem.directionalTexture);
                     gl.activeTexture(gl.TEXTURE0);
@@ -836,7 +1020,7 @@ class LightSystemPlugin
                 try { glFlush(); } catch (e) {}
                 glContext.bindFramebuffer(glContext.FRAMEBUFFER, null);
                 glContext.viewport(0, 0, glCanvas.width, glCanvas.height);
-                glActiveTexture && glContext.bindTexture(glContext.TEXTURE_2D, glActiveTexture);
+                glContext.bindTexture(glContext.TEXTURE_2D, glActiveTexture);
                 glSetInstancedMode(true);
                 setAdditiveBlendMode(prevAdditive);
                 throw error;
@@ -844,6 +1028,9 @@ class LightSystemPlugin
             finally
             {
                 glRenderTargetBase = undefined;
+                glContext.activeTexture(glContext.TEXTURE3);
+                glContext.bindTexture(glContext.TEXTURE_2D, null);
+                glContext.activeTexture(glContext.TEXTURE0);
             }
 
             // 4. drain any sprite-batched draws (e.g. drawTile inside a
@@ -865,7 +1052,7 @@ class LightSystemPlugin
             const cs = lightSystem.compositeShader;
             glContext.uniform1i(glUniformLocation(cs, 's'), 0);
             glContext.uniform3f(glUniformLocation(cs, 'iResolution'),
-                mainCanvas.width, mainCanvas.height, 1);
+                glCanvas.width, glCanvas.height, 1); // the buffer's size, smaller when the browser clamped it
             glContext.blendFunc(glContext.DST_COLOR, glContext.ZERO);
             glContext.drawArrays(glContext.TRIANGLE_STRIP, 0, 4);
 
@@ -891,6 +1078,7 @@ class LightSystemPlugin
             lightSystem.compositeShader = undefined;
             lightSystem.lightVAO = undefined;
             lightSystem.compositeVAO = undefined;
+            lightSystem.normalTexture = undefined;
             clearShadows();
             clearDirectional();
             LOG('LightSystemPlugin: WebGL context lost');
@@ -903,8 +1091,9 @@ class LightSystemPlugin
         }
     }
 
-    /** Bring the sizes of the textures it makes down to what the device can make: shadowMapSize, shadowTextureSize
-     *  and a textureSize given by hand; called before they are made, so a size too big falls back instead of failing */
+    /** Bring the sizes of the textures it makes down to what the device can make: shadowMapSize, shadowTextureSize,
+     *  directionalTextureSize and textureSize; called before they are made, so a size too big falls back instead of
+     *  failing */
     clampTextureSizes()
     {
         this.shadowMapSize = glClampTextureSize(this.shadowMapSize);
@@ -961,6 +1150,11 @@ class LightSystemPlugin
         glContext.uniform2f(glUniformLocation(ls, 'cone'), coneFactor, coneEdge);
         const gel = lightSystemGel(light);
         glContext.uniform1i(glUniformLocation(ls, 'useGel'), gel ? 1 : 0);
+
+        // the normal map, its buffer on unit 3 for the pass, read facing the screen, so the light turns with the camera
+        glContext.uniform1i(glUniformLocation(ls, 'useNormals'), this.normalTexture ? 1 : 0);
+        glContext.uniform1f(glUniformLocation(ls, 'height'), max(light.height, 1e-4)); // the pixel under it has a direction
+        glContext.uniform2f(glUniformLocation(ls, 'screenTurn'), cos(cameraAngle), sin(cameraAngle));
         glContext.activeTexture(glContext.TEXTURE2);
         glContext.bindTexture(glContext.TEXTURE_2D, gel ? gel.texture : null);
         glContext.activeTexture(glContext.TEXTURE0);
@@ -1036,8 +1230,14 @@ class LightSystemPlugin
     setShadowTransparent(transparent=true)
     {
         // the mask applies as each draw is queued, so nothing needs flushing
-        if (this.shadowPass)
-            glColorMask = transparent ? -1 : 0xff000000;
+        if (!this.shadowPass) return;
+        glColorMask = transparent ? -1 : 0xff000000;
+        // additive draws are dropped from a map of black casters, and kept while a draw keeps its color
+        if (glSkipAdditive === transparent)
+        {
+            glFlush();
+            glSkipAdditive = !transparent;
+        }
     }
 }
 
@@ -1131,6 +1331,16 @@ class Light extends EngineObject
          *  a TileInfo's own tile, or a whole TextureInfo; shadows still fall through it
          *  @type {TileInfo|TextureInfo|undefined} */
         this.gel = undefined;
+        /** @property {number} - With lightSystem.normalMaps on, how far the light is above the scene in world units,
+         *  how steeply it falls on normal mapped surfaces; it changes nothing else */
+        this.height = 1;
+    }
+
+    /** Check its settings, called automatically each frame */
+    update()
+    {
+        super.update();
+        ASSERT(isNumber(this.height) && this.height >= 0, 'Light: height is 0 or more', this.height);
     }
 
     /** Lights are invisible in the main render pass — they only contribute
@@ -1198,6 +1408,10 @@ class DirectionalLight extends EngineObject
         this.shadowLength = 20;
         /** @property {number} - World units the light gets into a background area from its edges facing it */
         this.backgroundDepth = 3;
+        /** @property {number} - With lightSystem.normalMaps on, how far the sun rises for each unit across, how
+         *  steeply it falls on normal mapped surfaces: 1 is 45 degrees, 0 flat along the ground, larger nearly
+         *  straight down; it changes nothing else */
+        this.height = 1;
         // castShadow is EngineObject's, true: foreground casters throw long shadows; it draws nothing, so never casts
         // in a release build, with no assert, a second takes over and the first goes, not left alive doing nothing
         lightSystem?.directionalLight?.destroy();
@@ -1212,6 +1426,7 @@ class DirectionalLight extends EngineObject
         ASSERT(this.shadowLength >= 0 && this.backgroundDepth >= 0,
             'DirectionalLight: shadowLength and backgroundDepth are world units, 0 or more', this.shadowLength,
             this.backgroundDepth);
+        ASSERT(isNumber(this.height) && this.height >= 0, 'DirectionalLight: height is 0 or more', this.height);
     }
 
     /** A directional light draws nothing of its own, it is added into the lightmap by the plugin */

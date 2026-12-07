@@ -30,14 +30,32 @@ function render3DForEachStripVertex(points, normals, uvs, colors, callback)
     }
 }
 
-// write one vertex into a packed buffer at float index j
-function render3DWriteVertex(floats, ints, j, x, y, z, n, u, v, rgba)
+/** Write one vertex in the GPU layout, RENDER3D_VERTEX_FLOATS floats, for vertex data given to mesh.setVertexData:
+ *  its place, its normal, its uv and its color as RGBA bytes, in numbers so a loop over many makes no objects
+ *  @param {Float32Array} floats - The vertex data
+ *  @param {Uint32Array} ints - A view of the same buffer, for the color
+ *  @param {number} j - The vertex's first float, its number times RENDER3D_VERTEX_FLOATS
+ *  @param {number} x
+ *  @param {number} y
+ *  @param {number} z
+ *  @param {number} nx - The normal, unit length
+ *  @param {number} ny
+ *  @param {number} nz
+ *  @param {number} u - Across the tile, 0 to 1
+ *  @param {number} v - Down the tile, 0 to 1
+ *  @param {number} rgba - The color as color.rgbaInt() gives it
+ *  @memberof Render3D */
+function meshWriteVertex(floats, ints, j, x, y, z, nx, ny, nz, u, v, rgba)
 {
-    floats[j]   = x;   floats[j+1] = y;   floats[j+2] = z;
-    floats[j+3] = n.x; floats[j+4] = n.y; floats[j+5] = n.z;
-    floats[j+6] = u;   floats[j+7] = v;
+    floats[j]   = x;  floats[j+1] = y;  floats[j+2] = z;
+    floats[j+3] = nx; floats[j+4] = ny; floats[j+5] = nz;
+    floats[j+6] = u;  floats[j+7] = v;
     ints[j+8] = rgba;
 }
+
+// write one vertex into a packed buffer at float index j, its normal a vector
+function render3DWriteVertex(floats, ints, j, x, y, z, n, u, v, rgba)
+{ meshWriteVertex(floats, ints, j, x, y, z, n.x, n.y, n.z, u, v, rgba); }
 
 // turn every triangle of an index list the other way round, in place: the authoring form reads counter clockwise
 // from the front and the pass draws clockwise, as a strip's triangles come out after its leading repeat
@@ -123,12 +141,35 @@ function render3DFlipWinding(mesh)
 // frees the GPU buffer of a mesh that is garbage collected without dispose, some time after it goes; it holds the
 // buffer and its context, never the mesh, or the mesh could not be collected, and dispose unregisters the mesh
 const render3DMeshBuffers = typeof FinalizationRegistry == 'undefined' ? undefined :
-    new FinalizationRegistry(({buffer, indexBuffer, generation})=>
+    /* @__PURE__ */ new FinalizationRegistry(({buffer, indexBuffer, generation})=>
     {
         if (generation !== render3D?.contextGeneration || !glContext) return;
         glContext.deleteBuffer(buffer);
         glContext.deleteBuffer(indexBuffer);
     });
+
+// what a mesh given its vertex data with setVertexData says when asked to read or edit its points
+const RENDER3D_VERTEX_DATA_MESH = 'a mesh given its vertex data has no points for ';
+
+// make a mesh's GPU buffers from its packed vertices and its index list, already in the order the pass draws, and
+// keep what a draw, a lost context and the collection of the mesh need
+function render3DMeshSetBuffers(mesh, data, indices, wide)
+{
+    const gl = glContext;
+    mesh.buffer = gl.createBuffer();
+    mesh.indexBuffer = gl.createBuffer();
+    mesh.bufferCount = indices.length;
+    mesh.indexType = wide ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT;
+    mesh.dirty = mesh.vertexDataPacked = false;
+    gl.bindBuffer(gl.ARRAY_BUFFER, mesh.buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, data, mesh.dynamicDraw && !mesh.vertexData ? gl.DYNAMIC_DRAW : gl.STATIC_DRAW);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, mesh.indexBuffer);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
+    mesh.contextGeneration = render3D.contextGeneration;
+    const buffers = {buffer: mesh.buffer, indexBuffer: mesh.indexBuffer, generation: mesh.contextGeneration};
+    render3DMeshBuffers?.register(mesh, buffers, mesh);
+    gl.bindBuffer(gl.ARRAY_BUFFER, glArrayBuffer); // the engine's 2D batch writes through this binding
+}
 
 // the points at one place, to a hundred thousandth, which smooth normals are summed by: each point's group, numbered
 // from 0, found by a number made from its place and checked against the place, so no text is made for a point
@@ -161,7 +202,9 @@ function render3DSmoothNormalSums(points, indices)
 {
     const strip = !indices, triangles = strip ? max(points.length - 2, 0) : indices.length / 3 | 0;
     const {groups, count} = render3DPlaceGroups(points);
-    const sums = new Float64Array(count * 3), touched = new Uint8Array(count);
+    // the weights, each place's corner angles added, say when its sum is a cancel: faces back to back leave a few
+    // parts in 1e17 of them, which made unit length would point anywhere
+    const sums = new Float64Array(count * 3), touched = new Uint8Array(count), weights = new Float64Array(count);
     let nx = 0, ny = 0, nz = 0;
     const addCorner = (a, b, c, group)=>
     {
@@ -171,6 +214,7 @@ function render3DSmoothNormalSums(points, indices)
         const angle = Math.acos(clamp(dot / (lengths || 1), -1, 1)), s = group * 3;
         sums[s] += nx * angle, sums[s+1] += ny * angle, sums[s+2] += nz * angle;
         touched[group] = 1;
+        weights[group] += angle;
     };
     for (let t = 0; t < triangles; ++t)
     {
@@ -186,7 +230,13 @@ function render3DSmoothNormalSums(points, indices)
         addCorner(b, c, a, groups[i1]);
         addCorner(c, a, b, groups[i2]);
     }
-    return {groups, sums, touched};
+    // touched and not a cancel: a normal to make unit length
+    const kept = (group)=>
+    {
+        const s = group * 3;
+        return !!touched[group] && (sums[s]**2 + sums[s+1]**2 + sums[s+2]**2)**.5 > weights[group] * 1e-9;
+    };
+    return {groups, sums, touched, kept};
 }
 
 /**
@@ -271,11 +321,64 @@ class Mesh
          *  @type {{min: Vector3, max: Vector3}|undefined} */
         this.bounds = undefined;
         this.contextGeneration = 0; // the context the buffer belongs to, see render3D.contextGeneration
+        /** @property {Float32Array|undefined} - The vertices in the GPU layout, given to setVertexData, read only;
+         *  a mesh given them has no points
+         *  @type {Float32Array|undefined} */
+        this.vertexData = undefined;
+        /** @property {Uint32Array|Uint16Array|undefined} - The triangles given to setVertexData, read only
+         *  @type {Uint32Array|Uint16Array|undefined} */
+        this.vertexIndices = undefined;
+        this.vertexDataCount = 0; // the vertices of vertexData in use
     }
 
     /** Number of vertices in the mesh
      *  @return {number} */
-    get vertexCount() { return this.points.length; }
+    get vertexCount() { return this.vertexData ? this.vertexDataCount : this.points.length; }
+
+    /** Make the mesh from vertices already in the GPU layout, for a big mesh a game generates, like terrain: they go
+     *  to the GPU as they are, with no points made and packed again
+     *  - Each vertex is RENDER3D_VERTEX_FLOATS floats, written by meshWriteVertex: its place, its normal, its uv and
+     *    its color as RGBA bytes through a Uint32Array view of the same buffer
+     *  - The triangles are listed counter clockwise seen from the front, as addTriangles takes them
+     *  - The arrays are kept, not copied, and never changed, so a lost context uploads them again; call this again
+     *    after changing them
+     *  - The mesh's points, normals, uvs, colors and indices are emptied, and what edits or reads those, like
+     *    transform, combine and computeNormals, does not take a mesh made this way; it draws, casts shadows, is
+     *    instanced and is picked like any other
+     *  @param {Float32Array} vertexData - At least vertexCount * RENDER3D_VERTEX_FLOATS floats
+     *  @param {Uint32Array|Uint16Array} indices - Three vertex numbers per triangle
+     *  @param {number} [vertexCount] - The vertices in use, all the data holds by default
+     *  @return {Mesh} */
+    setVertexData(vertexData, indices, vertexCount=vertexData.length / RENDER3D_VERTEX_FLOATS | 0)
+    {
+        ASSERT(vertexData instanceof Float32Array, 'setVertexData takes its vertices as a Float32Array');
+        ASSERT(indices instanceof Uint32Array || indices instanceof Uint16Array,
+            'setVertexData takes its triangles as a Uint32Array or Uint16Array');
+        ASSERT(indices.length % 3 === 0, 'setVertexData takes three indices per triangle', indices.length);
+        ASSERT(vertexCount >= 0 && vertexCount % 1 === 0 && vertexCount * RENDER3D_VERTEX_FLOATS <= vertexData.length,
+            'setVertexData: vertexCount must be whole and fit in the data', vertexCount);
+        ASSERT(indices.every(i=> i < vertexCount), 'setVertexData: an index points past the vertices');
+        ASSERT(!this.dynamicDraw, 'a dynamicDraw mesh is made of points, setVertexData uploads once');
+        this.points = [], this.normals = [], this.uvs = [], this.colors = [];
+        this.indices = this.vertexKeys = this.vertexLayout = undefined;
+        this.vertexData = vertexData;
+        this.vertexIndices = indices;
+        this.vertexDataCount = vertexCount;
+
+        // the radius and box measured once here, from the places in the data
+        let r = 0, x0 = Infinity, y0 = Infinity, z0 = Infinity, x1 = -Infinity, y1 = -Infinity, z1 = -Infinity;
+        for (let j = 0; j < vertexCount * RENDER3D_VERTEX_FLOATS; j += RENDER3D_VERTEX_FLOATS)
+        {
+            const x = vertexData[j], y = vertexData[j+1], z = vertexData[j+2];
+            r = max(r, x*x + y*y + z*z);
+            x0 = min(x0, x), y0 = min(y0, y), z0 = min(z0, z);
+            x1 = max(x1, x), y1 = max(y1, y), z1 = max(z1, z);
+        }
+        this.radius = r ** .5;
+        this.bounds = vertexCount ? {min: vec3(x0, y0, z0), max: vec3(x1, y1, z1)} : {min: vec3(), max: vec3()};
+        this.dirty = true;
+        return this;
+    }
 
     /** Add a triangle strip, joined to the previous one by invisible flat triangles so one mesh holds many strips
      *  - Strip order: the first three points make a triangle, then each point makes another with the two before it
@@ -288,6 +391,7 @@ class Mesh
      *  @return {Mesh} */
     addStrip(points, normals, uvs, colors)
     {
+        ASSERT(!this.vertexData, RENDER3D_VERTEX_DATA_MESH + 'addStrip');
         if (this.indices)
         {
             // an indexed mesh takes the strip as the triangles it makes
@@ -317,6 +421,7 @@ class Mesh
      *  @return {Mesh} */
     addTriangles(points, indices, normals, uvs, colors)
     {
+        ASSERT(!this.vertexData, RENDER3D_VERTEX_DATA_MESH + 'addTriangles');
         ASSERT(isArray(points) && isArray(indices) && indices.length % 3 === 0,
             'addTriangles takes points and three indices per triangle');
         ASSERT(indices.every(i=> i >= 0 && i < points.length && i % 1 === 0), 'an index points past the vertices given');
@@ -374,6 +479,8 @@ class Mesh
      *  @return {Mesh} */
     combine(mesh, matrix=RENDER3D_IDENTITY, color=WHITE)
     {
+        ASSERT(!this.vertexData, RENDER3D_VERTEX_DATA_MESH + 'combine');
+        ASSERT(!mesh.vertexData, RENDER3D_VERTEX_DATA_MESH + 'combine, mirror, spin or CSG');
         matrix = render3DMatrix(matrix); // most parts only need moving into place
         const normalMatrix = render3DNormalMatrix(matrix), mirrors = render3DMirrors(matrix);
         let part = mesh, order;
@@ -453,6 +560,10 @@ class Mesh
      *    hundred milliseconds, so build shapes this way at load time, not every frame; joining several cutters
      *    with union and cutting once is quicker than cutting with each in turn
      *  - Details closer than about 1e-4 are made one, so build a very small part larger and scale it after
+     *  - A known limit: a long chain of cuts, a few dozen on one mesh, can now and then leave a small hole in a face,
+     *    where an earlier cut's thin triangles mislead the next; the next CSG on it then asserts that it is not
+     *    closed. Joining the cutters with union and cutting once, or building the shape again from its parts,
+     *    keeps chains short
      *  @param {Mesh} mesh - Closed, as the builders make them apart from the open ones like buildGrid
      *  @param {Matrix4|Vector3} [matrix] - Places the other mesh, or just a position to move it to
      *  @return {Mesh}
@@ -471,6 +582,7 @@ class Mesh
      *  @return {Mesh} */
     scaleUVs(scale)
     {
+        ASSERT(!this.vertexData, RENDER3D_VERTEX_DATA_MESH + 'scaleUVs');
         const s = render3DSize2(scale);
         // new vectors, builders share uv objects between faces
         this.uvs = this.uvs.map(uv=> vec2(uv.x * s.x, uv.y * s.y));
@@ -483,6 +595,7 @@ class Mesh
      *  @return {Mesh} */
     transform(matrix)
     {
+        ASSERT(!this.vertexData, RENDER3D_VERTEX_DATA_MESH + 'transform, center or fit');
         matrix = render3DMatrix(matrix);
         const normalMatrix = render3DNormalMatrix(matrix);
         for (let i = 0; i < this.points.length; ++i)
@@ -500,6 +613,7 @@ class Mesh
      *  @return {Mesh} */
     flipNormals()
     {
+        ASSERT(!this.vertexData, RENDER3D_VERTEX_DATA_MESH + 'flipNormals');
         render3DFlipWinding(this);
         this.normals = this.normals.map(n=> n.scale(-1));
         this.dirty = true;
@@ -511,6 +625,7 @@ class Mesh
      *  @return {Mesh} */
     setColor(color)
     {
+        ASSERT(!this.vertexData, RENDER3D_VERTEX_DATA_MESH + 'setColor');
         // one per point, not one per color already there, so a mesh built by hand with no
         // colors gets them instead of quietly staying white
         this.colors = this.points.map(()=> color);
@@ -522,6 +637,8 @@ class Mesh
      *  @return {{min: Vector3, max: Vector3}} */
     getBounds()
     {
+        if (this.vertexData) // measured when it was given
+            return {min: this.bounds.min.copy(), max: this.bounds.max.copy()};
         if (!this.points.length)
             return {min: vec3(), max: vec3()};
         const lo = vec3(Infinity), hi = vec3(-Infinity);
@@ -552,10 +669,12 @@ class Mesh
         return this.transform(Matrix4.scaling(vec3(scale)));
     }
 
-    /** Measure the bounding sphere around the origin into radius, called by upload
+    /** Measure the bounding sphere around the origin into radius; upload measures it as it packs, and calls this
+     *  only with no WebGL
      *  @return {number} */
     computeRadius()
     {
+        if (this.vertexData) return this.radius; // measured when it was given
         let r = 0;
         for (const p of this.points)
             r = max(r, p.lengthSquared());
@@ -565,10 +684,13 @@ class Mesh
 
     /** Derive normals from the triangles, of the strip or of the index list
      *  @param {boolean} [smooth] - Round the lighting across faces instead of giving each face a hard edge; flat
-     *    normals on an indexed mesh give every corner its own vertex
+     *    normals on an indexed mesh give every corner its own vertex, and a strip that folds, where neighbors share
+     *    vertices that can hold only one normal, is made indexed first; smooth normals join points on a grid of
+     *    1e-5 world units, so a mesh much smaller than that is merged, made larger and scaled down by its object
      *  @return {Mesh} */
     computeNormals(smooth=false)
     {
+        ASSERT(!this.vertexData, RENDER3D_VERTEX_DATA_MESH + 'computeNormals');
         if (this.indices)
         {
             // the triangles are listed: smooth normals add up around each position, weighted by the corner angle
@@ -576,12 +698,12 @@ class Mesh
             // smooth again; flat ones need a vertex per corner, so the vertices are split up first
             if (smooth)
             {
-                const {groups, sums, touched} = render3DSmoothNormalSums(this.points, this.indices);
+                const {groups, sums, kept} = render3DSmoothNormalSums(this.points, this.indices);
                 this.normals = this.points.map((p, i)=>
                 {
                     const s = groups[i] * 3, x = sums[s], y = sums[s+1], z = sums[s+2];
-                    const lengthSquared = x**2 + y**2 + z**2, k = 1 / lengthSquared**.5;
-                    return touched[groups[i]] && lengthSquared ? vec3(x * k, y * k, z * k) : RENDER3D_DEFAULT_NORMAL;
+                    const k = 1 / (x**2 + y**2 + z**2)**.5;
+                    return kept(groups[i]) ? vec3(x * k, y * k, z * k) : RENDER3D_DEFAULT_NORMAL;
                 });
                 this.dirty = true;
                 return this;
@@ -608,11 +730,12 @@ class Mesh
         const points = this.points, n = points.length;
         if (smooth)
         {
-            const {groups, sums, touched} = render3DSmoothNormalSums(points);
+            const {groups, sums, kept} = render3DSmoothNormalSums(points);
             this.normals = points.map((p, i)=>
             {
                 const s = groups[i] * 3, x = sums[s], y = sums[s+1], z = sums[s+2], l = (x**2 + y**2 + z**2)**.5;
-                return !touched[groups[i]] ? vec3(0, 1, 0) : l ? vec3(x * (1/l), y * (1/l), z * (1/l)) : vec3();
+                // straight up too where the faces cancel, two back to back, as the indexed branch gives
+                return kept(groups[i]) ? vec3(x * (1/l), y * (1/l), z * (1/l)) : vec3(0, 1, 0);
             });
             this.vertexKeys = undefined;
             this.dirty = true;
@@ -628,6 +751,16 @@ class Mesh
             // triangles in a strip alternate which way they wind, so every other one is flipped back
             // a zero normal means a flat triangle joining two strips, so skip it
             faceNormals.push(normal.lengthSquared() ? normal.normalize(i & 1 ? 1 : -1) : undefined);
+        }
+
+        // a triangle in a strip shares vertices with the two before it, which hold one normal each, so a strip folded
+        // where faces meet becomes the list form, a vertex per corner, as the list's flat normals are
+        for (let i = 1; i < faceNormals.length; ++i)
+        for (let k = 1; k <= 2 && k <= i; ++k)
+        {
+            const a = faceNormals[i-k], b = faceNormals[i];
+            if (a && b && a.distanceSquared(b) > 1e-12)
+                return this.toIndexed().computeNormals(false);
         }
 
         // then hand those to the vertices: every triangle writes its own three corners, so the only vertices left
@@ -667,23 +800,23 @@ class Mesh
             }
         }
         this.dispose();
-        const {vertices, indices} = this.getTriangles(), count = vertices.length, wide = count > 65535;
-        const data = render3DMeshVertexData(this, vertices);
-        this.vertexLayout = this.dynamicDraw ? {vertices, pointCount: this.points.length, data} : undefined;
+        const data = this.vertexData;
+        if (data)
+        {
+            // given in the GPU layout: sent as it is, the triangles turned round for the pass as they are copied into
+            // the index list's width, the game's arrays never changed
+            const source = this.vertexIndices, count = this.vertexDataCount, wide = count > 65535;
+            const indices = wide ? new Uint32Array(source.length) : new Uint16Array(source.length);
+            for (let t = 0; t + 2 < source.length; t += 3)
+                indices[t] = source[t], indices[t+1] = source[t+2], indices[t+2] = source[t+1];
+            render3DMeshSetBuffers(this, data.subarray(0, count * RENDER3D_VERTEX_FLOATS), indices, wide);
+            return this;
+        }
+        const {vertices, indices} = this.getTriangles(), wide = vertices.length > 65535;
+        const packed = render3DMeshVertexData(this, vertices);
+        this.vertexLayout = this.dynamicDraw ? {vertices, pointCount: this.points.length, data: packed} : undefined;
         this.vertexKeys = undefined; // used once: an edit after this may tell entries apart
-        this.buffer = gl.createBuffer();
-        this.indexBuffer = gl.createBuffer();
-        this.bufferCount = indices.length;
-        this.indexType = wide ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT;
-        this.dirty = this.vertexDataPacked = false;
-        gl.bindBuffer(gl.ARRAY_BUFFER, this.buffer);
-        gl.bufferData(gl.ARRAY_BUFFER, data, this.dynamicDraw ? gl.DYNAMIC_DRAW : gl.STATIC_DRAW);
-        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.indexBuffer);
-        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, wide ? new Uint32Array(indices) : new Uint16Array(indices), gl.STATIC_DRAW);
-        this.contextGeneration = render3D.contextGeneration;
-        const buffers = {buffer: this.buffer, indexBuffer: this.indexBuffer, generation: this.contextGeneration};
-        render3DMeshBuffers?.register(this, buffers, this);
-        gl.bindBuffer(gl.ARRAY_BUFFER, glArrayBuffer); // the engine's 2D batch writes through this binding
+        render3DMeshSetBuffers(this, packed, wide ? new Uint32Array(indices) : new Uint16Array(indices), wide);
         return this;
     }
 
@@ -694,6 +827,7 @@ class Mesh
      *    vertex; indices are the triangles, three per triangle, into vertices */
     getTriangles()
     {
+        ASSERT(!this.vertexData, RENDER3D_VERTEX_DATA_MESH + 'getTriangles or toIndexed');
         const count = this.points.length, vertices = [];
         if (this.indices)
         {
@@ -788,14 +922,23 @@ class Mesh
 // Shape builders, all centered on the origin so buildMatrix does placement
 // Sizes are full sizes like buildBox and the 2D drawCircle, sides go around an axis and rings along it
 
+// a count of sides, rings or steps a builder takes as a whole number, rounded down, with a warning in debug builds,
+// since a fraction is most likely a mistake: a sphere of 7.5 rings would come out open at the top
+function render3DWholeCount(count, name)
+{
+    const whole = isFinite(count) ? floor(count) : 0; // not a number, or one with no end, is none
+    debug && whole !== count && console.warn(`a mesh builder rounded ${name} ${count} down to ${whole}`);
+    return whole;
+}
+
 /**
  * Spin a flat outline around the Y axis to make a round shape, like a vase or a wheel
- * - profile is [[radius, y], ...] from bottom to top
+ * - profile is [[radius, y], ...] from bottom to top, or vec2(radius, y) points
  * - A profile that ends where it starts makes a closed ring like a donut
  * - An end left open, with a radius and no cap, makes the mesh doubleSided so its inside shows
  * - An end on the axis smooth shades as a round pole like a sphere's when its segment is within 45 degrees of
  *   level, and as a point like a cone's tip when it is steeper
- * @param {Array<Array<number>>} profile
+ * @param {Array<Array<number>|Vector2>} points - The profile
  * @param {number} [sides] - Around the axis
  * @param {boolean} [smooth] - Defaults to render3D.smoothShading
  * @param {boolean} [capped] - Close the ends that have a radius with flat discs
@@ -804,11 +947,18 @@ class Mesh
  * @example
  * const vase = buildLathe([[0, -1], [.8, -.3], [.9, .2], [.4, .6], [0, 1]], 12);
  */
-function buildLathe(profile, sides=16, smooth=render3D?.smoothShading, capped=true)
+function buildLathe(points, sides=16, smooth=render3D?.smoothShading, capped=true)
 {
-    ASSERT(isArray(profile) && profile.length > 1, 'lathe profile needs at least 2 points');
-    sides |= 0;
+    ASSERT(isArray(points) && points.length > 1, 'lathe profile needs at least 2 points');
+    // a point is [radius, y] or a vec2 of them, each a finite number
+    const profile = /** @type {Array<Array<number>>} */ (points.map((p)=> isVector2(p) ? [p.x, p.y] : p));
+    ASSERT(profile.every((p)=> isArray(p) && p.length >= 2 && isFinite(p[0]) && isFinite(p[1])),
+        'a lathe profile point is [radius, y] or vec2(radius, y)', profile.find((p)=> !isArray(p) || !isFinite(p[0]) ||
+        !isFinite(p[1])));
+    sides = render3DWholeCount(sides, 'sides');
     ASSERT(sides > 2, 'lathe needs at least 3 sides');
+    sides = max(3, sides);
+    ASSERT(sides * profile.length <= 1e6, 'a lathe of more than a million faces', sides, profile.length);
     const mesh = new Mesh;
     const rings = profile.length;
     const point = (i, a)=> vec3(sin(a) * profile[i][0], profile[i][1], cos(a) * profile[i][0]);
@@ -920,7 +1070,10 @@ function buildLathe(profile, sides=16, smooth=render3D?.smoothShading, capped=tr
  */
 function buildSphere(size=1, sides=16, rings=8, smooth=render3D?.smoothShading)
 {
+    rings = render3DWholeCount(rings, 'rings'); // a fraction would leave the sphere open at the top
     ASSERT(rings > 1, 'sphere needs at least 2 rings');
+    rings = max(2, rings); // fewer would divide by nothing, in a release build too
+    ASSERT(sides * rings <= 1e6, 'a sphere of more than a million faces', sides, rings);
     const profile = [];
     for (let i = 0; i <= rings; ++i)
     {
@@ -934,7 +1087,7 @@ function buildSphere(size=1, sides=16, rings=8, smooth=render3D?.smoothShading)
 // circle, and an eighth of a sphere at each corner; one segment makes them flat, a chamfer
 function render3DBevelBox(half, t, segments, faces)
 {
-    const mesh = new Mesh, inner = half.subtract(vec3(t)), n = max(1, segments | 0);
+    const mesh = new Mesh, inner = half.subtract(vec3(t)), n = max(1, render3DWholeCount(segments, 'bevel segments'));
 
     // a triangle facing out, since the box is convex around the origin, flat shaded or with the normals of the
     // round, and uvs from the face it faces most, as a plain box maps that face
@@ -1018,6 +1171,7 @@ function render3DBevelBox(half, t, segments, faces)
 function buildBox(size=1, bevel=0, bevelSegments=1)
 {
     ASSERT(isNumber(bevel) && bevel >= 0, 'bevel must be a number, 0 or more');
+    ASSERT(!bevel || bevelSegments * bevelSegments * 8 <= 1e6, 'a bevel of more than a million faces', bevelSegments);
     const half = render3DSize3(size).scale(.5);
     // each face: normal, right axis, up axis (right cross up = normal)
     const faces = [
@@ -1155,4 +1309,4 @@ function buildSky(topColor=hsl(.6, .8, .55), horizonColor=hsl(.6, 1, .9), bottom
 
 // the top, horizon and bottom colors of each sky dome buildSky made, which a reflection shows while that dome is
 // render3D.sky, whether setSky set it or the game did
-const render3DSkyColors = new WeakMap;
+const render3DSkyColors = /* @__PURE__ */ new WeakMap;

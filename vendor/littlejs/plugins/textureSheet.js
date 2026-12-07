@@ -13,32 +13,34 @@
 
 'use strict';
 
-/** Width and height in pixels of texture sheets created by loadSprite
+/** Width and height in pixels of texture sheets created by loadSprite, loadAtlas and loadTiles
  *  @type {number}
  *  @default
  *  @memberof Settings */
 let textureSheetSize = 2048;
 
-/** Default padding pixels around each frame packed by loadSprite
+/** Default padding pixels around each frame packed by loadSprite, loadAtlas and loadTiles
  *  @type {number}
  *  @default
  *  @memberof Settings */
 let textureSheetPadding = 1;
 
-/** Array of texture sheets created by loadSprite
+/** Array of texture sheets created by loadSprite, loadAtlas and loadTiles
  *  @type {Array<TextureSheet>}
  *  @memberof TextureSheets */
 let textureSheets = [];
 
 // pending loads pack through a queue so sheets fill in call order
-let textureSheetQueue = Promise.resolve();
+let textureSheetQueue = /* @__PURE__ */ Promise.resolve();
 let textureSheetPendingCount = 0;
 // what each load handed back by what it was given, so the same image loaded again is packed once
-const textureSheetLoaded = new Map;
+const textureSheetLoaded = /* @__PURE__ */ new Map;
 // a load's key: what it was given, a vector by its numbers
 const textureSheetLoadKey = (...parts)=> parts.map((p)=> isVector2(p) ? p.x + ',' + p.y : String(p)).join('|');
 // a load whose file failed is forgotten, so loading it again tries again, as when the server comes back
 const textureSheetLoadFailed = (key, loaded)=> textureSheetLoaded.get(key) === loaded && textureSheetLoaded.delete(key);
+// how each animation of an atlas plays, by the atlas loadAtlas handed back, then by name, for atlasAnimation
+const textureSheetAtlasAnimations = /* @__PURE__ */ new WeakMap;
 
 /**
  * Texture Sheet - A texture that images are packed into as they load
@@ -97,13 +99,12 @@ class TextureSheet
         // the source may have its own padding baked in around each frame
         const sourceCellWidth = frameSize.x + sourcePad.x*2;
         const sourceCellHeight = frameSize.y + sourcePad.y*2;
-        ASSERT(imageSize.x % sourceCellWidth === 0 && imageSize.y % sourceCellHeight === 0,
-            'image size must be a multiple of the padded frame size');
 
         const cellWidth = frameSize.x + padding*2;
         const cellHeight = frameSize.y + padding*2;
         const maxColumns = this.size / cellWidth | 0;
-        ASSERT(maxColumns > 0, 'frame is too wide to fit on a texture sheet');
+        if (maxColumns < 1)
+            return undefined; // a frame wider than a sheet fits on none, the caller says so and goes on
 
         // keep the layout of the source image, but narrow it if a row is too wide
         // frames wrap down to the next row, which TileInfo.frame handles via columns
@@ -247,6 +248,17 @@ function loadSprite(src, frameSize, padding=textureSheetPadding, sourcePadding=0
             // pack onto a sheet, then fill in the tile that was already handed out,
             // copying every field so nothing is missed if TileInfo gains more of them
             const imageSize = vec2(image.width, image.height);
+            // whole frames are packed, in every build: one that does not divide the image leaves the rest out
+            const pad = isNumber(sourcePadding) ? vec2(/** @type {number} */ (sourcePadding)) :
+                /** @type {Vector2} */ (sourcePadding);
+            const cell = frameSize && /** @type {Vector2} */ (frameSize).add(pad.scale(2));
+            if (cell && (imageSize.x < cell.x || imageSize.y < cell.y))
+            {
+                console.warn('loadSprite image is smaller than one frame:', src, imageSize, frameSize);
+                return;
+            }
+            debug && cell && (imageSize.x % cell.x || imageSize.y % cell.y) && console.warn(
+                'loadSprite image is not a whole number of frames, the part past the last whole frame is left out:', src);
             const added = textureSheetAdd(imageSize, frameSize, padding, sourcePadding);
             if (!added)
             {
@@ -338,9 +350,14 @@ function loadTiles(sources, tileSize=tileDefaultSize, padding=textureSheetPaddin
  *  - Supports TexturePacker json (hash and array) and Aseprite json
  *  - Returns an empty object which is filled with TileInfos when loaded
  *  - Frames are named by the json, animations are grouped automatically
- *  - Aseprite frame tags become animations, so do names like run_0, run_1
+ *  - Aseprite frame tags become animations, so do names like run_0, run_1, their frames in the file's order
+ *    whichever way the tag plays, which parseAtlas gives as the group's direction
+ *  - Names numbered with no separator, gem1, gem2, are grouped too, and every frame of a group made from names is
+ *    also set under its own name, so atlas.gem2 is atlas.gem.frame(1), as is atlas.run_1 atlas.run.frame(1)
  *  - Trimmed frames are restored to their full source size when packed
  *  - Rotated frames are rotated back upright when packed
+ *  - A group of nine frames, panel_0 to panel_8, is packed as a 3 by 3 block, so it is a drawNineSlice start tile
+ *  - A frame outside the image is left out, with a warning
  *  - The same atlas loaded again by its paths, with the same padding, gives back what the first load did, packed
  *    once, unless that load failed
  *  @param {string} imageSrc - Atlas image path
@@ -372,7 +389,7 @@ function loadAtlas(imageSrc, jsonSrc, padding=textureSheetPadding)
 
     // start fetching the json and decoding the image right away, in parallel
     const jsonPromise = typeof jsonSrc === 'object' ? Promise.resolve(jsonSrc) :
-        fetch(jsonSrc).then(r=> r.ok && r.json()).catch(()=> undefined);
+        fetchJSON(jsonSrc).catch((error)=> void console.warn('loadAtlas:', error.message)); // which file and why
     const image = new Image;
     const imagePromise = new Promise(resolve =>
     {
@@ -388,13 +405,21 @@ function loadAtlas(imageSrc, jsonSrc, padding=textureSheetPadding)
         await imagePromise;
         if (image.width && data)
         {
+            // a frame's rect lies in the image, turned when it is stored turned
+            const w = image.width, h = image.height;
+            const inImage = (f)=> f.pos.x >= 0 && f.pos.y >= 0 &&
+                f.pos.x + (f.rotated ? f.size.y : f.size.x) <= w && f.pos.y + (f.rotated ? f.size.x : f.size.y) <= h;
             for (const group of parseAtlas(data))
             {
                 // reserve a block of full size cells, one per frame
                 if (!group.frames.length) continue; // a tag with no frames, the groups after it still load
+                if (!group.frames.every(inImage))
+                {
+                    console.warn('loadAtlas frames lie outside the image, left out:', group.name);
+                    continue;
+                }
                 const sourceSize = group.frames[0].sourceSize;
-                const blockSize = vec2(sourceSize.x*group.frames.length, sourceSize.y);
-                const added = textureSheetAdd(blockSize, sourceSize, padding);
+                const added = textureSheetAddGroup(group.frames.length, sourceSize, padding);
                 if (!added)
                 {
                     console.warn('loadAtlas frames are too large to fit on a texture sheet:', group.name);
@@ -425,7 +450,19 @@ function loadAtlas(imageSrc, jsonSrc, padding=textureSheetPadding)
                             x, y, f.size.x, f.size.y);
                 });
                 sheet.glDirty = true;
-                atlas[group.name] = tile;
+                // as its own, a frame named __proto__ too, which assigned would set the atlas's prototype; a sprite
+                // packed after a frame took its name takes it back
+                objectPropertySet(atlas, group.name, tile);
+                // how it plays, for atlasAnimation: its frames, their times when every frame has one, and its direction
+                const times = group.frames.every((f)=> f.duration) ? group.frames.map((f)=> f.duration) : undefined;
+                textureSheetAtlasAnimations.has(atlas) || textureSheetAtlasAnimations.set(atlas, new Map);
+                textureSheetAtlasAnimations.get(atlas).set(group.name,
+                    {frameCount: group.frames.length, times, direction: group.direction});
+                // each frame of a group made from names under its own name too, gem1 of gem1, gem2 and gem3, separate
+                // sprites in a pack exported by file name, unless a sprite of that name is in the atlas
+                if (group.named)
+                    group.frames.forEach((f, i)=> f.name === group.name || Object.hasOwn(atlas, f.name) ||
+                        objectPropertySet(atlas, f.name, tile.frame(i)));
             }
         }
         else
@@ -437,6 +474,31 @@ function loadAtlas(imageSrc, jsonSrc, padding=textureSheetPadding)
     }, ()=> textureSheetLoadFailed(key, atlas));
 
     return atlas;
+}
+
+/** Make a SpriteAnimation of an animation in an atlas from loadAtlas, once it has loaded
+ *  - Each frame shows for its time in an Aseprite sheet, the frames of other atlases for frameTime
+ *  - An Aseprite tag plays its way: pingpong as pingPong, reverse and pingpong_reverse at a speed of -1
+ *  - A new animation each call, as each character needs its own; a single sprite is an animation of one frame
+ *  @param {Object<string, TileInfo>} atlas - What loadAtlas handed back
+ *  @param {string} name - The animation's name, its Aseprite tag or a name like run of run_0, run_1
+ *  @param {number} [frameTime] - Seconds each frame shows for, when the atlas gives no times
+ *  @return {SpriteAnimation}
+ *  @example
+ *  const atlas = loadAtlas('hero.png', 'hero.json');
+ *  await spritesReady();
+ *  const attack = atlasAnimation(atlas, 'attack').play();
+ *  @memberof TextureSheets */
+function atlasAnimation(atlas, name, frameTime=.1)
+{
+    const tileInfo = Object.hasOwn(atlas, name) ? atlas[name] : undefined;
+    ASSERT(tileInfo instanceof TileInfo, 'atlasAnimation: the atlas has no sprite of that name, or has not loaded yet; ' +
+        'await spritesReady() first', name);
+    const group = textureSheetAtlasAnimations.get(atlas)?.get(name), direction = group?.direction;
+    const animation = new SpriteAnimation(tileInfo, group?.frameCount || 1, group?.times || frameTime);
+    direction?.startsWith('pingpong') && animation.pingPong();
+    direction?.endsWith('reverse') && (animation.speed = -1);
+    return animation;
 }
 
 // run a load in the queue: a load that throws is reported, let go of so the next call loads it again (failed), as
@@ -461,27 +523,66 @@ function textureSheetQueueJob(name, job, failed)
     });
 }
 
+/** A frame of an atlas, as parseAtlas reads it, in pixels
+ *  @typedef {Object} AtlasFrame
+ *  @property {string} name - Its name in the atlas, without the file extension
+ *  @property {Vector2} pos - Its place in the image
+ *  @property {Vector2} size - Its size in the image, trimmed
+ *  @property {Vector2} offset - Where the trimmed frame sits in the untrimmed one
+ *  @property {Vector2} sourceSize - Its size before it was trimmed
+ *  @property {boolean} rotated - The packer turned it
+ *  @property {number} [groupIndex] - Its number in an animation named like run_0, run_1
+ *  @property {number} [duration] - Seconds it shows for in an animation, from an Aseprite sheet
+ *  @memberof TextureSheets */
+
 /** Parse atlas json into a list of named frame groups, used by loadAtlas
  *  - Accepts TexturePacker json (hash and array) and Aseprite json
- *  - Frames tagged in Aseprite or named like run_0, run_1 group into animations
+ *  - Frames tagged in Aseprite or named like run_0, run_1, or gem1, gem2, group into animations
+ *  - A tag's frames are in the file's order, and its group keeps how Aseprite plays them, its direction: forward,
+ *    reverse, pingpong or pingpong_reverse, for the game to play them that way
  *  @param {Object} data - Parsed atlas json data
- *  @return {Array<{name: string, frames: Array<Object>}>} List of {name, frames} groups in atlas order
+ *  @return {Array<{name: string, frames: Array<AtlasFrame>, direction?: string, named?: boolean}>} List of
+ *    {name, frames} groups in atlas order, a tag's with its direction, one made from its frames' names marked named
  *  @memberof TextureSheets */
 function parseAtlas(data)
 {
     ASSERT(!!data?.frames, 'unrecognized atlas format, expected TexturePacker or Aseprite json');
 
-    // normalize both hash and array frame layouts into a single list
-    const frames = (isArray(data.frames) ?
-        data.frames.map(f=> [f.filename, f]) : Object.entries(data.frames))
-        .map(([name, f])=> ({
-            name: name.replace(/\.[^.\\/]+$/, ''), // strip file extension
-            pos:        vec2(f.frame.x, f.frame.y),
-            size:       vec2(f.frame.w, f.frame.h),
-            offset:     vec2(f.spriteSourceSize?.x ?? 0, f.spriteSourceSize?.y ?? 0),
-            sourceSize: vec2(f.sourceSize?.w ?? f.frame.w, f.sourceSize?.h ?? f.frame.h),
+    // normalize both hash and array frame layouts into a single list; an entry with no frame rect, or no name, is
+    // left out, kept as a gap so a tag's frame numbers still match, and the rest load; the untrimmed size is whole
+    // pixels, as its cells are, or a cell of 6.9 rounds so that the last frame lands outside the block
+    const entries = isArray(data.frames) ? data.frames.map(f=> [f?.filename, f]) : Object.entries(data.frames);
+    let bad = 0;
+    const frames = entries.map(([name, f])=>
+    {
+        // and one whose numbers are not numbers, hand edited, as a NaN would stop the whole atlas in a debug build
+        const finite = (o, keys)=> !o || keys.every((key)=> o[key] === undefined || Number.isFinite(o[key]));
+        if (!f || typeof f.frame != 'object' || !f.frame || (typeof name != 'string' && typeof name != 'number') ||
+            !['x', 'y', 'w', 'h'].every((key)=> Number.isFinite(f.frame[key])) ||
+            !finite(f.spriteSourceSize, ['x', 'y', 'w', 'h']) || !finite(f.sourceSize, ['w', 'h']))
+            return ++bad, undefined;
+        // a frame rect bigger than its sprite: Aseprite's inner padding puts a border inside the rect on each side,
+        // so the sprite is the middle of it, and one a pixel over, a scaled export's rounding, is the sprite's size
+        const sw = f.spriteSourceSize?.w ?? f.frame.w, sh = f.spriteSourceSize?.h ?? f.frame.h;
+        const size = vec2(min(f.frame.w, sw), min(f.frame.h, sh));
+        const inset = (d)=> d >= 2 ? floor(d / 2) : 0, ix = inset(f.frame.w - size.x), iy = inset(f.frame.h - size.y);
+        const offset = vec2(f.spriteSourceSize?.x ?? 0, f.spriteSourceSize?.y ?? 0);
+        const sourceSize = vec2(ceil(f.sourceSize?.w ?? f.frame.w), ceil(f.sourceSize?.h ?? f.frame.h));
+        // and a trimmed part placed a pixel over its untrimmed size, the same rounding, loses that pixel
+        const over = (o, s, source)=> o + s - source > 0 && o + s - source <= 1 ? source - o : s;
+        size.x = over(offset.x, size.x, sourceSize.x), size.y = over(offset.y, size.y, sourceSize.y);
+        const frame = {
+            name: String(name).replace(/\.[^.\\/]+$/, ''), // strip file extension
+            pos:        vec2(f.frame.x + (f.rotated ? iy : ix), f.frame.y + (f.rotated ? ix : iy)), // turned in the image
+            size, offset, sourceSize,
             rotated:    !!f.rotated,
-        }));
+        };
+        // Aseprite times each frame in milliseconds
+        Number.isFinite(f.duration) && f.duration > 0 && (frame.duration = f.duration / 1e3);
+        return frame;
+    });
+    bad && console.warn(`loadAtlas: ${bad} frame entries have no frame rect, no name or a field that is not a ` +
+        'number, left out');
 
     const groups = [];
     const tags = data.meta?.frameTags;
@@ -493,18 +594,27 @@ function parseAtlas(data)
         {
             // a tag reaches only frames there are, whatever its numbers say
             const from = max(0, floor(tag.from) || 0), to = min(frames.length - 1, floor(tag.to) || 0);
-            groups.push({name: tag.name, frames: frames.slice(from, to + 1)});
+            const list = frames.slice(from, to + 1).filter(Boolean), size = list[0]?.sourceSize;
+            // its frames are packed in cells of one size, so a tag of frames of other sizes leaves them alone
+            if (list.some((f)=> f.sourceSize.x !== size.x || f.sourceSize.y !== size.y))
+            {
+                console.warn('loadAtlas: the frames of tag ' + tag.name + ' differ in size, so they stay apart');
+                continue;
+            }
+            const group = {name: tag.name, frames: list};
+            typeof tag.direction === 'string' && (group.direction = tag.direction);
+            groups.push(group);
             for (let i = from; i <= to; ++i)
                 tagged.add(i);
         }
-        frames.forEach((f, i)=> tagged.has(i) || groups.push({name: f.name, frames: [f]}));
+        frames.forEach((f, i)=> f && !tagged.has(i) && groups.push({name: f.name, frames: [f]}));
         return parseAtlasNamesCheck(groups);
     }
 
     // group frames that share a name stem with contiguous trailing numbers
     // run_0.png and run_1.png become a 2 frame animation named run, and so do the folder style run/0.png and run/1.png
     const stems = new Map;
-    for (const f of frames)
+    for (const f of frames.filter(Boolean))
     {
         let match = f.name.match(/^(.+?)([-_ /])?(\d+)$/);
         if (match && !match[2] && /\d$/.test(match[1]))
@@ -523,7 +633,7 @@ function parseAtlas(data)
             list.every(f=> f.sourceSize.x === list[0].sourceSize.x &&
                            f.sourceSize.y === list[0].sourceSize.y);
         if (grouped)
-            groups.push({name: stem, frames: list});
+            groups.push({name: stem, frames: list, named: true});
         else
             list.forEach(f=> groups.push({name: f.name, frames: [f]}));
     }
@@ -541,8 +651,8 @@ function parseAtlasNamesCheck(groups)
     return groups;
 }
 
-/** Wait for everything started by loadSprite and loadAtlas to finish packing
- *  @return {Promise}
+/** Wait for everything started by loadSprite, loadAtlas and loadTiles to finish packing
+ *  @return {Promise<void>}
  *  @example
  *  async function gameInit()
  *  {
@@ -564,6 +674,14 @@ function textureSheetCreate()
     const sheet = new TextureSheet;
     textureSheets.push(sheet);
     return sheet;
+}
+
+// a block for an atlas group's frames: a row of them, or a group of nine as a 3 by 3 block, as a nine-slice reads
+// one, and as a row when frames that tall do not fit three high; frame(k) is the same frame either way
+function textureSheetAddGroup(count, frameSize, padding)
+{
+    return count === 9 && textureSheetAdd(frameSize.scale(3), frameSize, padding) ||
+        textureSheetAdd(vec2(frameSize.x * count, frameSize.y), frameSize, padding);
 }
 
 // use the first sheet with enough space, or make a new one,
@@ -589,7 +707,7 @@ function textureSheetAdd(imageSize, frameSize, padding, sourcePadding)
 ///////////////////////////////////////////////////////////////////////////////
 // Texture sheet setting setters
 
-/** Set width and height in pixels of texture sheets created by loadSprite
+/** Set width and height in pixels of texture sheets created by loadSprite, loadAtlas and loadTiles
  *  @param {number} size
  *  @memberof Settings */
 function setTextureSheetSize(size) { textureSheetSize = size; }

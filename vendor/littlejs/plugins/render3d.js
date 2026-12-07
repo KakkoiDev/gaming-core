@@ -22,8 +22,14 @@
  *  @type {Render3DPlugin}
  *  @memberof Render3D */
 let render3D;
+// its hooks are added once: one made again, as in a scene's enter, takes the old one's place and its hooks drive it
+let render3DPluginAdded = false;
 
-// vertex format: position xyz, normal xyz, uv, rgba bytes
+/** Floats in each vertex of the GPU layout: position xyz, normal xyz, uv, and the color as rgba bytes in the last
+ *  one, what meshWriteVertex writes and mesh.setVertexData takes
+ *  @type {number}
+ *  @default
+ *  @memberof Render3D */
 const RENDER3D_VERTEX_FLOATS = 9;
 const RENDER3D_VERTEX_BYTES = RENDER3D_VERTEX_FLOATS * 4;
 
@@ -43,13 +49,30 @@ const RENDER3D_MAX_STREAM_VERTS = 32768;
 const RENDER3D_MAX_LIGHTS = 8; // Light3D objects per frame, the shader loops over this many
 // strip order, frozen, and typed as the plain array the uv parameters take
 const RENDER3D_QUAD_UVS = /** @type {Array<Vector2>} */
-    (Object.freeze([vec2(0, 0), vec2(0, 1), vec2(1, 0), vec2(1, 1)].map(uv=> Object.freeze(uv))));
-const RENDER3D_FULL_UV_RECT = Object.freeze({x:0, y:0, w:1, h:1});
-const RENDER3D_DEFAULT_NORMAL = Object.freeze(vec3(0, 1, 0));
-const RENDER3D_DEFAULT_UV = Object.freeze(vec2());
-const RENDER3D_SHADOW_COLOR = Object.freeze(hsl(0, 0, 0, .5));
-const RENDER3D_IDENTITY = new Matrix4; // never modified
+    (/* @__PURE__ */ (()=> Object.freeze([vec2(0, 0), vec2(0, 1), vec2(1, 0), vec2(1, 1)]
+        .map(uv=> Object.freeze(uv))))());
+const RENDER3D_FULL_UV_RECT = /* @__PURE__ */ Object.freeze({x:0, y:0, w:1, h:1});
+// these made on load are marked pure, so a bundler leaves them out of a game that uses no 3D, with what they are
+const RENDER3D_DEFAULT_NORMAL = /* @__PURE__ */ Object.freeze(/* @__PURE__ */ vec3(0, 1, 0));
+const RENDER3D_DEFAULT_UV = /* @__PURE__ */ Object.freeze(/* @__PURE__ */ vec2());
+const RENDER3D_SHADOW_COLOR = /* @__PURE__ */ Object.freeze(/* @__PURE__ */ hsl(0, 0, 0, .5));
+const RENDER3D_IDENTITY = /* @__PURE__ */ new Matrix4; // never modified
 let render3DShadowCut; // the cut last sent to the shadow shader, see render3DSetDrawUniforms
+// how the draw being sent lights its normal, materialParams.w in the shader: 0 as a surface, 1 billboards lit with
+// no direction, 2 billboards lit round from where each pixel is on its quad; set by a batch of billboards as it draws
+let render3DBillboardMode = 0;
+
+// a batch of billboards: an additive one is light of its own and stays unlit, the rest are lit in a mode
+function render3DBillboardState(state, mode)
+{
+    if (state.additive)
+        state.lighting = false; // its own copy of the state
+    else
+    {
+        render3DBillboardMode = mode;
+        state.specular = state.reflectivity = 0; // no surface to shine or reflect
+    }
+}
 ///////////////////////////////////////////////////////////////////////////////
 // Private helpers
 
@@ -98,23 +121,50 @@ function render3DCanDraw()
  *  @property {number} specular
  *  @property {boolean} pixelated
  *  @property {Shader|undefined} shader
- *  @property {TextureInfo|undefined} normalMap
+ *  @property {TextureInfo|TileInfo|undefined} normalMap
  *  @property {number} normalScale
  *  @property {number} shininess
  *  @property {number} reflectivity
- *  @property {TextureInfo|undefined} emissiveMap
+ *  @property {TextureInfo|TileInfo|undefined} emissiveMap
  *  @property {Color} emissiveMapColor
  *  @property {CubeMap|undefined} environmentMap
+ *  @property {boolean} roundLighting
  *  @property {number} emissiveR
  *  @property {number} emissiveG
  *  @property {number} emissiveB
  *  @memberof Render3D */
 const RENDER3D_STATE_FIELDS = ['blend', 'additive', 'depthTest', 'depthWrite', 'cullBackFaces', 'mirrored', 'lighting',
     'emissive', 'receiveShadow', 'specular', 'pixelated', 'shader', 'normalMap', 'normalScale', 'shininess',
-    'reflectivity', 'emissiveMap', 'emissiveMapColor', 'environmentMap'];
+    'reflectivity', 'emissiveMap', 'emissiveMapColor', 'environmentMap', 'roundLighting'];
+
+/** The draw state a batch was drawn under, as render3DCaptureBatchState takes it: the fields of RENDER3D_STATE_FIELDS
+ *  and the version it was taken at
+ *  @typedef {Object} Render3DBatchState
+ *  @property {boolean} blend
+ *  @property {boolean} additive
+ *  @property {boolean} depthTest
+ *  @property {boolean} depthWrite
+ *  @property {boolean} cullBackFaces
+ *  @property {boolean} mirrored
+ *  @property {boolean} lighting
+ *  @property {number} emissive
+ *  @property {boolean} receiveShadow
+ *  @property {number} specular
+ *  @property {boolean} pixelated
+ *  @property {Shader|undefined} shader
+ *  @property {TextureInfo|TileInfo|undefined} normalMap
+ *  @property {number} normalScale
+ *  @property {number} shininess
+ *  @property {number} reflectivity
+ *  @property {TextureInfo|TileInfo|undefined} emissiveMap
+ *  @property {Color} emissiveMapColor
+ *  @property {CubeMap|undefined} environmentMap
+ *  @property {boolean} roundLighting
+ *  @property {number} version */
 
 // a copy of the draw state in one fixed shape, the fields of RENDER3D_STATE_FIELDS written out, and the version
 // it was taken at
+/** @return {Render3DBatchState} */
 function render3DCaptureBatchState()
 {
     const r = render3D, d = r.drawState;
@@ -123,7 +173,7 @@ function render3DCaptureBatchState()
         receiveShadow: d.receiveShadow, specular: d.specular, pixelated: d.pixelated, shader: d.shader,
         normalMap: d.normalMap, normalScale: d.normalScale, shininess: d.shininess, reflectivity: d.reflectivity,
         emissiveMap: d.emissiveMap, emissiveMapColor: (d.emissiveMapColor || WHITE).copy(), // the caller may change it
-        environmentMap: d.environmentMap, version: r.stateVersion};
+        environmentMap: d.environmentMap, roundLighting: d.roundLighting, version: r.stateVersion};
 }
 
 // put a captured draw state back, written out the same way; the transparent stage does this for every queued draw
@@ -135,7 +185,7 @@ function render3DApplyBatchState(s)
     r.receiveShadow = s.receiveShadow, r.specular = s.specular, r.pixelated = s.pixelated, r.shader = s.shader,
     r.normalMap = s.normalMap, r.normalScale = s.normalScale, r.shininess = s.shininess,
     r.reflectivity = s.reflectivity, r.emissiveMap = s.emissiveMap, r.emissiveMapColor = s.emissiveMapColor,
-    r.environmentMap = s.environmentMap;
+    r.environmentMap = s.environmentMap, r.roundLighting = s.roundLighting;
 }
 
 // true when the current draw state differs from a captured one, so a pending batch must flush first; it runs for
@@ -151,7 +201,7 @@ function render3DStateChanged(s)
         || d.specular !== s.specular || d.pixelated !== s.pixelated || d.shader !== s.shader
         || d.normalMap !== s.normalMap || d.normalScale !== s.normalScale || d.shininess !== s.shininess
         || d.reflectivity !== s.reflectivity || d.emissiveMap !== s.emissiveMap
-        || d.environmentMap !== s.environmentMap || d.emissiveR !== c.r || d.emissiveG !== c.g || d.emissiveB !== c.b)
+        || d.environmentMap !== s.environmentMap || d.roundLighting !== s.roundLighting || d.emissiveR !== c.r || d.emissiveG !== c.g || d.emissiveB !== c.b)
         return true;
     s.version = r.stateVersion; // set and set back to what it was: the batch goes on, checking the version again
     return false;
@@ -188,7 +238,10 @@ function render3DIsAfter2D(o)
 /** @param {Vector3|number} size
  *  @return {Vector3} */
 function render3DSize3(size)
-{ return isNumber(size) ? vec3(/** @type {number} */ (size)) : /** @type {Vector3} */ (size); }
+{
+    ASSERT(isNumber(size) || isVector3(size), 'a size is a number or a vec3', size);
+    return isNumber(size) ? vec3(/** @type {number} */ (size)) : /** @type {Vector3} */ (size);
+}
 
 // a size given as a number or a vec2
 /** @param {Vector2|number} size
@@ -258,7 +311,7 @@ function render3DQuadAxes(center, right, up)
 function render3DSetObjectState(o)
 {
     const r = render3D;
-    const transparent = o?.transparent;
+    const transparent = o?.drawOwner ? render3DSetting(o, 'transparent') : o?.transparent;
     const p = o?.drawOwner ? render3DPartSettings(o) : o; // a part draws with its owner's settings
     const emissive = p?.emissive || 0;
     ASSERT(isNumber(emissive) && emissive >= 0, 'emissive must be a number, 0 or more', emissive);
@@ -277,6 +330,7 @@ function render3DSetObjectState(o)
     r.emissiveMapColor = p?.emissiveMapColor || WHITE;
     ASSERT(!p?.environment || p.environment instanceof CubeMap, 'environment must be a CubeMap');
     r.environmentMap = p?.environment || undefined;
+    r.roundLighting = !!p?.roundLighting;
     r.receiveShadow = !p || p.receiveShadow;
     r.cullBackFaces = r.mirrored = false; // each mesh sets these as it draws
     r.pixelated = !!p?.pixelated;
@@ -315,18 +369,18 @@ function render3DInstance(mesh, matrix, tileInfo, color)
 // differs first, and return where its 24 floats go in mesh.instanceData: the matrix, the tint and the uv rect
 // drawMesh passes whether its matrix mirrors, and its batch then culls by the mesh and winds by that at the flush,
 // so it never sets the draw state for them, which would move the state's version at every draw; drawBillboard
-// passes that its batch is unlit, for the same reason
-function render3DInstanceSlot(mesh, textureInfo, mirrored, unlit=false)
+// and the particles pass that the batch is of billboards, lit without a direction, for the same reason
+function render3DInstanceSlot(mesh, textureInfo, mirrored, billboard=false)
 {
     const r = render3D;
     if (mesh.instanceCount && (mesh.instanceTextureInfo !== textureInfo || mesh.instanceMirrored !== mirrored
-        || mesh.instanceUnlit !== unlit || render3DStateChanged(mesh.instanceState)))
+        || mesh.instanceBillboard !== billboard || render3DStateChanged(mesh.instanceState)))
         render3DFlushInstances(mesh);
     if (!mesh.instanceCount)
     {
         mesh.instanceTextureInfo = textureInfo;
         mesh.instanceMirrored = mirrored;
-        mesh.instanceUnlit = unlit;
+        mesh.instanceBillboard = billboard;
         mesh.instanceState = render3DCaptureBatchState();
         r.instanceMeshes.push(mesh);
     }
@@ -358,11 +412,12 @@ function render3DFlushInstances(only)
         gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
         gl.bufferData(gl.ARRAY_BUFFER, mesh.instanceData, gl.DYNAMIC_DRAW, 0, count * RENDER3D_INSTANCE_FLOATS);
         const state = mesh.instanceState;
-        if (mesh.instanceMirrored !== undefined) // a drawMesh batch: culled by its mesh, wound by its matrices
+        if (mesh.instanceMirrored !== undefined) // a drawMesh or drawBillboard batch: culled by its mesh, wound by its matrices
             state.cullBackFaces = !mesh.doubleSided, state.mirrored = mesh.instanceMirrored;
-        if (mesh.instanceUnlit) // a batch of sprites
-            state.lighting = false;
-        render3DDrawInstanced(mesh, buffer, count, mesh.instanceTextureInfo, state);
+        // a batch of sprites or particles, round from where each pixel is on its quad
+        mesh.instanceBillboard && render3DBillboardState(state, state.roundLighting ? 2 : 1);
+        try { render3DDrawInstanced(mesh, buffer, count, mesh.instanceTextureInfo, state); }
+        finally { render3DBillboardMode = 0; } // the next draws are surfaces, even after one that threw
     }
     if (!only)
         r.instanceMeshes.length = 0;
@@ -378,7 +433,7 @@ function render3DFlushInstances(only)
 // draw reads these slots as constant attributes, and in Firefox a draw that reads a constant through a slot whose
 // divisor is set leaves the next batch on that slot reading the wrong values
 // colorBuffer holds the tint and uv rect apart from the matrices, as an InstancedMesh3D keeps them
-function render3DDrawInstanced(mesh, buffer, count, textureInfo, state, colorBuffer)
+function render3DDrawInstanced(mesh, buffer, count, textureInfo, state, colorBuffer, dataBuffer)
 {
     const gl = glContext, matrixBytes = RENDER3D_MATRIX_FLOATS * 4;
     for (const [location, size, offset] of RENDER3D_INSTANCE_ATTRIBS)
@@ -390,13 +445,34 @@ function render3DDrawInstanced(mesh, buffer, count, textureInfo, state, colorBuf
         gl.enableVertexAttribArray(location);
         gl.vertexAttribDivisor(location, 1);
     }
-    render3DSetDrawUniforms(RENDER3D_IDENTITY, textureInfo, WHITE, RENDER3D_FULL_UV_RECT, state);
-    render3DBindMesh(mesh);
-    gl.drawElementsInstanced(gl.TRIANGLES, mesh.bufferCount, mesh.indexType, 0, count);
-    for (const [location] of RENDER3D_INSTANCE_ATTRIBS)
+    if (dataBuffer)
     {
-        gl.disableVertexAttribArray(location);
-        gl.vertexAttribDivisor(location, 0);
+        // each instance's data on slot 8, its divisor only while its array is on, as for the others
+        gl.bindBuffer(gl.ARRAY_BUFFER, dataBuffer);
+        gl.vertexAttribPointer(8, 4, gl.FLOAT, false, 16, 0);
+        gl.enableVertexAttribArray(8);
+        gl.vertexAttribDivisor(8, 1);
+    }
+    try
+    {
+        render3DSetDrawUniforms(RENDER3D_IDENTITY, textureInfo, WHITE, RENDER3D_FULL_UV_RECT, state);
+        render3DBindMesh(mesh);
+        gl.drawElementsInstanced(gl.TRIANGLES, mesh.bufferCount, mesh.indexType, 0, count);
+    }
+    finally
+    {
+        // off even when the uniforms throw, a debug assert or a shader that fails to compile, or the next plain
+        // draws read these slots through their divisors
+        for (const [location] of RENDER3D_INSTANCE_ATTRIBS)
+        {
+            gl.disableVertexAttribArray(location);
+            gl.vertexAttribDivisor(location, 0);
+        }
+        if (dataBuffer)
+        {
+            gl.disableVertexAttribArray(8);
+            gl.vertexAttribDivisor(8, 0);
+        }
     }
     ++drawCount;
     primitiveCount += mesh.bufferCount / 3 * count;
@@ -467,7 +543,7 @@ function render3DLightCone(light)
 }
 
 // unit circle directions for a number of sides, [cos, sin, cos, sin, ...] including the closing point, cached
-const render3DCircleCache = new Map;
+const render3DCircleCache = /* @__PURE__ */ new Map;
 function render3DCircle(sides)
 {
     sides |= 0;
@@ -516,14 +592,18 @@ class Render3DPlugin
     constructor()
     {
         ASSERT(!render3D, 'Render3D plugin already initialized');
+        // one made again in a release build, as in a scene's enter, takes the old one's place: what the old one made
+        // on the GPU is given back, and the count of lost contexts goes on, so a mesh uploaded before is not current
+        const old = render3D;
+        old && render3DFreeGL(old);
         render3D = this;
         // the draw state, read at each draw through the accessors below the constructor
         /** @type {Render3DDrawState} */
         this.drawState = {blend: false, additive: false, depthTest: true, depthWrite: true, cullBackFaces: false,
             mirrored: false, lighting: true, emissive: 0, receiveShadow: true, specular: 0, pixelated: false,
             shader: undefined, normalMap: undefined, normalScale: 1, shininess: 16, reflectivity: 0,
-            emissiveMap: undefined, emissiveMapColor: WHITE, environmentMap: undefined, emissiveR: 1, emissiveG: 1,
-            emissiveB: 1};
+            emissiveMap: undefined, emissiveMapColor: WHITE, environmentMap: undefined, roundLighting: false,
+            emissiveR: 1, emissiveG: 1, emissiveB: 1};
         /** @property {number} - Goes up when a draw state field changes, so a batch sees at a glance that none did */
         this.stateVersion = 0;
         ASSERT(Object.keys(render3DCaptureBatchState()).join() === [...RENDER3D_STATE_FIELDS, 'version'].join(),
@@ -611,7 +691,9 @@ class Render3DPlugin
         /** @property {Function|undefined} - Draw see through things here, like glows, billboards and soft shadows
          *  @type {Function|undefined} */
         this.onRenderTransparent = undefined;
-        /** @property {Mesh|undefined} - Sky dome from buildSky or setSky, drawn around the camera behind everything
+        /** @property {Mesh|undefined} - Sky dome from buildSky or setSky, drawn around the camera behind everything;
+         *  it sits between the clip planes, so an orthographic view wider than about (near + far) across leaves its
+         *  corners the clear color: a far plane further out, a sky box or a clear color of the sky's suits one
          *  @type {Mesh|undefined} */
         this.sky = undefined;
         /** @property {CubeMap|undefined} - A cube map drawn as the sky, behind everything, in place of the sky dome;
@@ -692,11 +774,15 @@ class Render3DPlugin
         this.currentProgram = undefined; // the program in use during a pass, a Shader's or the main one
         this.lightCount = 0;         // Light3D objects sent this pass
         /** @type {WebGLProgram|undefined} */
-        this.shadowShader = undefined;
+        this.shadowShader = undefined; // the plugin's own depth program
+        /** @type {WebGLProgram|undefined} */
+        this.shadowProgram = undefined; // the depth program in use during a shadow or depth pass, a Shader's or its own
+        /** @type {Matrix4} */
+        this.shadowPassMatrix = this.shadowMatrix; // the matrix the depth pass draws with, the light's or the camera's
         /** @type {WebGLVertexArrayObject|undefined} */
         this.vao = undefined;
         /** @type {Set<CubeMap>} */
-        this.cubeCaptures = new Set;  // the cube maps capture asked to draw in the next pass
+        this.cubeCaptures = old ? old.cubeCaptures : new Set;  // the cube maps capture asked to draw in the next pass, the old one's kept
         /** @type {CubeMap|undefined} */
         this.capturingCube = undefined; // the cube map being drawn, which nothing may read meanwhile
         /** @type {WebGLFramebuffer|undefined} */
@@ -726,7 +812,9 @@ class Render3DPlugin
         this.cameraDepthWidth = 0;
         this.cameraDepthHeight = 0;
         this.depthPass = false; // drawing the camera's depth, a shadow pass seen from the camera
-        this.contextGeneration = 0;  // counts context losses, a mesh uploaded under an older one uploads again
+        /** @type {number} */
+        this.contextGeneration = old?.contextGeneration ?? 0; // counts context losses, a mesh uploaded under an
+                                                              // older one uploads again
         /** @type {WeakMap<WebGLProgram, Object<string, WebGLUniformLocation|null>>} */
         this.uniforms = new WeakMap; // uniform locations by program, weak so a freed one goes with it
         /** @type {Object<string, Array<number>>} */
@@ -755,23 +843,29 @@ class Render3DPlugin
         this.streamCount = 0;
         /** @type {TextureInfo|undefined} */
         this.streamTileInfo = undefined;
-        /** @type {Object|undefined} */
+        /** @type {Render3DBatchState|undefined} */
         this.streamState = undefined; // captured state the pending batch was drawn under, render3DCaptureBatchState's
-        this.streamUnlit = false;     // the pending batch is drawn unlit whatever that state says, billboards are
+        this.streamBillboard = false; // the pending batch is of billboards, lit without a direction
         /** @type {Mesh|undefined} */
         this.capture = undefined;     // the mesh a bake is filling
-        /** @type {Array<{distance: number, state: Object, draw: function(): void}>|undefined} */
+        /** @type {Array<{distance: number, state: Render3DBatchState, draw: function(): void}>|undefined} */
         this.transparentQueue = undefined; // draws queued during the transparent stage, replayed far to near
 
         render3DInitGL();
-        engineAddPlugin(undefined, render3DRender, render3DContextLost, render3DContextRestored, render3DPreRender);
+        render3DPluginAdded || engineAddPlugin(undefined, render3DRender, render3DContextLost, render3DContextRestored,
+            render3DPreRender, render3DGridRelease);
+        render3DPluginAdded = true;
+        engineObjectsPhysicsDone = render3DGridPhysicsDone;
+        // a level shape moved by its velocity, a lift, moves before what stands on it, whatever the list order
+        engineObjectsMovesFirst = ()=> render3DLevel.filter((level)=> !level.destroyed &&
+            (level.velocity3D.x || level.velocity3D.y || level.velocity3D.z));
     }
 
     ///////////////////////////////////////////////////////////////////////////
     // Draw state: each field an accessor over drawState, whose setter moves stateVersion only on a real change
 
     /** Apply lighting, when false draws plain vertex color times texture and casts no shadow;
-     *  off for billboards, lines, ribbons and soft discs, an object sets emissive instead
+     *  off for lines, ribbons, soft discs and additive billboards, an object sets emissive instead
      *  @return {boolean} */
     get lighting() { return this.drawState.lighting; }
     set lighting(v) { const d = this.drawState; d.lighting === v || (d.lighting = v, ++this.stateVersion); }
@@ -823,7 +917,7 @@ class Render3DPlugin
     set shininess(v) { const d = this.drawState; d.shininess === v || (d.shininess = v, ++this.stateVersion); }
 
     /** Normal map for the next draws, set from each object's normalMap
-     *  @return {TextureInfo|undefined} */
+     *  @return {TextureInfo|TileInfo|undefined} */
     get normalMap() { return this.drawState.normalMap; }
     set normalMap(v) { const d = this.drawState; d.normalMap === v || (d.normalMap = v, ++this.stateVersion); }
 
@@ -838,7 +932,7 @@ class Render3DPlugin
     set reflectivity(v) { const d = this.drawState; d.reflectivity === v || (d.reflectivity = v, ++this.stateVersion); }
 
     /** Emissive map for the next draws, set from each object's emissiveMap
-     *  @return {TextureInfo|undefined} */
+     *  @return {TextureInfo|TileInfo|undefined} */
     get emissiveMap() { return this.drawState.emissiveMap; }
     set emissiveMap(v) { const d = this.drawState; d.emissiveMap === v || (d.emissiveMap = v, ++this.stateVersion); }
 
@@ -848,14 +942,21 @@ class Render3DPlugin
     set environmentMap(v)
     { const d = this.drawState; d.environmentMap === v || (d.environmentMap = v, ++this.stateVersion); }
 
+    /** Light the next billboards as if they bulge toward the camera like a ball, lit on the side toward each light,
+     *  in place of the same all over; set from each object's roundLighting, a normal map overrides it
+     *  @return {boolean} */
+    get roundLighting() { return this.drawState.roundLighting; }
+    set roundLighting(v)
+    { const d = this.drawState; d.roundLighting === v || (d.roundLighting = v, ++this.stateVersion); }
+
     /** Multiplies the emissive map, set from each object's emissiveMapColor; compared by its rgb, so a Color
-     *  changed in place is seen when it is set again, and undefined is white
+     *  changed in place is seen when it is set again, and set to undefined it is white, so it is always a Color
      *  @return {Color} */
     get emissiveMapColor() { return this.drawState.emissiveMapColor; }
     set emissiveMapColor(v)
     {
         const d = this.drawState, c = v || WHITE;
-        d.emissiveMapColor = v;
+        d.emissiveMapColor = c;
         if (c.r !== d.emissiveR || c.g !== d.emissiveG || c.b !== d.emissiveB)
             d.emissiveR = c.r, d.emissiveG = c.g, d.emissiveB = c.b, ++this.stateVersion;
     }
@@ -932,7 +1033,8 @@ class Render3DPlugin
         const clip = this.worldToClip(pos);
         if (!clip)
             return;
-        return vec2((clip.x + 1) / 2 * canvasSize.x, (1 - clip.y) / 2 * canvasSize.y);
+        // in the pixel convention mousePosScreen has, a pixel's middle at its whole number
+        return vec2((clip.x + 1) / 2 * canvasSize.x - .5, (1 - clip.y) / 2 * canvasSize.y - .5);
     }
 
     /** Get the world ray under a screen position, for clicking on things in 3D
@@ -948,8 +1050,9 @@ class Render3DPlugin
         const aspect = width / height, camera = this.camera;
         // bring the matrices up to date for this canvas, so worldToScreen and this agree on where things are
         this.updateMatrices(aspect);
-        const clipX = screenPos.x / width * 2 - 1;
-        const clipY = 1 - screenPos.y / height * 2;
+        // through the middle of the pixel, which mousePosScreen gives as a whole number
+        const clipX = (screenPos.x + .5) / width * 2 - 1;
+        const clipY = 1 - (screenPos.y + .5) / height * 2;
         // the screen offset moves a parallel ray's origin, or bends a perspective ray's direction
         const h = camera.orthographic ? camera.orthographic / 2 : tan(camera.fov / 2);
         const offset = this.cameraRight.scale(clipX * h * aspect).add(this.cameraUp.scale(clipY * h));
@@ -973,20 +1076,27 @@ class Render3DPlugin
 
     /** Find the nearest object under a screen position or along a ray, for clicking on things
      *  - A mesh is hit on its triangles, the ones that face the ray as they are drawn, both sides of a doubleSided
-     *    mesh; a sprite is hit as the quad it draws, and a height map or a voxel map on its surface
+     *    mesh; a sprite is hit as the quad it draws, and a height map, voxel map or mesh collider on its surface
+     *  - A glTF model or an attached prefab in the list is hit through its parts and is the object given back, with
+     *    the part hit as part; a part is hit only through its owner, so a list that leaves a player out never hits
+     *    its model
      *  - engineObjectsRaycast3D is the other half of this, every object along a ray instead of the nearest
      *  @param {Vector2|Ray3D} from - A screen position like mousePosScreen, or a ray to look along
-     *  @param {Array<EngineObject>} [objects] - Defaults to every object; only those with a mesh or a sprite count
-     *  @return {{object: EngineObject3D, distance: number}|undefined} */
+     *  @param {Array<EngineObject>} [objects] - Defaults to every object; only those with a mesh or a sprite count,
+     *    and the height maps, voxel maps and mesh colliders, on their surfaces
+     *  @return {{object: EngineObject3D, distance: number, part: EngineObject3D}|undefined} - part is what was hit,
+     *    the object or a part of it */
     pick(from, objects=engineObjects)
     {
         const ray = from instanceof Ray3D ? from : this.screenToRay(from);
         let nearest;
         for (const o of objects)
         {
-            const distance = render3DRaycastObject(ray, o);
-            if (distance !== undefined && (!nearest || distance < nearest.distance))
-                nearest = {object: /** @type {EngineObject3D} */ (o), distance}; // only a 3D object has a distance
+            if (/** @type {EngineObject3D} */ (o).drawOwner)
+                continue; // a model's part, hit through its model
+            const hit = render3DRaycastOwned(ray, o);
+            if (hit && (!nearest || hit.distance < nearest.distance)) // only a 3D object is hit
+                nearest = {object: /** @type {EngineObject3D} */ (o), distance: hit.distance, part: hit.part};
         }
         return nearest;
     }
@@ -1066,7 +1176,7 @@ class Render3DPlugin
             return this.queueTransparent(m.getTranslation(), ()=> this.drawMesh(mesh, m, tileInfo, c));
         }
         if (!render3DCanDraw()) return;
-        if (this.shadowPass && !this.lighting) return; // unlit things cast no shadow
+        if (this.shadowPass && !this.depthPass && !this.lighting) return; // unlit casts no shadow, but is in the depth
         render3DMeshUpload(mesh);
         if (!mesh.bufferCount) return;
         const m = matrix.m;
@@ -1118,8 +1228,12 @@ class Render3DPlugin
             let x = 0, y = 0, z = 0;
             for (const p of points)
                 x += p.x, y += p.y, z += p.z;
+            // a single normal, uv or color is copied as every other queued draw copies its own, so a scratch value
+            // reused does not replay every strip with its last value; arrays are read as they are, see above
+            const n = isArray(normals) ? normals : normals?.copy(), u = isArray(uvs) ? uvs : uvs?.copy();
+            const c = isArray(colors) ? colors : colors?.copy();
             return this.queueTransparent(vec3(x, y, z).scale(1 / points.length),
-                ()=> this.drawStrip(points, normals, uvs, colors, tileInfo));
+                ()=> this.drawStrip(points, n, u, c, tileInfo));
         }
         ASSERT(isArray(points) && points.length > 2, 'strip needs at least 3 points');
         const n = points.length, count = render3DStripCount(n);
@@ -1154,9 +1268,14 @@ class Render3DPlugin
     {
         if (!this.streamCount || !render3DCanDraw()) return;
         const gl = glContext;
-        if (this.streamUnlit)
-            this.streamState.lighting = false; // its own copy of the state
-        render3DSetDrawUniforms(RENDER3D_IDENTITY, this.streamTileInfo, WHITE, RENDER3D_FULL_UV_RECT, this.streamState);
+        // billboards, round from the bent normals their corners were written with
+        this.streamBillboard && render3DBillboardState(this.streamState, this.streamState.roundLighting ? 0 : 1);
+        try
+        {
+            render3DSetDrawUniforms(RENDER3D_IDENTITY, this.streamTileInfo, WHITE, RENDER3D_FULL_UV_RECT,
+                this.streamState);
+        }
+        finally { render3DBillboardMode = 0; }
         render3DBindVertexBuffer(this.streamBuffer);
         gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.streamFloats, 0, this.streamCount * RENDER3D_VERTEX_FLOATS);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, this.streamCount);
@@ -1193,7 +1312,7 @@ class Render3DPlugin
     {
         const opaque = [], transparent = [];
         for (const o of objects)
-            (o.transparent || render3DSetting(o, 'additive') ? transparent : opaque).push(o);
+            (render3DSetting(o, 'transparent') || render3DSetting(o, 'additive') ? transparent : opaque).push(o);
 
         isDefault && (this.skyBox && this.skyBox !== this.capturingCube || this.sky) && this.drawSky();
 
@@ -1282,9 +1401,10 @@ class Render3DPlugin
             return; // a plain return, so the method is typed void and a subclass may override it so
         if (!this.sky) return; // a sky box that could not draw, with no dome to draw instead
         // the dome only has to sit between the clip planes, the pass draws it first with no depth test;
-        // a far plane at Infinity has no midpoint, so put it a long way out instead
+        // a far plane at Infinity has no midpoint, so put it a long way out instead; an orthographic camera's near
+        // plane may be at or behind it, which would make it nothing or turn it inside out, so then half way to far
         const {near, far} = this.camera;
-        const radius = far == Infinity ? near * 1e4 : (near + far) / 2;
+        const radius = far == Infinity ? max(near, 1) * 1e4 : near > 0 ? (near + far) / 2 : far / 2;
         render3DWithState({lighting: false, blend: false, depthTest: false, depthWrite: false, fogEnd: 0, shader: undefined,
             emissiveMap: undefined}, ()=>
             this.drawMesh(this.sky, buildMatrix(this.camera.pos, undefined, vec3(radius))));
@@ -1381,7 +1501,12 @@ class Render3DPlugin
         this.drawMesh(this.sphereMesh, buildMatrix(pos, undefined, vec3(size)), undefined, color);
     }
 
-    /** Draw a flat square that always faces the camera, unlit so it keeps its own colors
+    /** Draw a flat square that always faces the camera
+     *  - Lit with no direction, since it always faces the camera: each light by how near it is, the sun where its
+     *    light reaches, the ambient and the shadows, the same from any side, so a cloud is brighter by a light in
+     *    it; with roundLighting it is lit as a ball, bright on the side toward each light, and with a normal map
+     *    as a card facing the camera; no specular or reflection
+     *  - An additive one is light of its own and stays unlit, and emissive 1 keeps its own colors
      *  - Draw it from onRenderTransparent or a transparent object so it can fade
      *  @param {Vector3} pos - Center
      *  @param {Vector2} [size] - World units
@@ -1401,22 +1526,22 @@ class Render3DPlugin
             return this.queueTransparent(p, ()=> this.drawBillboard(p, s, tileInfo, c, angle, upright));
         }
 
-        // unlit on screen, in the shadow map the object's flag decides; the batch is told, the draw state is not
+        // lit as a billboard on screen, in the shadow map as anything; the batch is told, the draw state is not
         // set, which would move its version at every sprite
-        const unlit = !this.shadowPass;
+        const billboard = !this.shadowPass;
         if (!this.blend && this.depthTest && this.instancing)
         {
             // an opaque sprite is one more instance of the shared quad, as a mesh's uses are: every sprite of a
             // sheet is one instanced draw at the end of the stage, with nothing written per corner; the shader
             // drops its see through texels, so it needs no sorting
-            if (!render3DCanDraw() || this.shadowPass && !this.lighting) return; // unlit things cast no shadow
+            if (!render3DCanDraw() || this.shadowPass && !this.depthPass && !this.lighting) return; // unlit: in depth, no shadow
             if (this.frustumCulling && !render3DSphereVisible(pos.x, pos.y, pos.z, hypot(size.x, size.y) / 2))
                 return;
             const quad = this.billboardMesh, cb = this.cameraBack, uv = render3DGetTileUVs(tileInfo);
             render3DMeshUpload(quad);
             // the quad's half axes, doubled for its unit square
             const a = render3DBillboardAxes(size, angle, upright);
-            const k = render3DInstanceSlot(quad, render3DTextureOf(tileInfo), false, unlit), data = quad.instanceData;
+            const k = render3DInstanceSlot(quad, render3DTextureOf(tileInfo), false, billboard), data = quad.instanceData;
             data[k]    = a[0] * 2; data[k+1]  = a[1] * 2; data[k+2]  = a[2] * 2; data[k+3]  = 0;
             data[k+4]  = a[3] * 2; data[k+5]  = a[4] * 2; data[k+6]  = a[5] * 2; data[k+7]  = 0;
             data[k+8]  = cb.x;     data[k+9]  = cb.y;     data[k+10] = cb.z;     data[k+11] = 0;
@@ -1428,7 +1553,7 @@ class Render3DPlugin
 
         // one that blends is drawn in its sorted place: the quad's six stream vertices written straight in with no
         // vectors made, for sprites that blend, and for particles when instancing is off
-        const uvRect = render3DBeginStrip(6, tileInfo, unlit);
+        const uvRect = render3DBeginStrip(6, tileInfo, billboard);
         if (!uvRect) return;
         const a = render3DBillboardAxes(size, angle, upright);
         const rx = a[0], ry = a[1], rz = a[2], ux = a[3], uy = a[4], uz = a[5];
@@ -1437,13 +1562,29 @@ class Render3DPlugin
         const floats = this.streamFloats, ints = this.streamInts, stride = RENDER3D_VERTEX_FLOATS;
         let j = this.streamCount * stride;
         this.streamCount += 6;
+        // the normal at each corner: facing the camera, or for round lighting bent out along the quad's own right
+        // and up, which the GPU blends across it into the bulge the shader makes from an instance's own uvs
+        // a normal map lights it as a card facing the camera, with no bend
+        // a normal map makes it a card once it is drawn with one, as render3DSetMaterialUniforms decides, and an
+        // instanced billboard is lit
+        const mapped = this.normalScale && render3DTextureOf(this.normalMap)?.glTexture;
+        const round = billboard && this.roundLighting && !mapped, kr = round ? 1 / (hypot(rx, ry, rz) || 1) : 0;
+        const ku = round ? 1 / (hypot(ux, uy, uz) || 1) : 0;
+        // the bend toward the right and toward the top, the left and the bottom the other way
+        const bx = rx * kr, by = ry * kr, bz = rz * kr, cx = ux * ku, cy = uy * ku, cz = uz * ku;
+        const tx = n.x + cx, ty = n.y + cy, tz = n.z + cz, dx = n.x - cx, dy = n.y - cy, dz = n.z - cz;
         // the corners in strip order with the repeats: top left twice, bottom left, top right, bottom right twice
-        render3DWriteVertex(floats, ints, j, x - rx + ux, y - ry + uy, z - rz + uz, n, u0, v0, rgba);
-        render3DWriteVertex(floats, ints, j += stride, x - rx + ux, y - ry + uy, z - rz + uz, n, u0, v0, rgba);
-        render3DWriteVertex(floats, ints, j += stride, x - rx - ux, y - ry - uy, z - rz - uz, n, u0, v1, rgba);
-        render3DWriteVertex(floats, ints, j += stride, x + rx + ux, y + ry + uy, z + rz + uz, n, u1, v0, rgba);
-        render3DWriteVertex(floats, ints, j += stride, x + rx - ux, y + ry - uy, z + rz - uz, n, u1, v1, rgba);
-        render3DWriteVertex(floats, ints, j += stride, x + rx - ux, y + ry - uy, z + rz - uz, n, u1, v1, rgba);
+        meshWriteVertex(floats, ints, j, x - rx + ux, y - ry + uy, z - rz + uz, tx - bx, ty - by, tz - bz, u0, v0, rgba);
+        meshWriteVertex(floats, ints, j += stride, x - rx + ux, y - ry + uy, z - rz + uz, tx - bx, ty - by, tz - bz,
+            u0, v0, rgba);
+        meshWriteVertex(floats, ints, j += stride, x - rx - ux, y - ry - uy, z - rz - uz, dx - bx, dy - by, dz - bz,
+            u0, v1, rgba);
+        meshWriteVertex(floats, ints, j += stride, x + rx + ux, y + ry + uy, z + rz + uz, tx + bx, ty + by, tz + bz,
+            u1, v0, rgba);
+        meshWriteVertex(floats, ints, j += stride, x + rx - ux, y + ry - uy, z + rz - uz, dx + bx, dy + by, dz + bz,
+            u1, v1, rgba);
+        meshWriteVertex(floats, ints, j += stride, x + rx - ux, y + ry - uy, z + rz - uz, dx + bx, dy + by, dz + bz,
+            u1, v1, rgba);
     }
 
     /** Draw a quad from four corners in loop order, counter clockwise seen from the front, a is the top left of the texture
@@ -1483,6 +1624,7 @@ class Render3DPlugin
      *  @param {Color} [color] */
     drawLine(posA, posB, width=.1, color=WHITE)
     {
+        ASSERT(isNumber(width), 'drawLine: width must be a number, it comes before the color', width);
         this.drawRibbon([posA, posB], width, undefined, color);
     }
 
@@ -1538,6 +1680,7 @@ class Render3DPlugin
     drawSoftDisc(pos, size=1, color=WHITE, normal=this.cameraBack, sides=16)
     {
         render3DAssertBlending();
+        ASSERT(sides >= 3 && normal.lengthSquared() > 0, 'drawSoftDisc: sides is 3 or more and normal not zero');
         if (this.transparentQueue && !this.capture)
         {
             const p = pos.copy(), c = color.copy(), n = normal.copy(); // copies, the queue replays later
@@ -1651,6 +1794,8 @@ class Camera3D
      *  @return {Matrix4} */
     getProjectionMatrix(aspect)
     {
+        ASSERT(aspect > 0 && (this.orthographic > 0 || this.fov > 0),
+            'Camera3D: the aspect and the fov, or orthographic, must be above 0', aspect, this.fov);
         const h = this.orthographic / 2, w = h * aspect;
         return h ? Matrix4.orthographic(-w, w, -h, h, this.near, this.far) :
             Matrix4.perspective(this.fov, aspect, this.near, this.far);
@@ -1725,28 +1870,61 @@ const RENDER3D_ATTRIBS = [[0, 3, 5126, false, 0], [1, 3, 5126, false, 12], [2, 2
 // the normal matrix comes from the model matrix here: each column over its squared length, which is the inverse
 // transpose of any rotation and scale, mirrored or not, and skips a 3x3 inverse per draw on the CPU; a sheared
 // matrix, one built by multiplying rotations with scales between them, gets normals that are only close
-const RENDER3D_VERTEX_SOURCE =
-    '#version 300 es\n' +
-    'precision highp float;' +
-    'uniform mat4 viewProj,lightViewProj;' +
-    RENDER3D_VERTEX_INPUTS +
-    'out vec3 P,N;out vec2 T,L;out vec4 C,S;' +
-    'void main(){' +
-    'vec4 w=mat4(m0,m1,m2,m3)*vec4(p,1.);' +
-    'gl_Position=viewProj*w;' +
-    'P=w.xyz;' +
+// the world normal, worked out in the vertex stage of the shaded and the depth programs
+const RENDER3D_VERTEX_NORMAL =
     'vec3 c0=m0.xyz,c1=m1.xyz,c2=m2.xyz;' +
-    'N=mat3(c0/max(dot(c0,c0),1e-20),c1/max(dot(c1,c1),1e-20),c2/max(dot(c2,c2),1e-20))*n;' +
-    'T=uvRect.xy+t*uvRect.zw;' +
-    'L=t;' +
-    'C=c*tint;' +
-    'S=lightViewProj*w;' +
-    '}';
+    'N=mat3(c0/max(dot(c0,c0),1e-20),c1/max(dot(c1,c1),1e-20),c2/max(dot(c2,c2),1e-20))*n;';
+
+// the names a Shader's vertex code can use; the sampler's precision is the stages' default, so it links with the
+// fragment stage's tex, and C is the vertex color the fragment stage gets, in the depth program a global of its own
+const RENDER3D_VERTEX_SNIPPET_NAMES =
+    'uniform float iTime;uniform vec3 iResolution,cameraPos;uniform sampler2D tex;\n' +
+    '#define iChannel0 tex\n' +
+    '#define localUV t\n' +
+    '#define vertexColor C\n' +
+    '#define modelMatrix mat4(m0,m1,m2,m3)\n';
+
+// given a Shader's vertex code, its mainVertex moves the world position and normal after the model matrix, with the
+// color worked out first so it can change it, and the rest uses what it gives; without, the source is as it was
+function render3DVertexSource(vertexCode, declarations='')
+{
+    return '#version 300 es\n' +
+        'precision highp float;' +
+        'uniform mat4 viewProj,lightViewProj;' +
+        RENDER3D_VERTEX_INPUTS +
+        'out vec3 P,N;out vec2 T,L;out vec4 C,S;' +
+        (vertexCode ?
+            'void mainVertex(inout vec3,inout vec3);' +
+            'void main(){' +
+            'vec4 w=mat4(m0,m1,m2,m3)*vec4(p,1.);' +
+            RENDER3D_VERTEX_NORMAL +
+            'T=uvRect.xy+t*uvRect.zw;' +
+            'L=t;' +
+            'C=c*tint;' +
+            'vec3 q=w.xyz;mainVertex(q,N);w=vec4(q,1.);' +
+            'gl_Position=viewProj*w;' +
+            'P=q;' +
+            'S=lightViewProj*w;' +
+            '}\n' + RENDER3D_VERTEX_SNIPPET_NAMES + declarations + vertexCode + '\n'
+        :
+            'void main(){' +
+            'vec4 w=mat4(m0,m1,m2,m3)*vec4(p,1.);' +
+            'gl_Position=viewProj*w;' +
+            'P=w.xyz;' +
+            RENDER3D_VERTEX_NORMAL +
+            'T=uvRect.xy+t*uvRect.zw;' +
+            'L=t;' +
+            'C=c*tint;' +
+            'S=lightViewProj*w;' +
+            '}');
+}
+const RENDER3D_VERTEX_SOURCE = /* @__PURE__ */ render3DVertexSource();
 
 // the names a Shader's snippet can use in 3D, over the plugin's own uniforms and varyings
 const RENDER3D_SNIPPET_NAMES =
-    'uniform float iTime;uniform vec3 iResolution;\n' +
+    'uniform float iTime;uniform vec3 iResolution;uniform mat4 viewProj;\n' + // viewProj the vertex stage's, shared
     '#define iChannel0 tex\n' +
+    '#define viewProjection viewProj\n' +
     '#define localUV L\n' +
     '#define worldPos P\n' +
     '#define worldNormal N\n' +
@@ -1756,7 +1934,8 @@ const RENDER3D_SNIPPET_NAMES =
     '#define ambientGroundColor ambientGround.rgb\n' +
     '#define lightCount extraLightCount\n' +
     '#define lights extraLights\n' +
-    '#define lightColors extraLightColors\n';
+    '#define lightColors extraLightColors\n' +
+    '#define lightCones extraLightCones\n';
 
 // the fragment shader; given a Shader's snippet, its mainImage replaces the texture sample and all else is the same,
 // and a mainNormal in it bends the normal after the normal map, before all the lighting reads it
@@ -1765,11 +1944,13 @@ const RENDER3D_SNIPPET_NAMES =
 //   fogFade (x = fogFadeStart, y = fogFadeEnd, 0 skips the fade, z = 1 measures fog along the view),
 //   cameraPos, cameraDir (the view's forward), tex, shadowMap, shadowParams (x = shadows on, y = bias, z = blur step in texture space,
 //   w = how the draw finishes: 1 opaque and alpha tested, 0 blended, -1 additive),
-//   materialParams (x = normal map scale, 0 skips it, y = shininess, z = reflectivity), emissiveTint (rgb, a = the
+//   materialParams (x = normal map scale, 0 skips it, y = shininess, z = reflectivity, w = how a billboard is lit,
+//   see render3DBillboardMode), emissiveTint (rgb, a = the
 //   emissive map is on), skyTop, skyHorizon, skyBottom (what a reflection shows), normalTex, emissiveTex
-function render3DFragmentSource(fragmentCode)
+function render3DFragmentSource(fragmentCode, declarations='')
 {
-    const hasNormal = /\bmainNormal\s*\(/.test(fragmentCode || '');
+    // named in code, not in a comment, or it would be declared and called with nothing to link
+    const hasNormal = /\bmainNormal\s*\(/.test((fragmentCode || '').replace(/\/\*[\s\S]*?\*\/|\/\/.*/g, ''));
     return '#version 300 es\n' +
         'precision highp float;' +
         'uniform vec4 lightDir,lightColor,ambientFog,ambientGround,fogColor,shadowParams,fogFade;' +
@@ -1815,6 +1996,14 @@ function render3DFragmentSource(fragmentCode)
         'vec3 m=texture(normalTex,T).xyz*2.-1.;' +
         'm.xy*=materialParams.x;' +
         'return normalize((u*m.x-v*m.y)*inversesqrt(k)+n*m.z);}' +
+        // a billboard lit round: bent out toward where the pixel is on its quad, from the quad's own uvs and the same
+        // frame, as the bent corner normals of one in the stream blend across it
+        'vec3 roundNormal(vec3 n){' +
+        'vec3 p1=dFdx(P),p2=dFdy(P);vec2 t1=dFdx(L),t2=dFdy(L);' +
+        'vec3 a=cross(p2,n),b=cross(n,p1),u=a*t1.x+b*t2.x,v=a*t1.y+b*t2.y;' +
+        'if(dot(u,u)<=0.||dot(v,v)<=0.)return n;' +
+        'vec2 q=L*2.-1.;' +
+        'return normalize(n+normalize(u)*q.x+normalize(v)*q.y);}' +
         // a snippet's mainImage is declared here and written after main, so a define in it can not reach main
         (fragmentCode ? 'void mainImage(out vec4,vec2);' : '') +
         (hasNormal ? 'void mainNormal(inout vec3);' : '') +
@@ -1826,14 +2015,18 @@ function render3DFragmentSource(fragmentCode)
         'if(e<1.){' +
         'vec3 n=dot(N,N)>0.?normalize(N):vec3(0,1,0);' +
         'if(!gl_FrontFacing)n=-n;' + // only a double sided mesh shows a back face, light it on the side that is seen
-        'if(materialParams.x!=0.)n=normalMapNormal(n);' +
+        // materialParams.w: 0 a surface, 1 a billboard lit with no direction, 2 one lit round; a normal map makes a
+        // billboard a card facing the camera, lit as a surface
+        // a Shader's mainNormal lights it as a surface too, so it has a normal to bend
+        (hasNormal ? 'float bm=0.;' : 'float bm=materialParams.x!=0.?0.:materialParams.w;') +
+        'if(materialParams.x!=0.)n=normalMapNormal(n);else if(bm==2.)n=roundNormal(n);' +
         (hasNormal ? 'mainNormal(n);n=normalize(n);' : '') +
-        'float nl=dot(n,-lightDir.xyz);' +
+        'float nl=bm==1.?1.:dot(n,-lightDir.xyz);' +
         // the shadow is the sun's, or one spotlight's: shadowParams.x is 1 for the sun, 2 and up for that Light3D
         'float sh=shadow(),s=shadowParams.x<1.5?sh:1.;' +
         'int si=int(shadowParams.x+.5)-2;' +
         // the ambient: one color, or blended from the ground color below to the sky color above by the way the face points
-        'vec3 l=(ambientGround.a>0.?mix(ambientGround.rgb,ambientFog.rgb,n.y*.5+.5):ambientFog.rgb)+lightColor.rgb*max(nl,0.)*s;' +
+        'vec3 l=(ambientGround.a>0.?mix(ambientGround.rgb,ambientFog.rgb,bm==1.?.5:n.y*.5+.5):ambientFog.rgb)+lightColor.rgb*max(nl,0.)*s;' +
         // the Light3D objects: a point light falls off with distance, a directional one does not and carries the
         // direction toward it in xyz, marked by a negative radius; each adds its own highlight when there is a strength
         'vec3 eye=lightColor.a>0.?normalize(cameraPos-P):vec3(0),sp=vec3(0);' +
@@ -1845,7 +2038,7 @@ function render3DFragmentSource(fragmentCode)
         'float d=length(v);' +
         'float a=directional?1.:max(0.,1.-d/L.w);' +
         'v/=max(d,1e-6);' +
-        'float ln=dot(n,v);' +
+        'float ln=bm==1.?1.:dot(n,v);' +
         'vec3 lc=extraLightColors[i].rgb*extraLightColors[i].a*a*a;' +
         // a spotlight's cone: full where its fade starts, nothing at its edge, smooth between; 1 with no cone
         'vec4 K=extraLightCones[i];' +
@@ -1889,7 +2082,7 @@ function render3DFragmentSource(fragmentCode)
         'if(shadowParams.w>0.&&t.a<.5)discard;' +
         'o=vec4(c.rgb,shadowParams.w>0.?1.:c.a);' +
         '}' +
-        (fragmentCode ? '\n' + RENDER3D_SNIPPET_NAMES + fragmentCode + '\n' : '');
+        (fragmentCode ? '\n' + RENDER3D_SNIPPET_NAMES + declarations + fragmentCode + '\n' : '');
 }
 
 // a Shader's 3D program, compiled the first time a draw needs it
@@ -1897,8 +2090,91 @@ function render3DShaderProgram(shader)
 {
     ASSERT(shader instanceof Shader, 'render3D.shader must be a Shader, not the snippet itself');
     shader.program3D || glShaderTrack(shader); // one let go of and drawn again is kept for a lost context again
-    const program = shader.program3D ||= glCreateProgram(RENDER3D_VERTEX_SOURCE, render3DFragmentSource(shader.fragmentCode));
+    // its own uniforms, declared in the stages that use them, and an instance's data when it reads it
+    const program = shader.program3D ||= glCreateProgram(
+        render3DInstanceDataVertex(render3DVertexSource(shader.vertexCode,
+            glUniformDeclarations(shader, shader.vertexCode)),
+            render3DUsesInstanceData(shader.fragmentCode + ' ' + shader.vertexCode), true),
+        render3DInstanceDataFragment(render3DFragmentSource(shader.fragmentCode,
+            glUniformDeclarations(shader, shader.fragmentCode)), render3DUsesInstanceData(shader.fragmentCode)));
     return glFailedPrograms.has(program) ? render3D.program : program; // one that did not build draws as with none
+}
+
+// whether a snippet reads an instance's data, the four numbers an InstancedMesh3D's setDataAt gives each instance;
+// only a program of a Shader that does takes the input, so the plugin's own and every other stay as they were
+const render3DUsesInstanceData = (code)=> /\binstanceData\b/.test(code);
+
+// the vertex stage of a program that reads the data: the input on slot 8, passed on to the fragment stage when
+// it reads it too; slot 8 holds zeros for any draw that is not of a set with data
+function render3DInstanceDataVertex(source, data, passOn)
+{
+    if (!data) return source;
+    return source.replace('void main(){', 'layout(location=8) in vec4 instanceData;' +
+        (passOn ? 'out vec4 instanceDataV;void main(){instanceDataV=instanceData;' : 'void main(){'));
+}
+function render3DInstanceDataFragment(source, data)
+{
+    return data ? source.replace('out vec4 o;', 'out vec4 o;in vec4 instanceDataV;\n#define instanceData instanceDataV\n') :
+        source;
+}
+
+// the depth only program for the shadow map and the camera's depth, same vertex layout; see through pixels cast
+// nothing, so sprites and cut out textures cast their outline, and a blended object faded below half its alpha
+// casts nothing, as it draws; an opaque one draws solid whatever its tint alpha, and casts so; given a Shader's
+// vertex code, its mainVertex moves the vertex as it does on the screen, with the world normal and a color of its own
+function render3DShadowVertexSource(vertexCode, declarations='')
+{
+    return '#version 300 es\n' +
+        'precision highp float;' +
+        'uniform mat4 viewProj;' +
+        RENDER3D_VERTEX_INPUTS +
+        'out vec2 T;out float A;' +
+        (vertexCode ?
+            'vec3 N;vec4 C;void mainVertex(inout vec3,inout vec3);' +
+            'void main(){T=uvRect.xy+t*uvRect.zw;C=c*tint;' +
+            'vec4 w=mat4(m0,m1,m2,m3)*vec4(p,1.);' + RENDER3D_VERTEX_NORMAL +
+            'vec3 q=w.xyz;mainVertex(q,N);A=C.a;gl_Position=viewProj*vec4(q,1.);}\n' +
+            RENDER3D_VERTEX_SNIPPET_NAMES + declarations + vertexCode + '\n'
+        :
+            'void main(){T=uvRect.xy+t*uvRect.zw;A=c.a*tint.a;gl_Position=viewProj*mat4(m0,m1,m2,m3)*vec4(p,1.);}');
+}
+const RENDER3D_SHADOW_FRAGMENT_SOURCE =
+    '#version 300 es\n' +
+    'precision highp float;' +
+    'uniform sampler2D tex;' +
+    'uniform float cut;' + // 1 for a blended batch, cut by its tint and vertex alpha too, 0 by the texture only
+    'in vec2 T;in float A;' +
+    'void main(){if(texture(tex,T).a*mix(1.,A,cut)<.5)discard;}';
+
+// the depth program a draw casts with: a Shader's with vertex code, compiled the first time it casts, or the plugin's
+function render3DShadowProgram(shader)
+{
+    const r = render3D;
+    if (!shader?.vertexCode) return r.shadowShader;
+    shader.shadowProgram3D || glShaderTrack(shader);
+    const program = shader.shadowProgram3D ||= glCreateProgram(render3DInstanceDataVertex(
+        render3DShadowVertexSource(shader.vertexCode, glUniformDeclarations(shader, shader.vertexCode)),
+        render3DUsesInstanceData(shader.vertexCode), false), RENDER3D_SHADOW_FRAGMENT_SOURCE);
+    return glFailedPrograms.has(program) ? r.shadowShader : program; // one that did not build casts as with none
+}
+
+// a uniform's place in the depth program in use
+const render3DShadowUniform = (name)=> render3DUniform(name, render3D.shadowProgram);
+
+// make a depth program current for the shadow map or the camera's depth and send it the pass's matrix, plus for a
+// Shader's the names its vertex code reads, the camera's own place so a vertex moves as it does on the screen
+function render3DUseShadowProgram(program)
+{
+    const gl = glContext, r = render3D;
+    gl.useProgram(r.shadowProgram = program);
+    render3DShadowCut = undefined; // the cut is sent to each program
+    gl.uniformMatrix4fv(render3DUniform('viewProj', program), false, r.shadowPassMatrix.m);
+    if (program === r.shadowShader) return;
+    gl.uniform1f(render3DUniform('iTime', program), time);
+    gl.uniform3f(render3DUniform('iResolution', program), glCanvas.width, glCanvas.height, 1);
+    const c = r.camera.pos;
+    gl.uniform3f(render3DUniform('cameraPos', program), c.x, c.y, c.z);
+    gl.uniform1i(render3DUniform('tex', program), 0);
 }
 
 // make a program current for the pass and send it the pass uniforms: the matrices, the camera and the lights,
@@ -1935,6 +2211,28 @@ function render3DUseProgram(program)
     }
 }
 
+// give back what a renderer made on the GPU, for one that takes its place
+function render3DFreeGL(r)
+{
+    const gl = glContext;
+    if (headlessMode || !gl) return;
+    r.program && gl.deleteProgram(r.program);
+    r.shadowShader && gl.deleteProgram(r.shadowShader);
+    r.vao && gl.deleteVertexArray(r.vao);
+    r.streamBuffer && gl.deleteBuffer(r.streamBuffer);
+    for (const buffer of r.instanceBuffers) gl.deleteBuffer(buffer);
+    glDeleteTexture(r.whiteTexture); // the engine made it, and lets go of it
+    for (const sampler of r.samplers?.values() ?? []) gl.deleteSampler(sampler);
+    r.shadowTexture && gl.deleteTexture(r.shadowTexture);
+    r.shadowFramebuffer && gl.deleteFramebuffer(r.shadowFramebuffer);
+    r.cameraDepthTexture && gl.deleteTexture(r.cameraDepthTexture);
+    r.cameraDepthFramebuffer && gl.deleteFramebuffer(r.cameraDepthFramebuffer);
+    r.skyBoxProgram && gl.deleteProgram(r.skyBoxProgram);
+    r.skyBoxVao && gl.deleteVertexArray(r.skyBoxVao);
+    r.captureFramebuffer && gl.deleteFramebuffer(r.captureFramebuffer);
+    r.captureDepth && gl.deleteRenderbuffer(r.captureDepth);
+}
+
 function render3DInitGL()
 {
     if (headlessMode) return;
@@ -1951,28 +2249,13 @@ function render3DInitGL()
     r.uniformValues = {};
     render3DShadowCut = undefined; // the shadow shader is new too
     r.attribValues = []; // a fresh context has its own attribute defaults, so nothing sent before it counts
+    gl.vertexAttrib4f(8, 0, 0, 0, 0); // an instance's data, zeros for every draw that is not of a set with data
 
     // the shader, see RENDER3D_VERTEX_SOURCE and render3DFragmentSource
     r.program = glCreateProgram(RENDER3D_VERTEX_SOURCE, render3DFragmentSource());
 
-    // the depth only shader for the shadow map, same vertex layout; see through pixels cast nothing, so sprites and
-    // cut out textures cast their outline, and a blended object faded below half its alpha casts nothing, as it
-    // draws; an opaque one draws solid whatever its tint alpha, and casts so
-    r.shadowShader = glCreateProgram(
-        '#version 300 es\n' +
-        'precision highp float;' +
-        'uniform mat4 viewProj;' +
-        RENDER3D_VERTEX_INPUTS +
-        'out vec2 T;out float A;' +
-        'void main(){T=uvRect.xy+t*uvRect.zw;A=c.a*tint.a;gl_Position=viewProj*mat4(m0,m1,m2,m3)*vec4(p,1.);}'
-        ,
-        '#version 300 es\n' +
-        'precision highp float;' +
-        'uniform sampler2D tex;' +
-        'uniform float cut;' + // 1 for a blended batch, cut by its tint and vertex alpha too, 0 by the texture only
-        'in vec2 T;in float A;' +
-        'void main(){if(texture(tex,T).a*mix(1.,A,cut)<.5)discard;}'
-    );
+    // the depth only shader for the shadow map and the camera's depth, see render3DShadowVertexSource
+    r.shadowShader = glCreateProgram(render3DShadowVertexSource(), RENDER3D_SHADOW_FRAGMENT_SOURCE);
 
     // a program that did not build in a release build would fail every draw: 3D stays off, said once, since the pass
     // returns when there is no program, and a lost context that comes back tries again
@@ -2078,7 +2361,9 @@ class CubeMap
     /** Free its texture, which is made again if it is used after */
     dispose()
     {
-        this.glTexture && glContext?.deleteTexture(this.glTexture);
+        // a texture of a context lost since is gone with it
+        this.glTexture && this.contextGeneration === render3D?.contextGeneration &&
+            glContext?.deleteTexture(this.glTexture);
         this.glTexture = undefined;
         render3D?.cubeCaptures.delete(this);
     }
@@ -2183,7 +2468,17 @@ function render3DCubeTexture(cube)
                 gl.UNSIGNED_BYTE, null);
         cube.capturePos && render3D.cubeCaptures.add(cube);
     }
-    else cube.faces.forEach((face, i)=> face instanceof Uint8Array ?
+    else
+    {
+        // a face past the GPU's cube size, or faces of different sizes, sample black with nothing said, so it is said
+        // a face that is not square, or data of the wrong length, is no size at all
+        const sizes = cube.faces.map((face)=> face instanceof Uint8Array ?
+            face.length === cube.size * cube.size * 4 ? cube.size : 0 : face?.width === face?.height ? face?.width : 0);
+        const limit = gl.getParameter(gl.MAX_CUBE_MAP_TEXTURE_SIZE);
+        (sizes.some((size)=> !size || size !== sizes[0]) || sizes[0] > limit) && console.warn('LittleJS: a cube ' +
+            'map needs six square faces of one size, at most ' + limit + ' here, and has ' + sizes.join(', '));
+    }
+    cube.faces && cube.faces.forEach((face, i)=> face instanceof Uint8Array ?
         gl.texImage2D(gl.TEXTURE_CUBE_MAP_POSITIVE_X + i, 0, gl.RGBA, cube.size, cube.size, 0, gl.RGBA,
             gl.UNSIGNED_BYTE, face) :
         gl.texImage2D(gl.TEXTURE_CUBE_MAP_POSITIVE_X + i, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, face));
@@ -2347,11 +2642,11 @@ function render3DDrawSkyBox(cube)
 function render3DContextLost()
 {
     const r = render3D;
-    r.program = r.currentProgram = r.shadowShader = r.vao = r.streamBuffer = r.whiteTexture = undefined;
+    r.program = r.currentProgram = r.shadowShader = r.shadowProgram = r.vao = r.streamBuffer = r.whiteTexture = undefined;
     r.skyBoxProgram = r.skyBoxVao = r.captureFramebuffer = r.captureDepth = undefined;
     r.captureDepthSize = 0;
     for (const shader of glShaderObjects)
-        shader.program3D = undefined; // compiled again by the next draw
+        shader.program3D = shader.shadowProgram3D = undefined; // compiled again by the next draw
     r.lightCount = 0;
     r.instanceBuffers = [];
     r.samplers = new Map;
@@ -2375,8 +2670,9 @@ function render3DUniform(name, program=render3D.currentProgram)
 {
     const u = render3D.uniforms;
     let cache = u.get(program);
-    cache || u.set(program, cache = {});
-    return cache[name] ??= glContext.getUniformLocation(program, name);
+    cache || u.set(program, cache = Object.create(null));
+    // a null one is kept too, for a uniform the compiler left out
+    return name in cache ? cache[name] : cache[name] = glContext.getUniformLocation(program, name);
 }
 
 // the model matrix, the tint and the uv rect as constant attributes for one draw
@@ -2442,6 +2738,9 @@ function render3DSampler(wrap, pixelated, texturePixelated=tilesPixelated)
 // bind the texture of a tile or texture, white when there is none or it is not loaded, with the 3D sampler that
 // matches its wrap mode; the first time a texture is used in 3D it gets its mipmaps; on unit 0, the color texture,
 // or another unit, the material maps, after which unit 0 is active again
+/** @param {TileInfo|TextureInfo|undefined} tileInfo
+ *  @param {Render3DPlugin|Render3DBatchState} [state]
+ *  @param {number} [unit] */
 function render3DBindTexture(tileInfo, state=render3D, unit=0)
 {
     const gl = glContext, r = render3D;
@@ -2450,8 +2749,11 @@ function render3DBindTexture(tileInfo, state=render3D, unit=0)
     unit && gl.activeTexture(gl.TEXTURE0 + unit);
     gl.bindTexture(gl.TEXTURE_2D, texture);
     if (texture === r.whiteTexture || !r.mipmaps && !state.pixelated)
+    {
         gl.bindSampler(unit, null); // the texture's own filtering, as in 2D; the white texel needs no mipmaps
                                     // or anisotropy, and filtering it that way costs every untextured fragment
+        texture === r.whiteTexture || glUpdateMipmaps(texture); // a smooth one's own, drawn into since, as 2D does
+    }
     else
     {
         gl.bindSampler(unit, render3DSampler(textureInfo?.wrap, state.pixelated, textureInfo?.pixelated ?? tilesPixelated));
@@ -2473,7 +2775,8 @@ function render3DSetMaterialUniforms(state)
 {
     const r = render3D, loaded = (map)=> render3DTextureOf(map)?.glTexture ? map : undefined;
     const normalMap = state.normalScale ? loaded(state.normalMap) : undefined, emissiveMap = loaded(state.emissiveMap);
-    render3DUniform4f('materialParams', normalMap ? state.normalScale : 0, max(state.shininess, 1e-3), state.reflectivity, 0);
+    render3DUniform4f('materialParams', normalMap ? state.normalScale : 0, max(state.shininess, 1e-3), state.reflectivity,
+        render3DBillboardMode);
     const ec = state.emissiveMapColor || WHITE;
     emissiveMap ? render3DUniform4f('emissiveTint', ec.r, ec.g, ec.b, 1) : render3DUniform4f('emissiveTint', 0, 0, 0, 0);
     render3DBindMap(2, normalMap, state);
@@ -2569,9 +2872,8 @@ function render3DBindMesh(mesh)
 // the texture a draw samples: a tile's texture, a TextureInfo as it is, or undefined for white
 function render3DTextureOf(tileInfo) { return tileInfo instanceof TileInfo ? tileInfo.textureInfo : tileInfo; }
 
-// where a tile sits in its texture, pulled in slightly at the edges so neighbors do not bleed in
-// the level's solid geometry in 3D, the height maps and voxel maps that objects with collideLevel collide with, as
-// tileCollisionLayers is in 2D; each joins when made and leaves when destroyed
+// the level's solid geometry in 3D, the height maps, voxel maps and mesh colliders that objects with collideLevel
+// collide with, as tileCollisionLayers is in 2D; each joins when made and leaves when destroyed
 const render3DLevel = [];
 
 // take one of the level's parts out of it, when it is destroyed
@@ -2581,17 +2883,19 @@ function render3DLevelLeave(o)
     i >= 0 && render3DLevel.splice(i, 1);
 }
 
-// the level's parts are looked up in world space, so they stay upright and unscaled at the root
+// a height map's and a voxel map's cells are looked up in world space, so they stay upright and unscaled at the
+// root; a mesh collider bakes its own turn and scale and calls none of this
 function render3DLevelAssertPlaced(o)
 {
     ASSERT(!o.parent && !o.rotation3D.lengthSquared() && o.scale3D.x === 1 && o.scale3D.y === 1 && o.scale3D.z === 1,
         'a height map or voxel map stays upright and unscaled at the root, its lookups are in world space');
 }
 
+// where a tile sits in its texture, pulled in slightly at the edges so neighbors do not bleed in
 // this returns one shared object, so read it before calling again
 const render3DTileUVRect = {x:0, y:0, w:1, h:1};
 // the tiles of objects made from a whole TextureInfo, they cover all of it even after the texture is resized
-const render3DWholeTiles = new WeakSet;
+const render3DWholeTiles = /* @__PURE__ */ new WeakSet;
 function render3DGetTileUVs(tileInfo)
 {
     // a headless tile has no texture, and a whole texture's tile covers it at any size
@@ -2610,6 +2914,11 @@ function render3DGetTileUVs(tileInfo)
 // and the depth shader's cut
 // tileInfo may be a TileInfo, a TextureInfo, or undefined for the white texture
 // state is the plugin's current fields, or the captured state of a stream batch
+/** @param {Matrix4} matrix
+ *  @param {TileInfo|TextureInfo|undefined} tileInfo
+ *  @param {Color} tint
+ *  @param {{x: number, y: number, w: number, h: number}} [uvRect]
+ *  @param {Render3DPlugin|Render3DBatchState} [state] */
 function render3DSetDrawUniforms(matrix, tileInfo, tint, uvRect, state=render3D)
 {
     const gl = glContext, r = render3D;
@@ -2620,16 +2929,21 @@ function render3DSetDrawUniforms(matrix, tileInfo, tint, uvRect, state=render3D)
     render3DBindTexture(tileInfo, state);
     if (r.shadowPass)
     {
-        // the shadow map needs only how to cut: by the alpha it blends with, or the texture's as an opaque draw
+        // the depth program the draw's Shader casts with, and how to cut: by the alpha it blends with, or the
+        // texture's as an opaque draw
+        const program = render3DShadowProgram(state.shader);
+        program === r.shadowProgram || render3DUseShadowProgram(program);
+        program === r.shadowShader || glShaderSendUniforms(state.shader, program, render3DShadowUniform);
         const cut = state.blend ? 1 : 0;
         if (render3DShadowCut !== cut)
-            glContext.uniform1f(render3DUniform('cut', r.shadowShader), render3DShadowCut = cut);
+            glContext.uniform1f(render3DUniform('cut', program), render3DShadowCut = cut);
         return;
     }
 
     // the program: a Shader's own, compiled by its first draw, or the plugin's; switching sends the pass uniforms
     const program = state.shader ? render3DShaderProgram(state.shader) : r.program;
     program === r.currentProgram || render3DUseProgram(program);
+    program === r.program || glShaderSendUniforms(state.shader, program, render3DUniform); // its own, when they changed
 
     // blending, matches the engine's 2D blend functions
     if (state.blend)
@@ -2690,10 +3004,39 @@ function render3DFrustumPlanes(matrix)
     return planes;
 }
 
+// the camera shaken and its own position and rotation, kept while the 3D passes draw it shaken
+let render3DShakeSaved;
+
+// shake the 3D camera for the frame's passes along its own right and up, and roll it, as cameraShake does the 2D view;
+// an align2D camera copies the 2D view, which is shaken already
+function render3DShakeBegin()
+{
+    render3DShakeEnd(); // a frame that threw before its end is taken back first, so a shake never stays
+    const camera = render3D.camera;
+    if (!cameraShakeTrauma || camera.align2D) return;
+    const offset = cameraShakeOffset();
+    const pos = camera.pos, rotation = camera.rotation;
+    camera.pos = camera.pos.add(camera.getRight().scale(offset.pos.x)).add(camera.getUp().scale(offset.pos.y));
+    camera.rotation = camera.rotation.add(vec3(0, 0, -offset.angle)); // 2D angles turn the other way
+    render3DShakeSaved = [camera, pos, rotation, camera.pos, camera.rotation];
+}
+
+// give the game its own 3D camera back after the frame's passes, the one that was shaken; a place or turn the game
+// set during the frame's render stays, as 2D cameraShakeEnd keeps it, only the shaken values are put back
+function render3DShakeEnd()
+{
+    if (!render3DShakeSaved) return;
+    const [camera, pos, rotation, shakenPos, shakenRotation] = render3DShakeSaved;
+    camera.pos === shakenPos && (camera.pos = pos);
+    camera.rotation === shakenRotation && (camera.rotation = rotation);
+    render3DShakeSaved = undefined;
+}
+
 // the preRender hook, before gameRender: the layer under the 2D scene
 function render3DPreRender()
 {
     const r = render3D;
+    render3DShakeBegin(); // before the editor's camera goes in, so only the game's is shaken
     editor3DCameraBegin(); // debug builds draw with the free camera or the 3D editor's, the game's is back after
     r.updateMatrices();
     r.shadowMapDrawn = false;
@@ -2703,8 +3046,13 @@ function render3DPreRender()
 // the render hook, after gameRenderPost: the layer on top of the 2D scene
 function render3DRender()
 {
-    render3DRenderPass(true);
-    editor3DCameraEnd();
+    // the game's own camera back, the editor's and the shaken one taken out, even when a draw in the pass throws
+    try { render3DRenderPass(true); }
+    finally
+    {
+        editor3DCameraEnd();
+        render3DShakeEnd();
+    }
 }
 
 // one 3D pass for the objects of a layer: take over the gl state, draw the shadow map once a frame and the stages, hand
@@ -2779,8 +3127,22 @@ function render3DRenderPass(after2D)
             render3DRenderShadowMap();
             r.shadowMapDrawn = true;
         }
-        // the camera's depth for post processing, from the default layer
+        else if (!r.shadows && r.shadowTextureSize > 1)
+        {
+            // shadows turned off give the map's memory back, one texel keeps the sampler valid
+            const target = gl.getParameter(gl.FRAMEBUFFER_BINDING);
+            render3DUpdateShadowMap(1);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+        }
+        // the camera's depth for post processing, from the default layer, and its memory back when it is turned off
         r.depthTexture && isDefault && render3DRenderDepth();
+        if (!r.depthTexture && r.cameraDepthTexture)
+        {
+            gl.deleteTexture(r.cameraDepthTexture);
+            gl.deleteFramebuffer(r.cameraDepthFramebuffer);
+            r.cameraDepthFramebuffer = r.cameraDepthTexture = undefined;
+            r.cameraDepthWidth = r.cameraDepthHeight = 0;
+        }
         // the cube maps asked for by capture, drawn with this frame's shadow map
         isDefault && r.cubeCaptures.size && render3DCaptureCubes(objects);
         render3DUseProgram(r.program); // after the shadow map, so the light matrix it sends is this frame's
@@ -2791,6 +3153,7 @@ function render3DRenderPass(after2D)
         // hand the state back to the engine's 2D batching, even when a draw threw
         r.isRendering = false;
         r.currentProgram = undefined; // the engine's 2D program takes over below
+        render3DBillboardMode = 0; // a batch that threw while drawing leaves no billboard lighting behind
         r.streamCount = 0;
         r.capture = r.transparentQueue = undefined;
         gl.disable(gl.DEPTH_TEST);
@@ -2872,8 +3235,8 @@ function render3DRenderShadowMap()
     gl.bindFramebuffer(gl.FRAMEBUFFER, r.shadowFramebuffer);
     gl.viewport(0, 0, r.shadowTextureSize, r.shadowTextureSize);
     gl.clear(gl.DEPTH_BUFFER_BIT);
-    gl.useProgram(r.shadowShader);
-    gl.uniformMatrix4fv(render3DUniform('viewProj', r.shadowShader), false, r.shadowMatrix.m);
+    r.shadowPassMatrix = r.shadowMatrix;
+    render3DUseShadowProgram(r.shadowShader);
     gl.enable(gl.DEPTH_TEST);
     gl.depthMask(true);
     gl.disable(gl.BLEND);
@@ -2884,7 +3247,7 @@ function render3DRenderShadowMap()
     {
         // see through objects cast only when textured, their alpha cuts the shadow out
         const casters = render3DLayerObjects(!!r.renderAfter2D).filter(o=>
-            render3DSetting(o, 'castShadow') && !render3DSetting(o, 'additive') && (!o.transparent || o.tileInfo));
+            render3DSetting(o, 'castShadow') && !render3DSetting(o, 'additive') && (!render3DSetting(o, 'transparent') || o.tileInfo));
         render3DDrawObjects(casters);
         r.onRenderOpaque?.();
         r.flush();
@@ -2939,8 +3302,8 @@ function render3DRenderDepth()
     gl.bindFramebuffer(gl.FRAMEBUFFER, r.cameraDepthFramebuffer);
     gl.viewport(0, 0, width, height);
     gl.clear(gl.DEPTH_BUFFER_BIT);
-    gl.useProgram(r.shadowShader);
-    gl.uniformMatrix4fv(render3DUniform('viewProj', r.shadowShader), false, r.viewProjection.m);
+    r.shadowPassMatrix = r.viewProjection;
+    render3DUseShadowProgram(r.shadowShader);
     gl.enable(gl.DEPTH_TEST);
     gl.depthMask(true);
     gl.disable(gl.BLEND);
@@ -2950,7 +3313,7 @@ function render3DRenderDepth()
     try
     {
         const solids = render3DLayerObjects(!!r.renderAfter2D).filter(o=>
-            !render3DSetting(o, 'additive') && (!o.transparent || o.tileInfo));
+            !render3DSetting(o, 'additive') && (!render3DSetting(o, 'transparent') || o.tileInfo));
         render3DDrawObjects(solids);
         r.onRenderOpaque?.();
         r.flush();
@@ -2972,23 +3335,23 @@ function render3DRenderDepth()
 // which way they face, so keeping the count even keeps every strip facing out.
 
 // make room in the stream for a strip of count vertices under the current state and texture, flushing a batch that
-// differs first; returns the uv rect to map the vertices with, or undefined when nothing can be drawn; unlit draws
-// the batch unlit whatever the state says, so a billboard does not set the state and set it back at every draw
-function render3DBeginStrip(count, tileInfo, unlit=false)
+// differs first; returns the uv rect to map the vertices with, or undefined when nothing can be drawn; billboard
+// lights the batch as billboards are lit, so a billboard does not set the state and set it back at every draw
+function render3DBeginStrip(count, tileInfo, billboard=false)
 {
     const r = render3D;
     if (!render3DCanDraw()) return;
-    if (r.shadowPass && !r.lighting) return; // unlit things cast no shadow
+    if (r.shadowPass && !r.depthPass && !r.lighting) return; // unlit casts no shadow, but is in the depth
     ASSERT(count <= RENDER3D_MAX_STREAM_VERTS, 'strip is too large for the stream, bake it into a mesh');
     if (count > RENDER3D_MAX_STREAM_VERTS) return;
     const textureInfo = render3DTextureOf(tileInfo);
-    if (r.streamCount && (textureInfo !== r.streamTileInfo || r.streamUnlit !== unlit
+    if (r.streamCount && (textureInfo !== r.streamTileInfo || r.streamBillboard !== billboard
         || render3DStateChanged(r.streamState) || r.streamCount + count > RENDER3D_MAX_STREAM_VERTS))
         r.flush();
     render3DFlushBeforeOverlay();
     if (!r.streamCount)
         r.streamState = render3DCaptureBatchState();
-    r.streamUnlit = unlit;
+    r.streamBillboard = billboard;
     r.streamTileInfo = textureInfo;
     return render3DGetTileUVs(tileInfo);
 }
@@ -3033,7 +3396,7 @@ function render3DSlopeNormal(heightFunction, x, z, ex, ez, halfX, halfZ)
 
 // the half axes of a camera facing quad of a size turned by an angle, right then up, in one shared array
 // so a particle costs no vectors; read it before calling again
-const render3DBillboardAxesScratch = new Float64Array(6);
+const render3DBillboardAxesScratch = /* @__PURE__ */ new Float64Array(6);
 function render3DBillboardAxes(size, angle, upright)
 {
     const r = render3D.cameraRight, u = render3D.cameraUp;

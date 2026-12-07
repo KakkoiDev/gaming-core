@@ -24,7 +24,7 @@ const worldRandom = new RandomGenerator(1234); // the same world every time
 // made from noise once it is put next to this file and named here
 const levelFile = '';
 
-let level, terrain, player, playerStart, title, freeCamera;
+let level, terrain, player, playerStart, title, camera, freeCamera;
 
 ///////////////////////////////////////////////////////////////////////////////
 // the player rolls over the terrain with a trail behind it
@@ -34,7 +34,7 @@ class Player extends EngineObject3D
     constructor(pos)
     {
         super(pos.copy(), buildSphere(2));
-        this.pos3D.y = terrain.getHeight(this.pos3D) + 1; // start on the ground
+        this.pos3D.y = groundHeight(this.pos3D) + 1; // start on the ground
         this.color = hsl(.55,.8,.6);
         this.specular = .5;
         this.speed = vec3();
@@ -47,9 +47,9 @@ class Player extends EngineObject3D
     }
     update()
     {
-        // arrow keys push it along the ground, forward is -Z
+        // arrow keys push it along the ground the way the camera faces
         const move = freeCamera ? vec2() : keyDirection(); // still while flying
-        const push = vec3(move.x, 0, -move.y).scale(.02);
+        const push = vec3(move.x, 0, -move.y).scale(.02).rotateY(camera.yaw);
         this.speed = this.speed.add(push).scale(.94);
         this.pos3D = this.pos3D.add(this.speed);
 
@@ -59,7 +59,7 @@ class Player extends EngineObject3D
         this.pos3D.z = clamp(this.pos3D.z, -limit, limit);
 
         // space jumps when on the ground recently enough
-        const ground = terrain.getHeight(this.pos3D) + 1;
+        const ground = groundHeight(this.pos3D) + 1;
         if (this.pos3D.y < ground + .1)
             this.groundTimer.set(.1);
         if (this.groundTimer.active() && !freeCamera && keyWasPressed('Space'))
@@ -79,6 +79,12 @@ class Player extends EngineObject3D
             this.engineLoop = render3D.playSoundLoop(soundEngine, this.pos3D);
         this.engineLoop?.setRate(1 + speed*2);
         this.engineLoop?.setVolume(min(speed*4, .3));
+    }
+    destroy()
+    {
+        // the engine sound stops with the player, as when the level editor restarts the level
+        this.engineLoop?.stop();
+        super.destroy();
     }
 }
 
@@ -101,7 +107,7 @@ class Orb extends EngineObject3D
     {
         // bob in place until the player reaches it
         const bob = sin(time*2 + this.pos3D.x)*.3;
-        this.pos3D.y = terrain.getHeight(this.pos3D) + 2 + bob;
+        this.pos3D.y = groundHeight(this.pos3D) + 2 + bob;
         if (this.pos3D.distance(player.pos3D) > 2.5)
             return;
 
@@ -221,6 +227,20 @@ function makeLevel()
     return {littlejs3D: 1, terrain, objects};
 }
 
+// the ground's height under a point, 0 with no terrain; the editor may take the terrain out of the world or make
+// a new one, so the one held is looked up again when it is gone, checked once a frame
+let terrainChecked;
+function groundHeight(pos)
+{
+    if (terrainChecked !== frame)
+    {
+        terrainChecked = frame;
+        if (!terrain || terrain.destroyed || !engineObjects.includes(terrain))
+            terrain = engineObjects.find((o)=> o instanceof HeightMap && !o.destroyed);
+    }
+    return terrain ? terrain.getHeight(pos) : 0;
+}
+
 // build the level from its data, and again when the editor restarts it
 function loadLevel()
 {
@@ -229,6 +249,11 @@ function loadLevel()
     terrain = made.find((o)=> o instanceof HeightMap);
     player = new Player(playerStart);
     freeCamera = undefined;
+
+    // the camera swings around behind the ball as it rolls, right drag turns it
+    camera = new ThirdPersonCamera3D(player, 16, .45);
+    camera.pivotOffset = vec3(0,1.5,0);
+    camera.smoothing = .15;
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -267,13 +292,10 @@ async function gameInit()
     // title text, extruded from the engine font
     const titleMesh = buildText3D('LITTLEJS 3D', 5, 2);
     title = new EngineObject3D(vec3(0,0,-40), titleMesh);
-    title.pos3D.y = terrain.getHeight(title.pos3D) + 7; // just above the ground
+    title.pos3D.y = groundHeight(title.pos3D) + 7; // just above the ground
     title.color = hsl(.1,1,.6);
     title.specular = 1;
     title.persistent = true;
-
-    // start with the camera already behind the player
-    render3D.camera.follow(player.pos3D, vec3(0,10,18));
 
     // the editor's Restart builds the level again with the edits, and Play
     // from mouse puts the ball where the mouse is
@@ -306,10 +328,8 @@ function gameUpdate()
 
 function gameUpdatePost()
 {
-    // the camera and the shadow map follow the player; while the camera flies
-    // free the shadows follow the camera instead
-    if (!freeCamera)
-        render3D.camera.follow(player.pos3D, vec3(0,10,18), .08);
+    // the shadow map follows the player; while the camera flies free the
+    // shadows follow the camera instead
     render3D.shadowCenter = freeCamera ? undefined : player.pos3D;
 
     // sway the title so its sides catch the light
@@ -320,7 +340,7 @@ function gameRenderPost()
 {
     if (levelEditor.isOpen) return; // the editor has its own hints
     const text = freeCamera ? 'click: look / WASD: fly / F: back to the ball' :
-        'arrow keys: roll / space: jump / F: free camera';
+        'arrow keys: roll / space: jump / right drag: look / F: free camera';
     const pos = vec2(mainCanvasSize.x/2, mainCanvasSize.y - 40);
     drawTextScreen(text, pos, 30, WHITE, 4);
 }

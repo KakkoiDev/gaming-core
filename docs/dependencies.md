@@ -1,8 +1,8 @@
 # Pinned sources and verification
 
-- LittleJS-AI 1.3.1, commit `5b712052848b58e4fce127cec2531c024cb3d9b5`.
-  Its bundled engine is **1.27.0**. Use this engine with its helpers and guide.
-- LittleJS 1.27.2, commit `cdcbef463d889d24dee37f481c2ea5f49bf7fcf5`.
+- LittleJS-AI 1.6.0, commit `ffe7a063d17c920606b503e008a1329c900bb609`.
+  Its bundled engine is **1.31.0**. Use this engine with its helpers and guide.
+- LittleJS 1.31.4, commit `e4c538906774ed940f83abb6a19a74a760325288`.
   Complete source, examples, plugins, API/editor docs and original notices.
 - ai-handbook routing reference inspected at
   `19f13d8907a2b12c2452cefa9c3e2d5ff633efaa`:

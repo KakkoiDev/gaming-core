@@ -39,7 +39,7 @@ let debugLineWidth = 2;
  *  @memberof Debug */
 let debugWatermark = true;
 
-/** Key code used to toggle debug mode, Esc by default
+/** Key code used to toggle debug mode, Esc by default, '' for none
  *  @type {string}
  *  @default
  *  @memberof Debug */
@@ -82,6 +82,9 @@ let debugPrimitives = [], debugClearCount = 0, debugPhysics = false, debugRaycas
 ///////////////////////////////////////////////////////////////////////////////
 // Debug helper functions
 
+// if an ASSERT is calling console.assert, which debugShowErrors makes throw for the game's own asserts
+let debugAsserting = false;
+
 /** Asserts if the expression is false, does nothing in release builds
  *  Halts execution if the assert fails and throws an error
  *  @param {*} assert - any value, the assert fails when it is falsy
@@ -90,7 +93,9 @@ let debugPrimitives = [], debugClearCount = 0, debugPhysics = false, debugRaycas
 function ASSERT(assert, ...output)
 {
     if (assert) return;
-    console.assert(assert, ...output)
+    debugAsserting = true; // the console says it, and the error below is what is thrown, debugShowErrors or not
+    try { console.assert(assert, ...output); }
+    finally { debugAsserting = false; }
     // the error says what went wrong, so an error box or overlay that shows only the error shows the message too: a
     // value with a toString of its own as that, a vec2 or a color, a plain object as JSON, an object of a class with
     // none by its class's name, each cut at 200 characters, so a whole level is not the message
@@ -299,21 +304,18 @@ function debugShowErrors()
         document.body.replaceChildren(pre);
     }
     
+    // set on globalThis, the window in a browser, so in Node, which has neither, it does not throw half way
+    globalThis.onunhandledrejection = (event)=>
+        showError(event.reason?.stack || event.reason);
+    globalThis.onerror = (message, source, lineno, colno)=>
+        showError(`${message}\n${source}\nLn ${lineno}, Col ${colno}`);
     const originalAssert = console.assert;
     console.assert = (assertion, ...output)=>
     {
         originalAssert(assertion, ...output);
-        if (!assertion)
-        {
-            const message = output.join(' ');
-            const stack = new Error().stack;
-            throw 'Assertion failed!\n' + message + '\n' + stack;
-        }
+        if (!assertion && !debugAsserting) // an ASSERT throws its own error, which says what its values are
+            throw new Error('Assertion failed!\n' + output.join(' '));
     };
-    onunhandledrejection = (event)=>
-        showError(event.reason?.stack || event.reason);
-    onerror = (message, source, lineno, colno)=>
-        showError(`${message}\n${source}\nLn ${lineno}, Col ${colno}`);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -325,13 +327,21 @@ function debugInit()
         console.warn("LittleJS DEBUG build loaded. Use the release build for production.");
 }
 
+// whether the debug keys work now, the digits and the time keys: while the overlay is open, or always when
+// debugKeysAlways is set, and not with Ctrl or Cmd held, as the browser's zoom keys are Ctrl with 0, + and -
+function debugKeysActive()
+{
+    return debug && (debugOverlay || debugKeysAlways) &&
+        !['ControlLeft', 'ControlRight', 'MetaLeft', 'MetaRight'].some((key)=> keyIsDown(key));
+}
+
 function debugUpdate()
 {
     if (!debug) return;
 
-    if (keyWasPressed(debugKey)) // Esc
+    if (debugKey && keyWasPressed(debugKey)) // Esc, or none when the game set ''
         debugOverlay = !debugOverlay;
-    const debugKeys = debugOverlay || debugKeysAlways; // the keys work while the overlay is open, or always if set
+    const debugKeys = debugKeysActive();
     if (debugKeys)
     {
         if (keyWasPressed('Digit1'))
@@ -396,7 +406,7 @@ function debugTilesLabel(layers)
 {
     if (!debugTiles) return '';
     const layer = layers[debugTiles - 2];
-    return layer ? ` (layer ${debugTiles - 1} of ${layers.length}, renderOrder ${layer.renderOrder}${layer instanceof TileCollisionLayer ? ', collision' : ''})` : ' (all)';
+    return layer ? ` (layer ${debugTiles - 1} of ${layers.length}, renderOrder ${layer.renderOrder}${layer instanceof TileCollisionLayer && layer.isSolid ? ', collision' : ''})` : ' (all)';
 }
 
 // Debug Tiles: each layer's bounds, then the collision value of every cell on screen, tinted by value, with the
@@ -408,7 +418,8 @@ function debugTileLayers(layers)
     const showValues = cameraScale >= 24;
     for (const layer of debugTileLayersSelected(layers))
     {
-        const isCollision = layer instanceof TileCollisionLayer, size = layer.size, pos = layer.pos;
+        // a layer the solid tests skip, a map's art, is not collision whatever values it has
+        const isCollision = layer instanceof TileCollisionLayer && layer.isSolid, size = layer.size, pos = layer.pos;
         const color = isCollision ? '#f80' : '#0cf';
         debugRect(pos.add(size.scale(.5)), size, color, 0, 0, false, false);
         const label = 'layer ' + (layers.indexOf(layer) + 1) + ', ' + size.x + 'x' + size.y + ', renderOrder ' + layer.renderOrder + (isCollision ? ', collision' : '');
@@ -671,7 +682,7 @@ function debugRender()
             debugContext.fillText('Primitives: ' + primitiveCount, x, y += h);
             debugContext.fillText('---------', x, y += h);
             debugContext.fillStyle = '#f00';
-            debugContext.fillText('ESC: Debug Overlay', x, y += h);
+            debugKey && debugContext.fillText((debugKey === 'Escape' ? 'ESC' : debugKey) + ': Debug Overlay', x, y += h);
             debugContext.fillStyle = debugPhysics ? '#f00' : '#fff';
             debugContext.fillText('1: Debug Physics', x, y += h);
             debugContext.fillStyle = debugTiles ? '#f00' : '#fff';
@@ -761,6 +772,52 @@ function debugRender()
 }
 
 ///////////////////////////////////////////////////////////////////////////////
+// a Shader's uniform names, checked in debug builds only
+
+// the names in the 2D and 3D shader wrappers, and those the docs promise the snippets, that a Shader's uniform can
+// not take
+const SHADER_RESERVED_NAMES = /* @__PURE__ */ new Set(['main', 'mainImage', 'mainVertex', 'mainNormal', 'localUV',
+    'premultipliedTexture', 'cameraPos', 'cameraDir', 'modelMatrix', 'vertexColor', 'viewProjection', 'viewProj',
+    'lightViewProj', 'instanceData', 'instanceDataV', 'sceneDepth', 'worldPos', 'worldNormal', 'sunDirection',
+    'sunColor', 'ambientColor', 'ambientGroundColor', 'lightCount', 'lights', 'lightColors', 'lightCones', 'lightDir',
+    'lightColor', 'ambientFog', 'ambientGround', 'fogColor', 'fogFade', 'shadowParams', 'extraLights',
+    'extraLightColors', 'extraLightCones', 'extraLightCount', 'materialParams', 'emissiveTint', 'skyTop', 'skyHorizon', 'skyBottom',
+    'gelAxes', 'tex', 'normalTex', 'emissiveTex', 'gelTex', 'envMap', 'envParams', 'shadowMap', 'shadow', 'gel',
+    'normalMapNormal', 'roundNormal']);
+
+// the GLSL built-in functions and reserved words a uniform is most likely to be named, which would not compile or
+// would hide the function from the wrapper's own code after it; the GLSL compile error names any other
+const SHADER_GLSL_WORDS = /* @__PURE__ */ new Set((
+    'sample filter input output smooth flat common active half fixed sin cos tan pow exp log sqrt abs sign floor ' +
+    'ceil round fract mod min max clamp mix step smoothstep length distance dot cross normalize reflect refract ' +
+    'texture').split(' '));
+
+// the short names of the wrappers' inputs, outputs and uniforms, which a uniform can not take in a stage whose
+// snippet names it, where it would be declared: the 2D fragment's and the 3D fragment's, and the 3D vertex
+// stage's, its depth program's (cut, a float the engine sets, A) too; a name a snippet does not use is never declared
+const SHADER_FRAGMENT_NAMES = /* @__PURE__ */ new Set(['v', 'l', 'd', 'e', 'c', 'm', 'P', 'N', 'T', 'L', 'C', 'S',
+    'o']);
+const SHADER_VERTEX_NAMES = /* @__PURE__ */ new Set(['p', 'n', 't', 'c', 'm0', 'm1', 'm2', 'm3', 'tint', 'uvRect',
+    'P', 'N', 'T', 'L', 'C', 'S', 'A', 'cut']);
+
+// assert that a Shader's uniform has a name it can take, given the Shader's snippets, see the Shader constructor
+function debugShaderUniformName(name, fragmentCode, vertexCode)
+{
+    ASSERT(/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && !/^gl_/i.test(name) && !name.includes('__') &&
+        !SHADER_GLSL_WORDS.has(name),
+        'a Shader uniform is named as a GLSL variable is, not a GLSL word or built-in function', name);
+    // the wrappers' own names would be declared twice or turned into something else by their macros: i and a
+    // capital as iTime, the rest of the 2D and 3D wrappers' names, listed here since core can not read the
+    // plugin's, and their short names in a stage whose snippet names them
+    const names = (code)=> new RegExp('\\b' + name + '\\b').test(code);
+    ASSERT(!/^i[A-Z]/.test(name) && !SHADER_RESERVED_NAMES.has(name) &&
+        !(SHADER_FRAGMENT_NAMES.has(name) && names(fragmentCode)) &&
+        !(SHADER_VERTEX_NAMES.has(name) && names(vertexCode)),
+        'a Shader uniform has a name of its own, not one of the engine\'s nor i and a capital, kept for them',
+        name);
+}
+
+///////////////////////////////////////////////////////////////////////////////
 // debug utility functions
 
 // make color constants immutable with debug assertions
@@ -834,5 +891,5 @@ function inputCaptureMouse()
     inputCaptureDeltaScreen = mouseDeltaScreen;
     inputCaptureWheel = mouseWheel;
     mouseDeltaScreen = vec2();
-    mouseWheel = 0;
+    mouseWheel = touchPinch = inputWheelPinch = 0; // a pinch too, a game that zooms on it does not zoom under it
 }

@@ -12,6 +12,9 @@
 
 'use strict';
 
+// how far a timer may be short of its end and count as elapsed, far below a frame, more than time's rounding
+const timerTolerance = 1e-6;
+
 /**
  * Timer object tracks how long has passed since it was set
  * @memberof Engine
@@ -30,6 +33,7 @@ class Timer
     constructor(timeLeft, useRealTime=false)
     {
         ASSERT(timeLeft === undefined || isNumber(timeLeft), 'Timer: time must be a number of seconds', timeLeft);
+        /** @property {boolean} - Runs on real time, so it keeps going while the game is paused, see setUseRealTime */
         this.useRealTime = useRealTime;
         const globalTime = this.getGlobalTime();
         /** @type {number|undefined} */
@@ -65,15 +69,21 @@ class Timer
 
     /** Returns true if set and has not elapsed
      * @return {boolean} */
-    active() { return this.getGlobalTime() < this.time; }
+    active() { return this.getGlobalTime() + timerTolerance < this.time; }
 
-    /** Returns true if set and elapsed
+    /** Returns true if set and elapsed, on the frame it ends though the time it was set at and its seconds round
+     *  apart, so a timer of a whole number of frames takes that many
      * @return {boolean} */
-    elapsed() { return this.getGlobalTime() >= this.time; }
+    elapsed() { return this.getGlobalTime() + timerTolerance >= this.time; }
 
-    /** Get how long since elapsed, returns 0 if not set (returns negative if currently active)
+    /** Get how long since elapsed, returns 0 if not set (returns negative if currently active), 0 on the frame it
+     *  ends, as elapsed() reads it
      * @return {number} */
-    get() { return this.isSet()? this.getGlobalTime() - this.time : 0; }
+    get()
+    {
+        const since = this.isSet() ? this.getGlobalTime() - this.time : 0;
+        return abs(since) < timerTolerance ? 0 : since;
+    }
 
     /** Get percentage elapsed based on time it was set to, returns 0 if not set.
      *  Zero-duration timers report 1 (already elapsed).
@@ -81,7 +91,8 @@ class Timer
     getPercent()
     {
         if (!this.isSet()) return 0;
-        if (!(this.setTime > 0)) return 1;
+        if (!(this.setTime > 0) || this.elapsed()) return 1; // as elapsed() reads it, on the frame it ends
+        if (this.setTime === Infinity) return 0; // a timer that never ends has not begun, not Infinity / Infinity
         return 1 - percent(this.time - this.getGlobalTime(), 0, this.setTime);
     }
 
@@ -110,9 +121,10 @@ class Timer
  *  @memberof Utilities */
 function formatTime(t)
 {
+    t = isFinite(t) ? t : 0; // no time shows 0:00
     const signStr = t <= -1 ? '-' : ''; // no sign when it shows 0:00
-    t = abs(t)|0;
-    return signStr + (t/60|0) + ':' + (t%60<10?'0':'') + t%60;
+    t = Math.trunc(abs(t)); // not |0, which wraps past 2^31 seconds
+    return signStr + Math.trunc(t/60) + ':' + (t%60<10?'0':'') + t%60;
 }
 
 /** Fetches a JSON file from a URL and returns the parsed JSON object. Must be used with await!
@@ -171,7 +183,8 @@ function saveText(text, filename='text', type='text/plain')
  *  @param {number} width - In pixels
  *  @param {number} [height] - In pixels, defaults to the width for a square
  *  @param {boolean} [willReadFrequently] - Keep it in software, faster when getImageData is called on it often
- *  @return {OffscreenCanvasRenderingContext2D}
+ *  @return {OffscreenCanvasRenderingContext2D} An HTMLCanvasElement's context where there is no OffscreenCanvas, as
+ *    in Safari before 16.4, which has the same drawing calls
  *  @memberof Utilities */
 function createCanvasContext(width, height=width, willReadFrequently=false)
 {
@@ -228,7 +241,7 @@ function saveDataURL(url, filename='download', revokeTime)
 /** Share content using the native share dialog if available
  *  @param {string} title - title of the share
  *  @param {string} url - url to share
- *  @param {Function} [callback] - Called when share is complete
+ *  @param {function(): void} [callback] - Called when share is complete
  *  @memberof Utilities */
 function shareURL(title, url, callback)
 {
@@ -241,6 +254,19 @@ function shareURL(title, url, callback)
 
 /** Read save data from local storage
  *  - The result has the type of defaultSaveData, or any when there is none
+ *  - A top level value whose default is a vec2, a vec3 or a Color, a value with a copy method and only numbers,
+ *    comes back as a new one, where JSON keeps only its numbers, a number not saved or not finite the default's;
+ *    with nothing saved any value with a copy method is a copy of the default, so changing it leaves the default
+ *  - A value whose default is a number, at the top level or inside an array or object default, comes back as the
+ *    default when what was saved is not a number, as for Infinity, which JSON writes as null
+ *  - An array or object default not saved comes back as a copy, a vec2 or a Color in it too, so changing it leaves
+ *    the default; a key a nested object default has that the save has not, a setting added since, is the default's,
+ *    and a saved array is the array that was saved, shorter or longer than its default
+ *  - Inside an array or object a vec2 or a Color comes back as one too, from its saved numbers, and an object or
+ *    array default saved as anything that is not one, an older save's number or a null, comes back as the default, so
+ *    a value that may be none is best a default of null, but a vec2 or a Color, which over a null default comes back
+ *    as plain numbers with no methods, is best its own default with a flag beside it; a value of a
+ *    class with no copy method is the default's own when not saved, and as JSON gave it once saved
  *  @template {Object<string, any>} [T=any]
  *  @param {string} saveName - unique name for the game/save
  *  @param {T} [defaultSaveData] - default values, result is {...default, ...loaded} so this must be an object
@@ -270,7 +296,95 @@ function readSaveData(saveName, defaultSaveData)
         }
     }
     catch { LOG('readSaveData: localStorage unavailable — using defaults'); }
-    return { .../** @type {object} */ (defaultSaveData), ...loadedData };
+    const result = { .../** @type {object} */ (defaultSaveData), ...loadedData };
+    // an array or plain object taken from the defaults is a copy, so the game's changes do not write into them
+    for (const key in defaultSaveData ?? {})
+        Object.prototype.hasOwnProperty.call(loadedData, key) || (result[key] = saveDataCopy(defaultSaveData[key]));
+    // a vec2 or a Color written as JSON is only its numbers, made one again from a copy of its default, taking only
+    // the numbers the copy has, so a saved key of another name, a null JSON wrote for Infinity, or a __proto__ key,
+    // changes nothing; a value with more than numbers, a Matrix4, stays as JSON gave it; a saved value that is not
+    // an object at all, a string or a number from an older save format, is the default, never handed back as it is
+    for (const key in defaultSaveData ?? {})
+    {
+        const value = defaultSaveData[key];
+        if (typeof value === 'number' || saveDataPlain(value))
+        {
+            // a number saved as anything else, the null JSON writes for Infinity or NaN, is the default, so a best
+            // time of Infinity saved before the first win can still be beaten, in an array or object of them too
+            Object.prototype.hasOwnProperty.call(loadedData, key) &&
+                (result[key] = saveDataNumbers(value, loadedData[key]));
+            continue;
+        }
+        if (!value || typeof value !== 'object' || typeof value.copy !== 'function') continue;
+        const copy = value.copy(), fields = Object.keys(copy), saved = loadedData[key];
+        if (!Object.prototype.hasOwnProperty.call(loadedData, key))
+            result[key] = copy; // the default's own object is the game's, or frozen like WHITE
+        else if (fields.every((field)=> typeof copy[field] === 'number') && saved && typeof saved === 'object' &&
+            Object.prototype.toString.call(saved) === '[object Object]')
+        {
+            for (const field of fields)
+                Number.isFinite(saved[field]) && (copy[field] = saved[field]);
+            result[key] = copy;
+        }
+        else if (!saved || typeof saved !== 'object' || isArray(saved))
+            result[key] = copy;
+    }
+    return result;
+}
+
+// an array or an object of plain values, as JSON makes, not a vec2 or a Color, which have a copy of their own
+const saveDataPlain = (v)=> isArray(v) ||
+    !!v && typeof v === 'object' && Object.getPrototypeOf(v) === Object.prototype;
+
+// a copy of a default's arrays and plain objects, all the way down, and of a value with a copy method in them, a
+// vec2 or a Color, frozen like WHITE too; anything else is itself
+function saveDataCopy(value)
+{
+    if (isArray(value)) return value.map(saveDataCopy);
+    if (!saveDataPlain(value))
+        return value && typeof value === 'object' && typeof value.copy === 'function' ? value.copy() : value;
+    const copy = {};
+    for (const key of Object.keys(value))
+        key === '__proto__' || (copy[key] = saveDataCopy(value[key]));
+    return copy;
+}
+
+// a saved value over its default: where the default has a number, at the top or at an index or key inside it, a
+// saved value that is not one, the null JSON writes for Infinity, is the default's number; a key a nested object's
+// default has and the save does not, a setting added after the save, is a copy of the default's; a saved array is
+// the array, as long as it was saved; the rest is as saved
+function saveDataNumbers(fallback, saved)
+{
+    if (typeof fallback === 'number')
+        return typeof saved === 'number' ? saved : fallback;
+    if (fallback && typeof fallback === 'object' && !saveDataPlain(fallback) && typeof fallback.copy === 'function')
+    {
+        // a vec2 or a Color in an array or object made one again from its numbers, as one at the top level is
+        const copy = fallback.copy();
+        if (!copy || typeof copy !== 'object') return saved;
+        const fields = Object.keys(copy);
+        if (saved && typeof saved === 'object' && !isArray(saved) && fields.every((f)=> typeof copy[f] === 'number'))
+            for (const field of fields)
+                Number.isFinite(saved[field]) && (copy[field] = saved[field]);
+        else if (saved && typeof saved === 'object' && !isArray(saved))
+            return saved; // one with more than numbers stays as JSON gave it
+        return copy; // and a list saved for it is the default, as at the top level
+    }
+    if (!saveDataPlain(fallback))
+        return saved;
+    // an object or array default saved as a number, a string or null, an older save's form, is the default
+    if (!saved || typeof saved !== 'object')
+        return saveDataCopy(fallback);
+    if (isArray(fallback) !== isArray(saved))
+        return saved;
+    for (const key of Object.keys(saved))
+        key !== '__proto__' && Object.prototype.hasOwnProperty.call(fallback, key) &&
+            (saved[key] = saveDataNumbers(fallback[key], saved[key]));
+    if (!isArray(fallback))
+        for (const key of Object.keys(fallback))
+            key === '__proto__' || Object.prototype.hasOwnProperty.call(saved, key) ||
+                (saved[key] = saveDataCopy(fallback[key]));
+    return saved;
 }
 
 /** Write save data to local storage, an object as readSaveData gives it back

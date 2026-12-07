@@ -14,12 +14,14 @@
 
 /**
  *  @callback EditorPlayFromCallback - Puts the player at a world position, for the level editor's Play from mouse
- *  @param {any} pos - Where to start playing, a Vector2 from the 2D editor and a Vector3 from the 3D one
+ *  @param {Vector2|Vector3} pos - Where to start playing, a Vector2 from the 2D editor and a Vector3 from the 3D one
+ *  @return {void}
  *  @memberof Editor
  */
 
 /**
  *  @callback EditorRestartCallback - Rebuilds the level from the map the level editor changed
+ *  @return {void}
  *  @memberof Editor
  */
 
@@ -28,6 +30,7 @@
  *  @param {TileLayer} layer - The layer painted
  *  @param {Vector2} pos - The cell's position in the layer
  *  @param {number|undefined} tile - The tile painted, undefined when erased
+ *  @return {void}
  *  @memberof Editor
  */
 
@@ -38,6 +41,7 @@
  *  @property {P} pos - Where the mouse is in the level: a Vector2 in the 2D editor; in the 3D one a Vector3 on
  *    the level or the ground, undefined when the mouse is over the panel
  *  @property {Vector2|undefined} cell - 2D: the tile cell under the mouse on the selected tile layer
+ *  @property {Vector2} [lastCell] - 2D: in a drag, the cell at the callback before, to fill the cells between
  *  @property {Ray3D|undefined} ray - 3D: the mouse's Ray3D
  *  @property {boolean} shift - Is Shift held
  *  @property {boolean} ctrl - Is Ctrl held
@@ -50,58 +54,132 @@
  *    type of its pos, as EditorToolAt has it
  *  @property {string} [key] - The key that picks it, as addKey spells one
  *  @property {string} [hint] - The hint line while it is on
- *  @property {function(EditorToolAt<P>): any} [onPress] - The left button went down in the level; returning false
- *    says the press was not the tool's
- *  @property {function(EditorToolAt<P>): any} [onDrag] - Each frame it is held
- *  @property {function(EditorToolAt<P>): any} [onRelease] - It was let go
- *  @property {function(EditorToolAt<P>): any} [onDraw] - Each frame the tool is on, to draw its cursor or preview
+ *  @property {function(EditorToolAt<P>): unknown} [onPress] - The left button went down in the level; returning
+ *    false says the press was not the tool's
+ *  @property {function(EditorToolAt<P>): void} [onDrag] - Each frame it is held
+ *  @property {function(EditorToolAt<P>): void} [onRelease] - It was let go
+ *  @property {function(EditorToolAt<P>): void} [onDraw] - Each frame the tool is on, to draw its cursor or preview
  *  @memberof Editor
  */
 
 /**
  *  @typedef {Object} EditorEdit2D - The 2D level editor's edit functions, levelEditor.edit2D
- *  @property {Object|undefined} map - The Tiled map of the selected layer
+ *  @property {TiledMap|undefined} map - The Tiled map of the selected layer
  *  @property {TileLayer|undefined} layer - The selected tile layer, undefined on an object layer
- *  @property {Array<Object>} objects - A copy of the selected object layer's objects, as Tiled has them
+ *  @property {Array<TiledObject>} objects - A copy of the selected object layer's objects, as Tiled has them
  *  @property {Vector2|undefined} hover - The cell under the mouse on the selected tile layer
  *  @property {Set<number>} selection - The selected objects' ids
- *  @property {function(Vector2, number, ...any): boolean} paint - Set a cell of the selected tile layer
+ *  @property {(cell: Vector2, tile: number, direction?: number, mirror?: boolean) => boolean} paint - Set a cell of the
+ *    selected tile layer
  *    to a tile index, -1 erases, with a direction 0 to 3 and a mirror; false off the layer or with none
- *  @property {function(function(Array<Object>): void): boolean} changeObjects - Edit a copy of the selected object
- *    layer's objects; false when nothing changed
+ *  @property {function(function(Array<TiledObject>): void): boolean} changeObjects - Edit a copy of the selected object
+ *    layer's objects; false when nothing changed, or while its autosaved edits wait for Apply or Drop or an async
+ *    onRestart runs, which makes the objects again
+ *  @property {function(TiledObject, string, number|boolean|string|Color|Vector2): void} setProperty - Write a property
+ *    on an object of the list given to changeObjects as Tiled keeps it, a Color as #AARRGGBB and a Vector2 as x,y,
+ *    left out of the map when it is the type's default; a value not of the default's kind, a Vector2 over no
+ *    default, a class property, or a number that is not finite, is not written, with an assert, as the load would
+ *    drop it
  *  @property {function(): void} strokeEnd - End the edit: one undo step, and the autosave
  *  @property {function(): void} strokeCancel - Take the edit being made back
  *  @property {function(function(): void): void} bulk - Many paints with one redraw a layer
- *  @property {function(...any): any} undo - Undo, or redo with true
+ *  @property {(redo?: boolean) => boolean} undo - Undo, or redo with true; false when there was nothing to undo or
+ *    it waits for a restart: of objects while an async onRestart runs, of a resize or a resized layer's tiles till
+ *    it has made the layers
  *  @property {function(): string} toJSON - The map as the text Save writes
  *  @memberof Editor
  */
 
+/** A 3D level as it is saved, what level3DLoad takes and the 3D level editor edits
+ *  @typedef {Object} Level3D
+ *  @property {number} [littlejs3D] - The format's version, 1
+ *  @property {Array<Level3DObject>} [objects] - What it places, none when left out
+ *  @property {Level3DScene} [scene] - The sky, sun, fog and the rest it sets
+ *  @property {Level3DVoxels} [voxels] - A block map
+ *  @property {Level3DTerrain} [terrain] - A height map
+ *  @property {Object<string, Level3DPrefab>} [prefabs] - The level's own prefabs by name
+ *  @memberof Level3D */
+
+/** An object a 3D level places, see level3DLoad
+ *  @typedef {Object} Level3DObject
+ *  @property {string} type - The name its type was added with
+ *  @property {number} [id] - Its id in the level, the editor gives each one
+ *  @property {Array<number>} [pos] - Where it is, 0, 0, 0 when left out
+ *  @property {Array<number>} [rotation] - Pitch, yaw and roll in degrees
+ *  @property {Array<number>} [scale] - Times the scale its type makes it with
+ *  @property {Object<string, any>} [properties] - What differs from its type's defaults; a Color is a hex string and a
+ *    vector an array
+ *  @memberof Level3D */
+
+/** A 3D level's scene block, what it sets of the renderer; a setting left out stays as the game set it
+ *  @typedef {Object} Level3DScene
+ *  @property {Array<string>} [sky] - Hex colors straight up, at the horizon and straight down
+ *  @property {number} [ambient] - How much the sky lights the scene, .5 when not given
+ *  @property {Array<number>} [sunDirection] - Pointing toward the sun
+ *  @property {string} [sunColor] - A hex color
+ *  @property {Array<number>} [fog] - Where it starts and ends
+ *  @property {string} [fogColor] - A hex color, the sky's horizon when not given
+ *  @property {boolean} [shadows]
+ *  @property {boolean} [lensFlare] - The sun's lens flare
+ *  @property {Array<string>} [skyBox] - Six image urls, as loadCubeMap takes them
+ *  @property {Array<string>} [environment] - Six image urls for reflections
+ *  @memberof Level3D */
+
+/** A 3D level's block map, made a VoxelMap
+ *  @typedef {Object} Level3DVoxels
+ *  @property {Array<number>} [pos] - Its corner
+ *  @property {Array<number>} size - Its cells along x, y and z
+ *  @property {Array<number>} [blocks] - Runs of a count and a type, along x, then y, then z
+ *  @memberof Level3D */
+
+/** A 3D level's terrain, made a HeightMap
+ *  @typedef {Object} Level3DTerrain
+ *  @property {Array<number>} [pos] - Its center
+ *  @property {Array<number>} size - Its size in the world along x and z
+ *  @property {number} [height] - How tall a full height is, 1 when not given
+ *  @property {string} [color] - A hex color
+ *  @property {Array<Array<number>>} heights - Rows of 0 to 1 from -z to +z, each from -x to +x
+ *  @property {{colors: Array<string>, cells: Array<number>}} [paint] - Hex colors, and runs of a count and a color
+ *    along the rows, 0 the terrain's own color and 1 the first of the list
+ *  @memberof Level3D */
+
+/** A prefab, a small level placed many times, see level3DAddPrefab
+ *  @typedef {Object} Level3DPrefab
+ *  @property {Array<Level3DObject>} [objects] - About its own origin
+ *  @property {boolean} [attached] - Its parts are children of the instance, moving with it as one body
+ *  @memberof Level3D */
+
 /**
  *  @typedef {Object} EditorEdit3D - The 3D level editor's edit functions, levelEditor.edit3D; a position, a
  *    rotation and a scale are Vector3, the rotation in degrees
- *  @property {Object|undefined} level - The level object being edited
- *  @property {Array<Object>} objects - Its objects, the list in the level: read it, edit through change
+ *  @property {Level3D|undefined} level - The level object being edited
+ *  @property {Array<Level3DObject>} objects - Its objects, the list in the level: read it, edit through change
  *  @property {Set<number>} selection - The selected objects' ids
- *  @property {function(): Array<Object>} selected - The selected objects
+ *  @property {function(): Array<Level3DObject>} selected - The selected objects
  *  @property {function(number): any} made - What the game made for an object's id
- *  @property {function(function(Array<Object>): void): boolean} change - Edit a copy of the object list; false
- *    when nothing changed
+ *  @property {function(function(Array<Level3DObject>): void): boolean} change - Edit a copy of the object list; false
+ *    when nothing changed, or when the level can not be edited while its autosave waits for Apply or Drop or an
+ *    async onRestart runs
  *  @property {function(string, function(any): any): boolean} changePart - Edit the level's scene, voxels, terrain
- *    or prefabs block
+ *    or prefabs block; false as change gives it
  *  @property {function(): void} strokeEnd - End the edit: one undo step, and the autosave
  *  @property {function(): void} strokeCancel - Take the edit being made back
- *  @property {function(string, any): number|undefined} place - Add an object of a type at a position, selected;
- *    its id, undefined when there is no such type or the level can not be edited
- *  @property {function(Object, ...any): void} setTransform - Write a place, a rotation and a scale on an
- *    object of the list given to change; one left out is kept
- *  @property {function(Object, string, any): void} setProperty - Write a property on an object of the list given
- *    to change, left out of the file when it is the type's default
- *  @property {function(Object): any} pos - An object's position
- *  @property {function(Object): any} rotation - Its rotation, in degrees
- *  @property {function(Object): any} scale - Its scale
- *  @property {function(): any} mousePoint - Where the mouse is on the level or the ground, undefined over the panel
- *  @property {function(...any): boolean} undo - Undo, or redo with true
+ *  @property {function(string, Vector3): number|undefined} place - Add an object of a type at a position, selected;
+ *    its id, undefined when there is no such type, a prefab would hold itself, or the level can not be edited
+ *    while its autosave waits for Apply or Drop or an async onRestart runs
+ *  @property {(object: Level3DObject, pos3D?: Vector3, rotation?: Vector3, scale3D?: Vector3) => void} setTransform -
+ *    Write a place, a rotation and a scale on an
+ *    object of the list given to change; one left out is kept, one that is not a finite Vector3 asserts and writes
+ *    nothing
+ *  @property {function(Level3DObject, string, any): void} setProperty - Write a property on an object of the list given
+ *    to change, left out of the file when it is the type's default; a value not of the default's kind, or a number
+ *    that is not finite, is not written, with an assert, as the load would keep the default
+ *  @property {function(Level3DObject): Vector3} pos - An object's position
+ *  @property {function(Level3DObject): Vector3} rotation - Its rotation, in degrees
+ *  @property {function(Level3DObject): Vector3} scale - Its scale
+ *  @property {function(): Vector3|undefined} mousePoint - Where the mouse is on the level or the ground, undefined over the panel
+ *  @property {(redo?: boolean) => boolean} undo - Undo, or redo with true; false when there was nothing to undo or
+ *    an async onRestart runs
  *  @property {function(): string} toJSON - The level as the text Save writes
  *  @memberof Editor
  */
@@ -135,7 +213,7 @@ class LevelEditor
          *  @type {Array<number>|undefined} */
         this.paletteTiles = undefined;
         /** @property {boolean|undefined} - Which level editor opens: true the 3D one, false the 2D one, undefined the
-         *  3D one when a level was loaded with level3DLoad and there is a Render3DPlugin
+         *  3D one when there is a Render3DPlugin and a level was loaded with level3DLoad or the game has no tile layers
          *  @type {boolean|undefined} */
         this.use3D = undefined;
         /** @property {string|undefined} - The tool of the game's own that is on, one added with addTool, undefined
@@ -143,7 +221,7 @@ class LevelEditor
          *  @type {string|undefined} */
         this.tool = undefined;
         // what the game added: its keys by how they are spelled, its panel buttons and its tools by name
-        /** @type {Object<string, {action: function(boolean): any, help: string|undefined, warned: boolean}>} */
+        /** @type {Object<string, {action: function(boolean): unknown, help: string|undefined, warned: boolean}>} */
         this.keys = {};
         /** @type {Array<{label: string, onClick: Function, title: string}>} */
         this.buttons = [];
@@ -160,12 +238,21 @@ class LevelEditor
     onTile(layer, pos, tile) {}
 
     /** Rebuild the level from what the editor changed; set it or override it and the editor has a Restart button,
-     *  which calls it after switching to play */
+     *  which calls it after switching to play
+     *  - It may be async: till its promise settles, every action that starts a restart waits, with a note at the
+     *    mouse: Restart, and in the 2D editor a resize, its undo and redo, and Apply or Reset of another size, an
+     *    Apply of the same size going in as any tile edit, and the 3D editor takes no edit, undo or Reset; the
+     *    game is held still while the editor is open, so one that waits for its frames, a fade, finishes once the editor
+     *    closes, which Play and Escape do then with no player put at the mouse, and with no debug key the 3D editor
+     *    stays closed till it settles, then opens again; the 2D editor takes no object edit meanwhile, which the
+     *    restart would make a second time, nor an undo of one, an Apply carrying object edits, a Reset putting objects
+     *    back, or a Clear, Cut, drag or stamp with All Layers holding objects, each refused whole; tile edits go in; a promise that never settles makes restarts wait till the page reloads
+     *  @return {void|Promise<void>} */
     onRestart() {}
 
     /** Put the player at a position, a Vector2 in the 2D editor and a Vector3 in the 3D one; set it or override it
      *  and the editor has Play from mouse, which starts play there
-     *  @param {any} pos - A Vector2 from the 2D editor, a Vector3 from the 3D one */
+     *  @param {Vector2|Vector3} pos - A Vector2 from the 2D editor, a Vector3 from the 3D one */
     onPlayFrom(pos) {}
 
     /** Called when the editor opens, to set or override */
@@ -195,14 +282,16 @@ class LevelEditor
      *  @return {boolean} */
     get isOpen() { return editorIsOpen || !!editorOther?.isOpen(); }
 
-    /** True when the editor in use is the 3D one, as use3D says or since a 3D level was loaded
+    /** True when the editor in use is the 3D one, as use3D says, since a 3D level was loaded, or in a 3D
+     *  game with no tile layers
      *  @return {boolean} */
     get is3D() { return !!editorOther?.wanted(); }
 
     /** The 2D editor's edit functions, for a key, a button or a tool of the game's own: map, the Tiled map; layer,
      *  the selected TileLayer; objects, a copy of the selected object layer's; hover, the cell under the mouse;
      *  selection, the selected objects' ids; paint(cell, tile, direction, mirror), a tile index, -1 erases;
-     *  changeObjects((list)=> ...); strokeEnd() and strokeCancel(); bulk(()=> ...); undo(redo); toJSON()
+     *  changeObjects((list)=> ...); setProperty(object, name, value); strokeEnd() and strokeCancel(); bulk(()=> ...);
+     *  undo(redo); toJSON()
      *  @return {EditorEdit2D} */
     get edit2D() { return editorEdit2D; }
 
@@ -214,21 +303,26 @@ class LevelEditor
     get edit3D() { return editorOther?.edit; }
 
     /** Add a key of the game's own to the editor, the 2D and the 3D one
-     *  - Escape and 0 are the editor's own, to play and to exit, and Ctrl is the one modifier: Shift is given to
-     *    the action
-     *  @param {string} key - A letter or digit, 'k', or a key's name in any case, 'Delete', 'F2', 'Enter', 'Space';
-     *    'ctrl+k' with Ctrl or Cmd
-     *  @param {function(boolean): any} action - Called with whether Shift is held; returning false says it did
-     *    nothing, and the key is left to the browser
+     *  - Escape and 0 ('Digit0' too) are the editor's own, to play and to exit, and Ctrl is the one modifier:
+     *    Shift is given to the action
+     *  @param {string} key - A letter or digit, 'k', a key's name in any case, 'Delete', 'F2', 'Enter', 'Space', or a
+     *    key code with its capital, 'ShiftLeft', 'Numpad1', 'KeyE', which both editors read; 'ctrl+k' with Ctrl or Cmd
+     *  @param {function(boolean): unknown} action - Called with whether Shift is held; returning false says it did
+     *    nothing, and the key is left to the browser in the 2D editor; the 3D editor reads keys in its update, after
+     *    the browser has them, so it keeps every key added here from the browser
      *  @param {string} [helpLine] - A line for the editor's help */
     addKey(key, action, helpLine)
     {
         ASSERT(typeof action == 'function', 'a key needs an action');
         const spelled = editorKeySpelling(key), name = spelled.replace('ctrl+', '');
-        if (name === 'Escape' || name === '0' || name.length > 1 && name.includes('+'))
+        const lower = name.length > 1 && !(name[0] >= 'A' && name[0] <= 'Z');
+        if (name === 'Escape' || name === '0' || name === 'Digit0' || name.length > 1 && name.includes('+') || lower)
         {
-            console.warn(`levelEditor.addKey: ${key} is not taken, ` + (name.includes('+') ?
-                'Ctrl is the one modifier, Shift is given to the action' : 'Escape and 0 are the editor\'s own'));
+            // said once here, a key code with no capital, as 'shift', would assert every frame in the editors
+            console.warn(`levelEditor.addKey: ${key} is not taken, ` + (lower ?
+                'a key longer than a letter is a code with a capital, as \'ShiftLeft\' or \'Numpad1\'' :
+                name.includes('+') ? 'Ctrl is the one modifier, Shift is given to the action' :
+                'Escape and 0 are the editor\'s own'));
             return;
         }
         this.keys[spelled] = {action, help: helpLine, warned: false};
@@ -243,11 +337,11 @@ class LevelEditor
 
     /** Add a tool of the game's own: a button in the panel by its name, and while it is on the left button in the
      *  level is its, not the editor's own tools'
-     *  - Each callback is given {pos, cell, ray, shift, ctrl}: pos is where the mouse is in the level, a Vector2 in
-     *    2D and a Vector3 on the level or the ground in 3D; cell is the tile under it in 2D; ray is the mouse's
-     *    in 3D
+     *  - Each callback is given {pos, cell, lastCell, ray, shift, ctrl}: pos is where the mouse is in the level, a
+     *    Vector2 in 2D and a Vector3 on the level or the ground in 3D; cell is the tile under it in 2D, and lastCell
+     *    the one at the callback before in a drag, to fill the cells a quick drag skipped; ray is the mouse's in 3D
      *  - What the callbacks change through edit2D or edit3D is one undo: the editor ends the stroke at the release,
-     *    and takes it back when the right button or Escape ends the press
+     *    and takes it back when the right button, Escape or a two finger pinch ends the press, with no onRelease
      *  @template [P=Vector2]
      *  @param {string} name
      *  @param {EditorTool<P>} tool - {key, hint, onPress, onDrag, onRelease, onDraw}, each optional; onPress returning
@@ -349,9 +443,11 @@ function editorKeyClashes()
     for (const [spelled, key] of Object.entries(levelEditor.keys))
     {
         const ctrl = spelled.startsWith('ctrl+'), name = spelled.slice(ctrl ? 5 : 0);
-        // in 2D the digits 1 to 9 pick a layer
-        const clash = levelEditor.is3D ? editorOther.hasKey(name, ctrl) :
-            !!(ctrl ? editorCtrlKeys : editorKeys)[name] || !ctrl && name.length === 1 && name >= '1' && name <= '9';
+        // in 2D the digits 1 to 9 pick a layer, and a letter's or a digit's code is that key, 'KeyE' the E
+        const code = name.match(/^(?:Key([A-Z])|Digit([0-9]))$/);
+        const key2D = code ? (code[1] ?? code[2]).toLowerCase() : name;
+        const clash = levelEditor.is3D ? editorOther.hasKey(name, ctrl) : !!(ctrl ? editorCtrlKeys : editorKeys)[key2D] ||
+            !ctrl && key2D.length === 1 && key2D >= '1' && key2D <= '9';
         if (key.warned || !clash) continue;
         key.warned = true;
         console.warn(`levelEditor.addKey: ${spelled} is a key of the editor's, the game's takes its place`);
@@ -414,8 +510,11 @@ let editorPlayFromMouse = false, editorAdvanced = false;
 // switch to play in the session, with the player at a position when Play from mouse is on and the game has a hook
 function editorPlay(pos)
 {
+    // while a restart makes the level again it plays on with no player put at the mouse, which may be gone, so a
+    // restart that waits for the game's frames, a fade, finishes; the wait goes on till its promise settles
+    const restarting = !!editorRestartRunning;
     editorSetOpen(false);
-    editorPlayFromMouse && pos && editorHas('onPlayFrom') && levelEditor.onPlayFrom(pos.copy());
+    restarting || editorPlayFromMouse && pos && editorHas('onPlayFrom') && levelEditor.onPlayFrom(pos.copy());
 }
 
 // the game's pause and camera from before the editor opened, handed back when it closes
@@ -442,12 +541,32 @@ let editorSelectionDrag;
 // if the mouse is over the panel, and where it was last on the level, which is where the editor reads it while it is
 // over the panel, so a drag held across it stops at its edge and paints nothing behind it
 let editorMouseOnPanel = false, editorMouseScreen = vec2();
+// the pointers over an editor's panel, by id, a mouse and fingers each their own, see editorPanelInit
+const editorPanelPointers = /* @__PURE__ */ new Set;
 
 // if selection edits, Delete, Ctrl+C and Ctrl+X, act on every tile layer of the edited layer's map
 let editorAllLayers = false;
 
 // the grid drawn over the layer, G, and the list of keys in the panel, ?
 let editorGrid = true, editorHelp = false;
+
+// the layer edited last, when it is still there, or one of its name, as a Restart makes them again, or the collision
+// layer, or for a level of objects alone its first object layer
+let editorLayerName;
+function editorPickLayer()
+{
+    const layers = editorLayers(), tiles = layers.filter((layer)=> !layer.isObjects);
+    // by name only when one layer has it, as every layer made in code is Tile Layer 1
+    const named = editorLayerName === undefined ? [] : tiles.filter((layer)=> layer.source?.name === editorLayerName);
+    // a visible one before a hidden one, as an LDtk level's IntGrid collision layer is, which draws nothing painted
+    const shown = tiles.filter((layer)=> layer.visible ?? layer.source?.visible !== false);
+    layers.includes(editorLayer) || (editorLayer = (named.length === 1 ? named[0] : undefined) ??
+        shown.find((layer)=> layer.live?.isSolid) ?? shown[shown.length - 1] ??
+        layers.find((layer)=> layer.live?.isSolid) ?? tiles[tiles.length - 1]);
+    editorLayer && (editorLayerName = editorLayer.source?.name);
+    layers.includes(editorObjectLayer) || (editorObjectLayer = editorLayer ? undefined :
+        layers.find((layer)=> layer.isObjects));
+}
 
 // open or close the editor, the game is paused while it is open and carries on with the changes after
 function editorSetOpen(open)
@@ -461,29 +580,37 @@ function editorSetOpen(open)
         setPaused(true);
         setDebugOverlay(false); // out of the way of the level
 
-        // the layer edited last, when it is still there, or the collision layer
-        const layers = editorLayers();
-        layers.includes(editorLayer) || (editorLayer = layers.find((layer)=> layer.live?.isSolid) ??
-            layers.filter((layer)=> !layer.isObjects).pop());
-        layers.includes(editorObjectLayer) || (editorObjectLayer = editorLayer ? undefined :
-            layers.find((layer)=> layer.isObjects)); // a level of objects alone
+        editorPickLayer();
         editorCall('onOpen');
         editorKeyClashes();
     }
     else
     {
+        // a tool of the game's own still held is let go, its release ends the stroke, however the editor closes; an
+        // error in it is thrown once the game has its pause and camera back
+        let released;
+        if (editorToolHeld)
+        {
+            editorToolHeld = false;
+            try { editorGameTool()?.onRelease?.(editorToolAt()); }
+            catch (error) { released = {error}; }
+            finally { editorStrokeEnd(); }
+        }
         editorStrokeEnd();
         editorAutosaveFlush(); // the game plays on with what the editor has kept, the stroke just ended too
-        editorToolHeld = false;
         editorSelection = editorSelectionDrag = editorRightPress = editorObjectDrag = editorObjectBox = undefined;
         editorObjectSelection.clear();
-        editorMouseOnPanel = false; // the panel hides, with no mouseleave
+        editorMouseOnPanel = false; // the panel hides, with no pointerleave
+        editorPanelPointers.clear();
+        // a restart that has not settled is still waited on: the game runs now, so one that waits for its frames,
+        // a fade, finishes, and only then can another start
         const state = editorGameState;
         setPaused(state.paused);
         setCameraPos(state.cameraPos);
         setCameraScale(state.cameraScale);
         setCameraAngle(state.cameraAngle);
         editorCall('onClose');
+        if (released) throw released.error;
     }
 }
 
@@ -546,7 +673,13 @@ const editorTileLayerData = (layers)=> editorTileLayers(layers).map((layer)=> la
 function editorMapRestore(map)
 {
     editorAutosaveFlush(); // what an earlier map has waiting is written before this one reads the autosaves
-    if (editorMapList.some((record)=> record.map === map)) return map; // loaded again, it has the changes
+    const known = editorMapList.find((record)=> record.map === map);
+    if (known)
+    {
+        // loaded again, it has the changes, a restart's wait is over, the editor's wait for it too
+        editorRestartLoaded(known);
+        return map;
+    }
 
     // a map object seen before, its record retired when its layers went, gets it back as it was, its data has the
     // changes already
@@ -555,6 +688,7 @@ function editorMapRestore(map)
     {
         editorRetire((record)=> record.key === retired.key);
         editorMapList.push(retired);
+        editorRestartLoaded(retired);
         return map;
     }
 
@@ -576,6 +710,13 @@ function editorMapRestore(map)
 
     const saved = editorSaves()[record.key];
     if (!saved) return map;
+    if (!editorSaveValid(saved))
+    {
+        // one of the wrong shape, edited by hand or written by something else, would fail every load: it goes
+        console.warn(`LittleJS editor: the autosave of ${record.fileName} could not be read and was dropped`);
+        editorDiscardPending(record);
+        return map;
+    }
     // an autosave from before the map's shape was in the hash matches on its tiles and objects, and one from before
     // objects were matches on its tiles; one of a resized map is resized to first
     const sameFile = saved.hash === record.hash || saved.savedHash === record.hash || !saved.width &&
@@ -589,13 +730,13 @@ function editorMapRestore(map)
     {
         record.pending = saved;
         console.warn(`LittleJS editor: ${record.fileName} changed since its autosaved edits, ` +
-            'open the editor (Esc then 0) to apply or drop them');
+            `open the editor (${editorOpenText()}) to apply or drop them`);
     }
     else
     {
         editorRestoreObjects(map, saved, true);
         console.warn(`LittleJS editor: brought back unsaved edits to ${record.fileName}, ` +
-            'Save in the editor (Esc then 0) writes them to the file');
+            `Save in the editor (${editorOpenText()}) writes them to the file`);
         saved.stale && console.warn(`LittleJS editor: they are older than the last edits to ${record.fileName}, ` +
             'which storage had no room for');
     }
@@ -631,10 +772,12 @@ function editorMapLoaded(map, tileLayers, flatLayers)
     const record = editorMapList.find((record)=> record.map === map);
     record && tileLayers.forEach((live, i)=>
     {
-        const {dataLayer: source, color} = flatLayers[i];
+        const {dataLayer: source, color, visible} = flatLayers[i]; // visible, its group's too
         const layer = record.layers.find((layer)=> layer.source === source);
-        layer ? Object.assign(layer, {live, color}) : record.layers.push({record, source, live, color});
+        layer ? Object.assign(layer, {live, color, visible}) : record.layers.push({record, source, live, color, visible});
     });
+    // layers made while the editor is open with none picked, as an onRestart that loads after an await does
+    editorIsOpen && !editorLayer && !editorObjectLayer && editorPickLayer();
 }
 
 // the editor's record of a live layer; a layer the game made in code gets a map of its own, from its tiles now
@@ -657,11 +800,21 @@ function editorLayerRecord(live)
     const map = {type: 'map', version: '1.10', orientation: 'orthogonal', renderorder: 'right-down', infinite: false,
         width, height, tilewidth: size.x, tileheight: size.y, nextlayerid: 2, nextobjectid: 1,
         tilesets: editorTilesets(live), layers: [source]};
-    const record = {map, synthetic: true, fileName: 'level.json', layers: []};
+    const record = {map, synthetic: true, fileName: 'level.json', layers: [], key: ''};
     const layer = {record, source, live, color: WHITE};
     record.layers.push(layer);
     // the records of layers made in code that are gone, as a game that makes them again on a restart leaves them
     editorRetire((other)=> other.synthetic && other.layers.every((l)=> l.live.destroyed));
+    // its key, for the file Save remembers: its size and the first number no other layer made in code of that size
+    // has, the same after a reload as a game makes its layers in the same order, and a layer made again in the place
+    // of one gone takes its number, so two layers do not write over one file
+    const coded = editorMapList.filter((other)=> other.synthetic), taken = new Set(coded.map((other)=> other.key));
+    let n = 0;
+    // spelled unlike the key 1.30.1 gave, or a layer's new key could be another's old one and find its file
+    while (taken.has(`code layer ${width}x${height} #${n}`)) ++n;
+    record.key = `code layer ${width}x${height} #${n}`;
+    // the key 1.30.1 gave it, counting the layers of every size, for a file it remembered under that one
+    record.oldKey = `code layer ${coded.length} ${width}x${height}`;
     editorMapList.push(record);
     return layer;
 }
@@ -735,7 +888,16 @@ function editorFileStoreRequest(mode, request)
 // the file a map was saved to on an earlier page load, when the browser gives permission to write it again
 async function editorRememberedFile(record)
 {
-    const handle = await editorFileStore.get(editorFileKey(record)), mode = {mode: 'readwrite'};
+    let handle = await editorFileStore.get(editorFileKey(record));
+    if (!handle && record.oldKey && record.oldKey !== record.key)
+    {
+        // remembered under the key 1.30.1 gave a layer made in code, moved to its own from now on, so a file that
+        // can no longer be written and is forgotten is not found under the old key again
+        const oldKey = editorFileKey({key: record.oldKey});
+        handle = await editorFileStore.get(oldKey);
+        handle && (editorFileStore.set(editorFileKey(record), handle), editorFileStore.set(oldKey, undefined));
+    }
+    const mode = {mode: 'readwrite'};
     try
     {
         if (handle && (await handle.queryPermission(mode) === 'granted' ||
@@ -927,9 +1089,22 @@ function editorAutosave(record)
     if (sameSize && editorSameData(data, record.original) && editorSameData(kept, original) && !record.savedHash)
         delete saves[record.key];
     else
-        saves[record.key] = {hash: record.hash, savedHash: record.savedHash, width: map.width, height: map.height,
-            layers: data, objects: kept, nextobjectid: map.nextobjectid};
+        editorSavesKeep(saves, record.key, {hash: record.hash, savedHash: record.savedHash, width: map.width,
+            height: map.height, layers: data, objects: kept, nextobjectid: map.nextobjectid});
     editorWriteSaves(saves, record.key);
+}
+
+// keep an autosave, the newest last; of the maps and levels with no file, keyed by their hash, a game that makes a
+// different one each run would add one a run until storage is full, so only the newest EDITOR_AUTOSAVE_FILELESS stay
+const EDITOR_AUTOSAVE_FILELESS = 8;
+function editorSavesKeep(saves, key, entry)
+{
+    delete saves[key];
+    saves[key] = entry;
+    if (!key.includes(' #')) return; // a file's own, its key a path
+    const fileless = Object.keys(saves).filter((k)=> k.includes(' #'));
+    for (const old of fileless.slice(0, -EDITOR_AUTOSAVE_FILELESS))
+        delete saves[old];
 }
 
 // a map's lists of objects with the empty ones past count left off: an Objects layer the editor made, empty again,
@@ -973,6 +1148,7 @@ function editorPaintData(record, data, objects, width=record.map.width, height=r
     if (width !== record.map.width || height !== record.map.height)
     {
         if (!editorHas('onRestart')) return;
+        if (editorRestartRunning) return editorBusyNudge(); // the last restart still makes the level
         const before = editorMapSnapshot(record);
         editorSetMapSnapshot(record, {width, height, layers: data, objects}, keepUnknown);
         editorMapChanged(record, before);
@@ -983,17 +1159,24 @@ function editorPaintData(record, data, objects, width=record.map.width, height=r
     {
         for (const layer of record.layers)
         {
-            const gids = data[all.indexOf(layer.source.data)], {x: width, y: height} = layer.live.size;
+            const gids = data[all.indexOf(layer.source.data)], {x: width, y: height} = editorMapSize(layer);
             if (gids?.length === width * height)
                 gids.forEach((gid, i)=> editorPaint(layer, vec2(i % width, height - 1 - (i / width | 0)), gid));
         }
         // an autosave from before the file had an object layer leaves that layer as the file has it; Reset to file
-        // empties a layer the file did not have
-        editorObjectLayers(record).forEach((layer, i)=> objects && !(keepUnknown && i >= objects.length) &&
+        // empties a layer the file did not have; a layer already as written is left alone, so nothing is asked of it
+        editorObjectLayers(record).forEach((layer, i)=> editorObjectLayerChanges(layer, i, objects, keepUnknown) &&
             editorChangeObjects(layer, (list)=> list.splice(0, list.length, ...editorObjectsCopy(objects[i] ?? []))));
     });
     editorStroke ? editorStrokeEnd() : editorAutosave(record);
 }
+
+// whether painting a map's objects, as editorPaintData does, changes an object layer: each layer by its index in
+// the lists, one past them kept as it is when keepUnknown, an empty list the same as none
+const editorObjectLayerChanges = (layer, i, objects, keepUnknown)=> !!objects && !(keepUnknown && i >= objects.length) &&
+    !editorSameData(editorObjectList(layer), objects[i] ?? []);
+const editorObjectsChange = (record, objects, keepUnknown)=>
+    editorObjectLayers(record).some((layer, i)=> editorObjectLayerChanges(layer, i, objects, keepUnknown));
 
 // the autosaved edits of a file that changed since, applied as one undo; edits that do not fit the file now are
 // kept waiting, with their autosave, until they are dropped, and it returns false
@@ -1001,6 +1184,15 @@ function editorApplyPending(record)
 {
     const saved = record?.pending;
     if (!saved) return false;
+    // edits of another size need a restart, which waits while one still makes the level, the edits kept waiting;
+    // edits of the same size are painted in as any are
+    const resized = (saved.width ?? record.map.width) !== record.map.width ||
+        (saved.height ?? record.map.height) !== record.map.height;
+    if (resized && editorRestartRunning) return editorBusyNudge(), false;
+    // and edits of objects wait for a restart of any size, which makes the objects again: painted in now they would be
+    // made twice, or dropped, and the autosave holding them written over; same size tiles still go in
+    if (editorRestartRunning && editorObjectsChange(record, saved.objects, true))
+        return editorBusyNudge(), false;
     if (!editorPendingFits(record, saved))
     {
         record.pendingUnfit = true;
@@ -1017,14 +1209,30 @@ function editorApplyPending(record)
 // hook when the map is another size, and no objects in object layers the map no longer has
 function editorPendingFits(record, saved)
 {
-    const map = record.map, data = editorTileLayerData(map.layers), groups = editorObjectGroups(map.layers).length;
+    // by the editor's object layers, which have the Objects layer it makes on the first object placed, as a reload does
+    const map = record.map, data = editorTileLayerData(map.layers), groups = editorObjectLayers(record).length;
     const width = saved.width ?? map.width, height = saved.height ?? map.height;
     return (width === map.width && height === map.height || editorHas('onRestart')) &&
         saved.layers?.length === data.length && saved.layers.every((layer)=> layer.length === width * height) &&
         (saved.objects ?? []).every((objects, i)=> i < groups || !objects.length);
 }
 
-// drop the autosaved edits of a file that changed since
+// whether an autosave has the shape one is written in: tile layers of whole numbers, object layers of objects,
+// and a size of whole cells
+function editorSaveValid(saved)
+{
+    const plain = (o)=> !!o && typeof o === 'object' && !Array.isArray(o);
+    const whole = (n)=> n === undefined || Number.isInteger(n) && n > 0;
+    return plain(saved) && Array.isArray(saved.layers) &&
+        saved.layers.every((layer)=> Array.isArray(layer) && layer.every((gid)=> Number.isInteger(gid) && gid >= 0)) &&
+        (saved.objects === undefined || Array.isArray(saved.objects) &&
+            saved.objects.every((list)=> Array.isArray(list) && list.every((o)=> plain(o) &&
+                isNumber(o.x) && isNumber(o.y) &&
+                objectLayersPropertyList(o).every(plain)))) &&
+        whole(saved.width) && whole(saved.height) &&
+        (saved.nextobjectid === undefined || Number.isInteger(saved.nextobjectid));
+}
+
 function editorDiscardPending(record)
 {
     if (!record) return;
@@ -1038,7 +1246,15 @@ function editorDiscardPending(record)
 function editorRevert(record)
 {
     if (!record || record.synthetic) return; // a layer made in code has no file
-    record.pending = record.pendingUnfit = undefined;
+    // with autosaved edits waiting for Apply or Drop, the map is the file's already, edits are refused meanwhile,
+    // and the waiting edits stay, only Drop takes them away; the panel's note flashes to say so
+    if (record.pending) return editorPendingNudge();
+    // and while an async onRestart makes a resized map's layers, which take no edits till then
+    if (editorRecordResizing(record)) return editorBusyNudge();
+    // and one that would put objects back waits for any restart, which makes them again
+    if (editorRestartRunning && editorObjectsChange(record, record.originalObjects, false))
+        return editorBusyNudge();
+    record.pendingUnfit = undefined;
     const {width, height} = record.originalSize ?? record.map;
     editorPaintData(record, record.original, record.originalObjects, width, height);
 }
@@ -1128,6 +1344,8 @@ function editorResize(record, width, height)
     const map = record?.map;
     if (!map || record.synthetic || record.pending || !editorHas('onRestart')) return false;
     if (width === map.width && height === map.height) return false;
+    if (editorRecordResizing(record) || editorRestartRunning)
+        return editorBusyNudge(), false; // the last restart still makes the level
     editorStrokeEnd();
     const before = editorMapSnapshot(record);
     if (!editorResizeMap(map, width, height)) return false;
@@ -1168,10 +1386,14 @@ function editorBulkEdit(edit)
 function editorSetCell(layer, pos, gid)
 {
     const {source, live, color} = layer;
-    const index = pos.x + (live.size.y - 1 - pos.y) * live.size.x;
-    const before = source.data[index];
-    if (before === gid && (!gid || live.destroyed || live.getData(pos).tile !== undefined))
-        return before; // the same, unless the layer lost the tile in play, a ghost painted with its own tile
+    const index = editorCellIndex(layer, pos);
+    const before = source.data[index], size = editorMapSize(layer);
+    if (pos.x < 0 || pos.y < 0 || pos.x >= size.x || pos.y >= size.y) return before; // off the map
+    if (editorLayerResizing(layer)) return before; // its cells are not the map's until the game makes it again
+    // the same, unless the layer lost the tile in play, a ghost painted with its own tile, or the game put a tile on
+    // a cell the map has empty, which erasing takes away
+    if (before === gid && (live.destroyed || (live.getData(pos).tile !== undefined) === !!gid))
+        return before;
     source.data[index] = gid;
     if (live.destroyed) return before; // a layer the game let go of, the map still has the change
 
@@ -1195,11 +1417,49 @@ function editorSetCell(layer, pos, gid)
 }
 
 // paint a cell as part of the stroke being made
+// a cell's index in the map's layer data, by the map's size, which is the live layer's but while an async onRestart
+// makes the layers of a resized map; a resize keeps each cell's place from the bottom left
+function editorCellIndex(layer, pos)
+{
+    const {x: width, y: height} = editorMapSize(layer);
+    return pos.x + (height - 1 - pos.y) * width;
+}
+
+// the size of a layer's map in cells
+function editorMapSize(layer)
+{
+    const map = layer.record?.map;
+    return map ? vec2(map.width, map.height) : layer.live.size;
+}
+
+// a live layer of another size than its map, alive or destroyed: an async onRestart has not made it again yet
+function editorLayerSizeDiffers(layer)
+{
+    const {live, record} = layer, map = record?.map;
+    return !!map && (live.size.x !== map.width || live.size.y !== map.height);
+}
+
+// a live layer of another size than its map, the old one while an async onRestart makes the layers of a resized
+// map: its cells are not the map's, so it takes no edits until the game hands over the new one; a destroyed one
+// takes them, they go to the map alone
+const editorLayerResizing = (layer)=> !layer.live.destroyed && editorLayerSizeDiffers(layer);
+
+// a map an async onRestart has not made again since it was resized, its old layers alive or destroyed: its objects
+// wait, or one made now would be made again when the game loads the map
+// a map of objects alone has no layer to go by, it waits from its resize's onRestart till the game loads it again
+const editorRecordResizing = (record)=> !!record &&
+    (record.layers.some(editorLayerSizeDiffers) || !!record.restarting && !record.layers.length);
+
 function editorPaint(layer, pos, gid)
 {
-    const before = editorSetCell(layer, pos, gid);
-    if (before === gid) return;
-    (editorStroke ||= []).push({layer, pos: pos.copy(), before, after: gid});
+    if (editorLayerResizing(layer)) return editorBusyNudge();
+    const {source} = layer, index = editorCellIndex(layer, pos), before = source.data[index];
+    // in the stroke once the map changed, even when the game's onTile throws after, so it is undone and saved with it
+    try { editorSetCell(layer, pos, gid); }
+    finally
+    {
+        before === source.data[index] || (editorStroke ||= []).push({layer, pos: pos.copy(), before, after: gid});
+    }
 }
 
 // an edit goes on the undo list, which keeps the last 100, as the 3D editor's does: a fill of a large layer is
@@ -1214,10 +1474,19 @@ function editorUndoPush(stroke)
 // the stroke is done, it can be undone as one
 function editorStrokeEnd()
 {
-    if (!editorStroke) return;
-    editorUndoPush(editorStroke);
-    editorChanged(editorStroke);
-    editorStroke = undefined;
+    if (editorStroke)
+    {
+        // taken first, so a game's redraw that throws in editorChanged does not leave it to go on the list again
+        const stroke = editorStroke;
+        editorStroke = undefined;
+        editorUndoPush(stroke);
+        editorChanged(stroke);
+    }
+    // a tile the game put on a cell the map has empty, erased in a bulk edit, changes no map, so no entry draws its
+    // layer again: whatever is left to draw whole draws now
+    for (const live of editorRedrawWhole)
+        live.destroyed || live.redraw();
+    editorRedrawWhole.clear();
 }
 
 // undo the stroke being made, with no undo entry, as if it was never made
@@ -1235,12 +1504,21 @@ function editorStrokeCancel()
     editorRedraw(stroke);
 }
 
-// undo the last stroke, or redo the last one undone
+// undo the last stroke, or redo the last one undone, false when there was none or it waits
 function editorUndo(redo=false)
 {
     editorStrokeEnd();
-    const stroke = (redo ? editorRedoList : editorUndoList).pop();
-    if (!stroke) return;
+    const list = redo ? editorRedoList : editorUndoList, last = list[list.length - 1];
+    // a stroke on a layer an async onRestart is making again waits on its list, as its cells are not the map's
+    // yet; a resize waits while a restart runs, as undoing it calls the game's onRestart again, and goes on once the
+    // restart has settled, which is how one that failed is ended; one of objects waits for any restart, which makes
+    // them again
+    if (last?.some((entry)=> entry.layer && editorLayerResizing(entry.layer) ||
+        entry.objectLayer && (editorRecordResizing(entry.objectLayer.record) || editorRestartRunning) ||
+        entry.resize && editorRestartRunning))
+        return editorBusyNudge(), false;
+    const stroke = list.pop();
+    if (!stroke) return false;
     (redo ? editorUndoList : editorRedoList).push(stroke);
     editorBulkEdit(()=>
     {
@@ -1255,6 +1533,7 @@ function editorUndo(redo=false)
         }
     });
     editorChanged(stroke);
+    return true;
 }
 
 // after a change the tile layers it touched that need it draw again whole, and the maps it touched are autosaved;
@@ -1264,7 +1543,41 @@ function editorChanged(stroke)
     editorRedraw(stroke);
     for (const record of new Set(stroke.map(editorEntryRecord)))
         editorAutosaveSoon(record);
-    stroke.some((entry)=> entry.resize) && editorHas('onRestart') && levelEditor.onRestart();
+    if (!stroke.some((entry)=> entry.resize) || !editorHas('onRestart')) return;
+    editorCallRestart(stroke.filter((entry)=> entry.resize).map((entry)=> entry.resize));
+}
+
+// an async onRestart still running, its token, undefined when none: every action that starts a restart, Restart,
+// a resize, its undo or redo and Apply or Reset of another size, waits till its promise settles, which alone ends the
+// wait, or a restart that destroys the level first would make it twice; a promise that never settles is the game's
+// bug, and restarts wait till the page reloads
+let editorRestartRunning;
+
+// a map loaded: it is made again, its layers take edits
+function editorRestartLoaded(record) { record.restarting = false; }
+
+// call the game's onRestart for the maps it makes again: each waits, restarting, till it loads, see
+// editorRecordResizing; a restart that throws or rejects ends their wait, or a map of objects alone would refuse every
+// edit for good, and only its own, by its token, so a late rejection of an older one does not end a newer one's
+function editorCallRestart(records=[])
+{
+    const token = {};
+    records.forEach((record)=> (record.restarting = true, record.restartToken = token));
+    // settled either way, its maps take edits again, loaded or not
+    const ended = ()=>
+    {
+        editorRestartRunning === token && (editorRestartRunning = undefined);
+        records.forEach((record)=> record.restartToken === token && (record.restarting = false));
+    };
+    let result;
+    try { result = levelEditor.onRestart(); }
+    catch (error) { ended(); throw error; }
+    const promise = /** @type {any} */ (result); // onRestart may be async, a game's own, any thenable
+    if (typeof promise?.then !== 'function') return;
+    editorRestartRunning = token;
+    // a thenable whose then throws is taken as a reject, or the wait would never end
+    try { promise.then(ended, (error)=> { ended(); throw error; }); }
+    catch (error) { ended(); throw error; }
 }
 
 // the tile layers a stroke touched that need it draw again whole
@@ -1386,11 +1699,18 @@ function editorSetObjects(layer, list)
         else if (made && !made.destroyed)
         {
             // only what the edit changed, so moving an object keeps its health and the rest of its state from play
+            // a Box2D object moves its body with setPosition, its pos is only a copy of where the body is
             if ('pos' in made && (old.x !== object.x || old.y !== object.y))
-                made.pos = editorObjectPos(record, object);
-            const was = objectLayersProperties(type, old), now = objectLayersProperties(type, object);
-            for (const name in now) // a method's name is left out, as objectLayersMake leaves it
-                editorSameData(was[name], now[name]) || typeof made[name] === 'function' || (made[name] = now[name]);
+                typeof made.setPosition == 'function' ? made.setPosition(editorObjectPos(record, object)) :
+                    made.pos = editorObjectPos(record, object);
+            // a property whose entry in the map changed, judged by the entry, as a class that keeps its state private
+            // reads the same as JSON whatever it holds; given as objectLayersMake gives them
+            const now = objectLayersProperties(type, object, record.map);
+            const entry = (o, key)=> objectLayersPropertyList(o).find((property)=> property.name === key);
+            for (const key in now)
+                editorSameData(entry(old, key), entry(object, key)) || objectPropertyAssign(made, key, now[key], name,
+                    undefined, (why)=> objectLayersWarnOnce(record.map, object.id + ' ' + key + why,
+                    `objectLayersLoad: ${name} property ${key} ${why}, left out`));
         }
     }
 }
@@ -1400,25 +1720,28 @@ function editorSetObjects(layer, list)
 function editorChangeObjects(layer, change)
 {
     if (!layer || layer.record.pending) return false; // its autosaved edits wait to be applied or dropped first
+    // its map is being made again, or an async onRestart makes the level's objects, which would make one added or
+    // changed now a second time, as the 3D editor waits
+    if (editorRecordResizing(layer.record) || editorRestartRunning) return editorBusyNudge(), false;
     const before = editorObjectList(layer), after = editorObjectsCopy(before);
     change(after);
     if (editorSameData(before, after)) return false;
-    editorSetObjects(layer, after);
+    // in the stroke first, so a constructor that throws as the objects are made is undone
     const last = editorStroke?.[editorStroke.length - 1];
     if (last?.objectLayer === layer)
         last.after = after;
     else
         (editorStroke ||= []).push({objectLayer: layer, before, after});
+    editorSetObjects(layer, after);
     return true;
 }
 
 // set an object's property as Tiled keeps it, only where it differs from its type's default, a color as #AARRGGBB
-// and a Vector2 as the string x,y
+// and a Vector2 as the string x,y; a number is kept as typed, an int when it and the default are whole or there is
+// no default, as an object link, a float otherwise, since a default of 2 may be a float the game scales by
 function editorObjectSetProperty(object, name, value, defaultValue)
 {
-    if (Number.isInteger(defaultValue) && isNumber(value))
-        value = round(value); // an integer stays one, as Tiled keeps an int
-    const list = object.properties ?? [], at = list.findIndex((property)=> property.name === name), old = list[at];
+    const list = objectLayersPropertyList(object), at = list.findIndex((property)=> property.name === name), old = list[at];
     const properties = list.filter((property)=> property.name !== name);
     const text = (v)=> isColor(v) ? v.toString() : isVector2(v) ? v.x + ',' + v.y : JSON.stringify(v);
     if (text(value) !== text(defaultValue))
@@ -1427,10 +1750,11 @@ function editorObjectSetProperty(object, name, value, defaultValue)
         const property = hex ? {name, type: 'color', value: '#' + hex.slice(7, 9) + hex.slice(1, 7)} :
             isVector2(value) ? {name, type: 'string', value: text(value)} :
             {name, type: typeof value === 'boolean' ? 'bool' : typeof value === 'string' ? 'string' :
-            Number.isInteger(defaultValue) ? 'int' : 'float', value};
+            (defaultValue == null || Number.isInteger(defaultValue)) && Number.isInteger(value) ? 'int' : 'float', value};
 
         // one the map had keeps its place and its kind where the value fits it, a file stays a file, an object an object
-        if (old?.type === 'file' && property.type === 'string' || old?.type === 'object' && property.type === 'int')
+        if (old?.type === 'file' && property.type === 'string' || old?.type === 'object' && property.type === 'int' ||
+            old?.type === 'float' && property.type === 'int')
             property.type = old.type;
         at < 0 ? properties.push(property) : properties.splice(at, 0, property);
     }
@@ -1452,6 +1776,9 @@ function editorRestoreObjects(map, saved, fromAutosave=false)
         group.objects = editorObjectsCopy(objects);
         fromAutosave && !objects.length && editorMadeGroups.delete(group);
     });
+    // the editor's own Objects layer of a map that had none is the group made for it, or it would make another
+    const made = editorObjectGroups(map.layers);
+    editorMapList.find((record)=> record.map === map)?.objectLayers?.forEach((layer, i)=> layer.group ||= made[i]);
     if (saved.nextobjectid > (map.nextobjectid ?? 1))
         map.nextobjectid = saved.nextobjectid;
 }
@@ -1484,6 +1811,7 @@ function editorSelectLayer(layer)
     {
         editorObjectLayer = undefined;
         editorLayer = layer;
+        editorLayerName = layer.source?.name; // picked again by name when a Restart makes the layers again
     }
 }
 
@@ -1507,14 +1835,21 @@ function editorObjectAt(layer, pos)
     }
 }
 
-// the ids of the objects whose positions are inside the box between two world positions
-function editorObjectsIn(layer, a, b)
+// the ids of the objects whose positions are inside the box between two world positions; a tile area's box ends where
+// the next cell starts, open there, so an object on that line, as one snapped to the grid is, belongs to the next cell
+function editorObjectsIn(layer, a, b, openHigh=false)
 {
     const low = vec2(min(a.x, b.x), min(a.y, b.y)), high = vec2(max(a.x, b.x), max(a.y, b.y));
     return (layer.group?.objects ?? []).filter((object)=>
     {
         const pos = editorObjectPos(layer.record, object);
-        return pos.x >= low.x && pos.y >= low.y && pos.x <= high.x && pos.y <= high.y;
+        if (!openHigh)
+            return pos.x >= low.x && pos.y >= low.y && pos.x <= high.x && pos.y <= high.y;
+        // a cell takes what is on its low x edge and leaves its high one to the next, and the same up the y for a
+        // tile object, which hangs from its bottom; a rectangle, ellipse or point hangs from its top, so on y it
+        // takes its high edge and leaves the low one, as a resize does
+        return pos.x >= low.x && pos.x < high.x && (object.gid !== undefined ?
+            pos.y >= low.y && pos.y < high.y : pos.y > low.y && pos.y <= high.y);
     }).map((object)=> object.id);
 }
 
@@ -1536,13 +1871,17 @@ function editorNewObject(record, {type, properties, object}, pos)
 // place an object brush's objects at a position plus each one's offset, as one undo
 function editorPlaceObjects(layer, pos, brush)
 {
-    editorChangeObjects(layer, (list)=>
+    const placed = editorChangeObjects(layer, (list)=>
     {
         for (const object of brush)
             list.push(editorNewObject(layer.record, object, pos.add(object.offset)));
     });
     editorStrokeEnd();
+    return placed; // false when it was refused, waiting edits or a restart
 }
+
+// objects placed by the press still held, the undo count after them, see the pinch in editorUpdate
+let editorPlacedHeld;
 
 // the selected objects of the object layer being edited
 function editorSelectedObjects()
@@ -1552,23 +1891,24 @@ function editorSelectedObjects()
 function editorDeleteObjects()
 {
     if (!editorObjectSelection.size) return false;
-    const selection = editorObjectSelection;
+    const selection = new Set(editorObjectSelection);
     editorStrokeEnd();
-    editorChangeObjects(editorObjectLayer, (list)=>
+    const deleted = editorChangeObjects(editorObjectLayer, (list)=>
         list.splice(0, list.length, ...list.filter((object)=> !selection.has(object.id))));
-    editorObjectSelection = new Set;
+    deleted && editorObjectSelection.clear(); // the same Set, which edit2D.selection hands a game; kept when refused
     editorStrokeEnd();
-    return true;
+    return deleted;
 }
 
-// the selected objects into the brush, each a copy with its offset from the lowest corner of their positions, and
-// the selection cleared so the next click places them
+// the selected objects into the brush, each a copy with its offset from the lowest corner of their positions, snapped
+// as a click is, so a paste at a snapped click keeps them where they were in their cells, and the selection cleared
+// so the next click places them
 function editorCopyObjects()
 {
     const objects = editorSelectedObjects();
     if (!objects.length) return false;
     const positions = objects.map((object)=> editorObjectPos(editorObjectLayer.record, object));
-    const low = vec2(min(...positions.map((p)=> p.x)), min(...positions.map((p)=> p.y)));
+    const low = editorSnap(vec2(min(...positions.map((p)=> p.x)), min(...positions.map((p)=> p.y))));
     editorObjectBrush = editorObjectClipboard = objects.map((object, i)=> ({type: object.type || object.class,
         offset: positions[i].subtract(low), object: editorObjectsCopy(object)}));
     editorObjectSelection.clear();
@@ -1579,8 +1919,12 @@ function editorCopyObjects()
 function editorCutObjects()
 {
     const selection = new Set(editorObjectSelection);
+    // refused before it copies, as the delete would be, or the brush would place a second copy
+    const layer = editorObjectLayer;
+    if (layer && (layer.record.pending || editorRecordResizing(layer.record) || editorRestartRunning))
+        return layer.record.pending ? editorPendingNudge() : editorBusyNudge(), false;
     if (!editorCopyObjects()) return false;
-    editorObjectSelection = selection;
+    selection.forEach((id)=> editorObjectSelection.add(id));
     return editorDeleteObjects();
 }
 
@@ -1637,14 +1981,18 @@ function editorUpdateObjects(space)
         if (hit)
         {
             if (!editorObjectSelection.has(hit.id))
-                editorObjectSelection = new Set([hit.id]);
+                editorObjectSelection.clear(), editorObjectSelection.add(hit.id);
             editorObjectDrag = {start: snap(mouse), from: new Map(editorSelectedObjects().map((object)=>
                 [object.id, {x: object.x, y: object.y}]))};
         }
         else if (editorObjectSelection.size)
             editorObjectSelection.clear();
         else if (editorObjectBrush)
-            editorPlaceObjects(layer, snap(mouse), editorObjectBrush);
+        {
+            // kept while the button is down, so a pinch can take it back, as the 3D editor does
+            editorPlaceObjects(layer, snap(mouse), editorObjectBrush) && mouseIsDown(0) &&
+                (editorPlacedHeld = {undo: editorUndoList.length}); // only one placed, a refused one undoes nothing
+        }
     }
     const drag = editorObjectDrag;
     if (drag && mouseIsDown(0))
@@ -1722,7 +2070,12 @@ function editorStampTile(gid) { return {width: 1, height: 1, grids: [[gid]]}; }
 
 // the gid in a cell of a layer, as the map holds it
 function editorGidAt(layer, cell)
-{ return layer.source.data[cell.x + (layer.live.size.y - 1 - cell.y) * layer.live.size.x]; }
+{
+    if (!editorLayerResizing(layer)) return layer.source.data[editorCellIndex(layer, cell)];
+    // the map is a new size while the game makes its layers again: the live layer's own tile, as it draws it
+    const d = layer.live.getData(cell);
+    return editorTileToGid(d.tile, d.direction, d.mirror);
+}
 
 // each layer a stamp paints with its grid: a stamp of one grid paints the layer being edited, one copied from all
 // layers paints the layers of that layer's map, as many as it has
@@ -1951,7 +2304,7 @@ function editorFloodCells(layer, start)
 // clear the selected area, with All Layers the objects in it too, as one undo
 function editorClear()
 {
-    if (!editorSelection) return;
+    if (!editorSelection || editorAreaObjectsWait(editorLayer, editorSelection)) return;
     editorStrokeEnd(); // a drag held while Delete is pressed is an undo of its own
     editorBulkEdit(()=>
     {
@@ -1963,7 +2316,7 @@ function editorClear()
             const far = editorLayer.live.pos.add(editorSelection.max).add(vec2(1));
             for (const objectLayer of editorObjectLayers(editorLayer.record))
             {
-                const ids = new Set(editorObjectsIn(objectLayer, corner, far));
+                const ids = new Set(editorObjectsIn(objectLayer, corner, far, true));
                 ids.size && editorChangeObjects(objectLayer, (list)=>
                     list.splice(0, list.length, ...list.filter((object)=> !ids.has(object.id))));
             }
@@ -1980,7 +2333,7 @@ function editorAreaObjects(layer, area)
     const corner = layer.live.pos.add(area.min), far = layer.live.pos.add(area.max).add(vec2(1));
     return editorObjectLayers(layer.record).flatMap((objectLayer, group)=>
     {
-        const ids = new Set(editorObjectsIn(objectLayer, corner, far));
+        const ids = new Set(editorObjectsIn(objectLayer, corner, far, true));
         return (objectLayer.group?.objects ?? []).filter((object)=> ids.has(object.id)).map((object)=>
             ({group, type: object.type || object.class, offset: editorObjectPos(layer.record, object).subtract(corner),
             object: editorObjectsCopy(object), tileSize: vec2(layer.record.map.tilewidth || 1, layer.record.map.tileheight || 1)}));
@@ -2037,6 +2390,7 @@ function editorCopy()
 // start dragging the selection from a cell in it, with All Layers the objects in it go too
 function editorSelectionDragStart(layer, cell)
 {
+    if (editorAreaObjectsWait(layer, editorSelection)) return;
     editorStrokeEnd();
     const area = editorSelection, objects = [];
     if (editorAllLayers)
@@ -2044,7 +2398,7 @@ function editorSelectionDragStart(layer, cell)
         const corner = layer.live.pos.add(area.min), far = layer.live.pos.add(area.max).add(vec2(1));
         for (const objectLayer of editorObjectLayers(layer.record))
         {
-            const ids = new Set(editorObjectsIn(objectLayer, corner, far));
+            const ids = new Set(editorObjectsIn(objectLayer, corner, far, true));
             ids.size && objects.push({objectLayer, ids});
         }
     }
@@ -2095,7 +2449,9 @@ function editorSelectionDragCancel()
 function editorCut()
 {
     const area = editorSelection;
-    if (!editorCopy()) return false;
+    // its autosaved edits wait for Apply or Drop: the clear would take nothing, and the brush would place a copy
+    if (editorLayer?.record.pending) return editorPendingNudge(), false;
+    if (editorAreaObjectsWait(editorLayer, area) || !editorCopy()) return false;
     editorSelection = area;
     editorClear();
     editorSelection = undefined;
@@ -2115,6 +2471,19 @@ function editorPaste()
 
 let editorPanel, editorPanelParts;
 
+// a line of the editors' help that names Esc, the debug key, with the key the game set, or with no debug key the
+// parts that need it left out, as playing and coming back
+function editorKeyText(text)
+{
+    if (debugKey === 'Escape') return text;
+    if (debugKey) return text.replace(/\bEsc(ape)?\b/g, debugKey);
+    return text.replace(/Esc or r/g, 'R').replace(/ or Esc\b/g, '').split(' · ')
+        .filter((part)=> !/\bEsc(ape)?\b/.test(part)).join(' · ');
+}
+
+// how a player opens the editor, for the console notes: the debug key then 0, or with no debug key the call
+const editorOpenText = ()=> debugKey ? editorKeyText('Esc then 0') : 'levelEditor.open()';
+
 // the list of keys ? shows
 const editorHelpLines =
 [
@@ -2127,6 +2496,7 @@ const editorHelpLines =
     'Ctrl+C / X / V: copy, cut, paste · Ctrl+Z / Y: undo, redo',
     'R, Shift+R: turn · M: mirror · E: erase · G: grid · ?: keys',
     'Objects layer: left places or selects, drag moves, right picks or box-selects, Delete removes, Ctrl+C / X / V',
+    'Objects layer: Shift+right adds to the selection, Ctrl+right takes away, a click or a box',
 ];
 
 // the hint line, for what is held and whether there is a selection
@@ -2135,6 +2505,10 @@ function editorHint()
     if (editorRecord()?.pending) return EDITOR_PENDING_HINT;
     if (keyIsDown('Space')) return 'Drag to pan';
     if (editorGameTool()) return editorGameTool().hint || levelEditor.tool;
+    if (editorObjectLayer && (keyIsDown('ShiftLeft') || keyIsDown('ShiftRight')))
+        return 'Shift+right: add to the selection, a click or a box';
+    if (editorObjectLayer && (keyIsDown('ControlLeft') || keyIsDown('ControlRight')))
+        return 'Ctrl+right: take away from the selection, a click or a box';
     if (editorObjectLayer)
         return editorObjectSelection.size ? 'Selection: drag moves · Delete removes · Ctrl+C copy · Ctrl+X cut · click to clear' :
             'Left place / select · drag moves · Right pick / drag select · Delete removes';
@@ -2147,8 +2521,20 @@ function editorHint()
 // edits waiting in the panel's box for Apply or Drop: an edit of their level is refused till then, and a press on
 // the level says why, the box flashing and a line at the mouse for a moment; both editors use these
 const EDITOR_PENDING_HINT = 'The level file changed: apply your edits or drop them';
-let editorPendingNudgeTime;
+let editorPendingNudgeTime, editorBusyNudgeTime;
 function editorPendingNudge() { editorPendingNudgeTime = timeReal; }
+// an edit refused while an async onRestart makes a resized map's layers says so at the mouse
+function editorBusyNudge() { editorBusyNudgeTime = timeReal; }
+
+// an action on a selection with All Layers that would move or take objects, while an async onRestart makes the
+// objects again, is refused whole, said at the mouse, where its tiles would go in and its objects not
+function editorAreaObjectsWait(layer, area)
+{
+    if (!editorRestartRunning || !editorAllLayers || !layer || !area || !editorAreaObjects(layer, area).length)
+        return false;
+    editorBusyNudge();
+    return true;
+}
 const editorPendingNudgeAge = ()=> editorPendingNudgeTime === undefined ? Infinity : timeReal - editorPendingNudgeTime;
 
 // the panel's box, flashing brighter after a refused press
@@ -2200,11 +2586,15 @@ function editorPanelInit()
         'box-sizing:border-box;padding:8px;background:#111d;color:#eee;font:12px monospace;' +
         'border-radius:4px;z-index:9999;user-select:none');
 
-    // a click or touch on the panel is not the game's, a mouse up still goes on so a drag can let go
-    for (const type of ['mousedown','wheel','touchstart','touchmove','touchend','touchcancel'])
+    // a click or touch on the panel is not the game's, a mouse up and a touch end still go on so a drag can let go
+    for (const type of ['mousedown','wheel','touchstart','touchmove'])
         editorPanel.addEventListener(type, (e)=> e.stopPropagation());
-    editorPanel.addEventListener('mouseenter', ()=> editorMouseOnPanel = true);
-    editorPanel.addEventListener('mouseleave', ()=> editorMouseOnPanel = false);
+    // pointer events, as a finger lifted leaves the panel; a tap's mouse events entered it and never left
+    // each pointer over it by its id, so a finger lifting off it leaves a mouse still over it on it
+    editorPanel.addEventListener('pointerenter', (e)=>
+        (editorPanelPointers.add(e.pointerId), editorMouseOnPanel = true));
+    editorPanel.addEventListener('pointerleave', (e)=>
+        (editorPanelPointers.delete(e.pointerId), editorMouseOnPanel = editorPanelPointers.size > 0));
 
     const row = ()=> editorElement('div', editorPanel, 'display:flex;gap:4px;margin:4px 0');
     const button = (parent, text, onclick, title='')=>
@@ -2217,9 +2607,12 @@ function editorPanelInit()
 
     editorElement('div', editorPanel, 'font-weight:bold', 'Level Editor');
     const top = row();
-    button(top, 'Play', ()=> editorPlay(editorCameraPos), 'Esc, and Esc again comes back to the editor');
-    const restart = button(top, 'Restart', editorRestart, 'Rebuild the level and play it');
-    button(top, 'Exit', ()=> levelEditor.close(), '0, then Esc opens the debug overlay again');
+    // with no debug key nothing comes back from playing, so there is no Play, shown or not as the panel updates
+    const play = button(top, 'Play', ()=> editorPlay(editorCameraPos),
+        editorKeyText('Esc, and Esc again comes back to the editor'));
+    const restart = button(top, 'Restart', editorRestart, 'Rebuild the level and play it, or with no debug key ' +
+        'rebuild it and stay');
+    button(top, 'Exit', ()=> levelEditor.close(), editorKeyText('0, then Esc opens the debug overlay again') || '0');
     const undo = row();
     button(undo, 'Undo', ()=> editorUndo(), 'Ctrl+Z');
     button(undo, 'Redo', ()=> editorUndo(true), 'Ctrl+Y');
@@ -2259,11 +2652,13 @@ function editorPanelInit()
     const properties = editorElement('div', editorPanel, 'margin:4px 0;padding:4px;background:#222;border-radius:3px');
 
     const file = row();
-    // Save says so for a moment when it saved, Save As shows where a page can write files
+    // Save says so for a moment when it saved, Save As shows where a page can write files,
+    // and a save that failed, as a game's onSave that throws, says why in the console
     const saved = (b, label)=> (result)=> result && (b.textContent = 'Saved', setTimeout(()=> b.textContent = label, 1e3));
-    const save = button(file, 'Save', ()=> editorSave(editorRecord()).then(saved(save, 'Save')),
+    const failed = (error)=> console.error('Save failed:', error);
+    const save = button(file, 'Save', ()=> editorSave(editorRecord()).then(saved(save, 'Save'), failed),
         'Save, to the file picked the first time, or a download');
-    const saveAs = button(file, 'Save As', ()=> editorSave(editorRecord(), true).then(saved(saveAs, 'Save As')),
+    const saveAs = button(file, 'Save As', ()=> editorSave(editorRecord(), true).then(saved(saveAs, 'Save As'), failed),
         'Save As, to a file picked again');
     /** @type {any} */ (globalThis).showSaveFilePicker || (saveAs.style.display = 'none');
 
@@ -2273,7 +2668,7 @@ function editorPanelInit()
     advancedToggle.onclick = ()=> { editorAdvanced = !editorAdvanced; advancedToggle.blur(); };
     const advanced = editorElement('div', editorPanel, 'margin:4px 0;padding:4px;background:#222;border-radius:3px');
     const playFromLabel = editorElement('label', advanced, 'display:flex;gap:6px;align-items:center;margin:2px 0');
-    playFromLabel.title = 'Escape starts play with the player at the mouse, Play at the view center';
+    playFromLabel.title = editorKeyText('Escape starts play with the player at the mouse, Play at the view center');
     const playFrom = editorElement('input', playFromLabel);
     playFrom.type = 'checkbox';
     playFrom.onchange = ()=> { editorPlayFromMouse = playFrom.checked; playFrom.blur(); };
@@ -2295,9 +2690,10 @@ function editorPanelInit()
     const resize = editorElement('button', sizeRow, 'flex:1;padding:3px;cursor:pointer', 'Resize');
     const resizeLevel = ()=>
     {
-        // up to 1000 a side from here, editorResize takes any size from code
-        const size = (input)=> clamp(parseInt(input.value) || 1, 1, 1e3);
-        editorResize(editorRecord(), size(sizeX), size(sizeY));
+        // up to 1000 a side from here, editorResize takes any size from code; a field left empty or not a number
+        // resizes nothing, it does not shrink that side to 1
+        const size = (input)=> clamp(parseInt(input.value), 1, 1e3), x = size(sizeX), y = size(sizeY);
+        isNaN(x) || isNaN(y) || editorResize(editorRecord(), x, y);
         resize.blur(); sizeX.blur(); sizeY.blur(); // the fields show the size again
     };
     resize.onclick = resizeLevel;
@@ -2311,11 +2707,11 @@ function editorPanelInit()
     const hint = editorElement('div', editorPanel, 'color:#8ab;margin-top:4px');
     const help = editorElement('div', editorPanel, 'color:#aaa;margin-top:4px;border-top:1px solid #444;padding-top:4px');
     for (const line of editorHelpLines)
-        editorElement('div', help, 'margin:2px 0', line);
+        editorElement('div', help, 'margin:2px 0', editorKeyText(line));
     const gameHelp = editorElement('div', help);
     button(help, 'Close', ()=> editorHelp = false, '?');
 
-    editorPanelParts = {game, gameHelp, pendingUnfit, reset, advancedToggle, advanced, playFromLabel, playFrom, sizeRow, sizeX, sizeY, resize, restart, pending, layerRow, allLayers, turns, palette, brush, properties, status, storage, hint, help, layers: undefined};
+    editorPanelParts = {play, game, gameHelp, pendingUnfit, reset, advancedToggle, advanced, playFromLabel, playFrom, sizeRow, sizeX, sizeY, resize, restart, pending, layerRow, allLayers, turns, palette, brush, properties, status, storage, hint, help, layers: undefined};
 }
 
 // the palette's cell size in pixels and how many to a row
@@ -2324,6 +2720,7 @@ const editorPaletteCell = 30, editorPaletteColumns = 8;
 // the tiles a layer's palette shows, each its index and the tile info it draws with: the game's
 // levelEditor.paletteTiles, or every tile up to the image's edge without the blank ones at the end, a tile of one
 // flat color; found once for each layer and list
+const editorPaletteNone = Object.freeze([]);
 function editorPaletteTiles(layer)
 {
     const live = layer?.live, image = live?.tileInfo?.textureInfo?.image, list = levelEditor.paletteTiles;
@@ -2343,7 +2740,7 @@ function editorPaletteTiles(layer)
             layer.palette = {set, tiles: set.map((tileInfo, tile)=> ({tile, tileInfo}))};
         return layer.palette.tiles;
     }
-    if (!image) return [];
+    if (!image) return editorPaletteNone; // the same empty list each time, so the panel does not redraw it
     if (layer.palette?.image === image) return layer.palette.tiles;
 
     // a sheet read by its columns, a tileset with a margin or a spacing, is read with frame(), which asserts the
@@ -2354,7 +2751,8 @@ function editorPaletteTiles(layer)
         if (columns && base.pos.y + (i / columns | 0) * (base.size.y + base.padding*2) + base.size.y > image.height)
             break;
         const t = editorTileInfo(live, i);
-        if (t.pos.x + t.size.x > image.width || t.pos.y + t.size.y > image.height) break;
+        // a grid tile below the image is no tile at all, the end of the sheet
+        if (!t || t.pos.x + t.size.x > image.width || t.pos.y + t.size.y > image.height) break;
         tiles.push({tile: i, tileInfo: t});
     }
     try
@@ -2377,6 +2775,10 @@ function editorPaletteTiles(layer)
 }
 
 // draw the palette of object types, each its icon or the start of its name, the brush's type outlined
+// an image a palette can draw: one that failed to load, or has not, throws in drawImage, which stops a debug build
+const editorImageReady = (image)=> !!image && (image.naturalWidth ?? image.width) > 0;
+const editorIconReady = (tileInfo)=> !!tileInfo?.size.x && editorImageReady(tileInfo.textureInfo?.image);
+
 function editorPaletteDrawObjects(canvas)
 {
     const cell = editorPaletteCell, columns = editorPaletteColumns, types = [...objectLayersTypes];
@@ -2391,7 +2793,7 @@ function editorPaletteDrawObjects(canvas)
     types.forEach(([name, {tileInfo}], i)=>
     {
         const x = i % columns * cell, y = (i / columns | 0) * cell, image = tileInfo?.textureInfo?.image;
-        if (image)
+        if (editorIconReady(tileInfo))
             context.drawImage(image, tileInfo.pos.x, tileInfo.pos.y, tileInfo.size.x, tileInfo.size.y,
                 x + 2, y + 2, cell - 4, cell - 4);
         else
@@ -2432,7 +2834,7 @@ function editorPaletteDraw(canvas, layer)
         const {pos, size, textureInfo} = tileInfo;
         // each from its own sheet, a tile set's may be on several
         const slot = i + 1, x = slot % columns * cell, y = (slot / columns | 0) * cell, image = textureInfo?.image;
-        image && context.drawImage(image, pos.x, pos.y, size.x, size.y, x + 2, y + 2, cell - 4, cell - 4);
+        editorImageReady(image) && context.drawImage(image, pos.x, pos.y, size.x, size.y, x + 2, y + 2, cell - 4, cell - 4);
     });
 
     // the brush's slot outlined, when it is one tile the palette shows or Erase
@@ -2448,7 +2850,7 @@ function editorPaletteDraw(canvas, layer)
 let editorTag;
 function editorTagUpdate()
 {
-    const show = editorSession && !editorIsOpen;
+    const show = editorSession && !editorIsOpen && !!debugKey; // with no debug key, no key comes back
     if (!show && !editorTag) return;
     editorTag ||= editorElement('div', document.body, 'position:fixed;bottom:8px;left:8px;padding:4px 8px;' +
         'background:#111d;color:#eee;font:12px monospace;border-radius:4px;z-index:9999;pointer-events:none');
@@ -2493,6 +2895,7 @@ function editorPanelUpdate()
     p.help.style.display = editorHelp ? '' : 'none';
     p.storage.style.display = editorSaveFailed ? '' : 'none';
     p.restart.style.display = editorHas('onRestart') ? '' : 'none';
+    p.play.style.display = debugKey ? '' : 'none';
     p.advancedToggle.textContent = editorAdvanced ? 'Advanced ▾' : 'Advanced ▸';
     p.advanced.style.display = editorAdvanced ? '' : 'none';
     p.playFromLabel.style.display = editorHas('onPlayFrom') ? 'flex' : 'none';
@@ -2515,19 +2918,28 @@ function editorPanelUpdate()
     p.pendingUnfit.style.display = record?.pendingUnfit ? '' : 'none';
     p.reset.style.display = record?.synthetic ? 'none' : ''; // a layer made in code has no file
 
-    // the palette, drawn again when the layer or the brush changed, a change makes a new brush
+    // the palette, drawn again when the layer or the brush changed, a change makes a new brush, or its tiles did,
+    // a tile set still loading as the editor opens, so what is shown is what a click picks
     const live = editorLayer?.live;
     const paletteLayer = editorObjectLayer ?? editorLayer, paletteBrush = editorObjectLayer ? editorObjectBrush : editorBrush;
-    if (p.paletteLayer !== paletteLayer || p.paletteBrush !== paletteBrush)
+    const paletteTiles = editorObjectLayer ? undefined : editorPaletteTiles(editorLayer);
+    // for objects, the types the game added and the icons loaded, a type added while open or an icon packed late
+    const paletteLoaded = editorObjectLayer ?
+        [...objectLayersTypes].map(([name, t])=> name + ':' + (editorIconReady(t.tileInfo) && t.tileInfo.pos + '' +
+            t.tileInfo.size)).join() : // the icons themselves, a loadSprite one packing after on a ready sheet too
+        paletteTiles?.reduce((n, t)=> n + (t.tileInfo?.textureInfo?.image ? 1 : 0), 0);
+    if (p.paletteLayer !== paletteLayer || p.paletteBrush !== paletteBrush || p.paletteTiles !== paletteTiles ||
+        p.paletteCount !== paletteTiles?.length || p.paletteLoaded !== paletteLoaded)
     {
         p.paletteLayer = paletteLayer;
         p.paletteBrush = paletteBrush;
+        p.paletteTiles = paletteTiles, p.paletteCount = paletteTiles?.length, p.paletteLoaded = paletteLoaded;
         editorObjectLayer ? editorPaletteDrawObjects(p.palette) : editorPaletteDraw(p.palette, editorLayer);
     }
     editorPropertiesUpdate(p.properties);
 
-    const t = editorHover && editorGidToTile(editorLayer.source.data[editorHover.x +
-        (live.size.y - 1 - editorHover.y) * live.size.x]);
+    const t = editorHover && editorGidToTile(editorGidAt(editorLayer, editorHover)); // the map's, or the live
+    // layer's own while a restart makes a resized map's layers
     p.status.textContent = editorHover ? `cell ${editorHover.x}, ${editorHover.y}` +
         (t ? `  tile ${t.tile}` : '') : '';
 }
@@ -2550,8 +2962,8 @@ const editorKeys =
 };
 const editorCtrlKeys =
 {
-    z: (shift)=> editorUndo(shift),
-    y: ()=> editorUndo(true),
+    z: (shift)=> void editorUndo(shift),
+    y: ()=> void editorUndo(true),
     c: ()=> editorObjectLayer ? editorCopyObjects() : editorCopy(),
     x: ()=> editorObjectLayer ? editorCutObjects() : editorCut(),
     v: ()=> editorObjectLayer ? editorPasteObjects() : editorPaste(),
@@ -2580,22 +2992,40 @@ function editorOnKeyDown(e)
         editorSelectionDrag = undefined;
     }
     let key = e.key === ' ' ? 'Space' : e.key.length === 1 ? e.key.toLowerCase() : e.key;
+    // a digit goes by its key too, so a game's '1' works with Shift held and on AZERTY, where the row types symbols;
+    // a letter key only for a letter, a Dvorak '.' on the E key is punctuation and not the Erase brush
     if (key.length === 1 && !/[a-z?]/.test(key) && !levelEditor.keys[key])
-        key = e.code?.match(/^Key([A-Z])$/)?.[1].toLowerCase() ?? key;
+    {
+        const match = e.code?.match(/^(?:Key([A-Z])|Digit([0-9]))$/);
+        if (match && (match[2] || /\p{L}/u.test(key)))
+            key = (match[1] ?? match[2]).toLowerCase();
+    }
     // a key of the game's own first, it takes the place of one of the editor's
-    const ctrl = e.ctrlKey || e.metaKey, own = levelEditor.keys[(ctrl ? 'ctrl+' : '') + key];
+    // by its code too, so a game's 'ShiftLeft' or 'Numpad1' works here as in the 3D editor, which reads codes
+    const ctrl = e.ctrlKey || e.metaKey, prefix = ctrl ? 'ctrl+' : '';
+    const own = levelEditor.keys[prefix + key] ?? (e.code && levelEditor.keys[prefix + e.code]);
     const action = own ? (shift)=> own.action.call(levelEditor, shift) : (ctrl ? editorCtrlKeys : editorKeys)[key];
-    if (action && action(e.shiftKey) !== false)
+    if (action && editorObjectDrag)
+        e.preventDefault(); // the keys wait for a drag of objects to let go, an undo would be moved again
+    else if (action && action(e.shiftKey) !== false)
+    {
         e.preventDefault();
+        // a key of the game's that closed the editor is not handed on to the engine's input, whose listener comes
+        // after this one, made at engineInit, so the game does not take the key that closed it, as the 3D editor's
+        // close clears it
+        editorIsOpen || e.stopImmediatePropagation?.();
+    }
 }
 
-// the wheel zooms toward the mouse by how far it moved; a trackpad pinch is a wheel with ctrlKey, which the engine
-// leaves alone
+// the wheel zooms toward the mouse by how far it moved; a trackpad pinch is a wheel with ctrlKey, the game's pinch
+// while touchPinchWheel is on and the browser's zoom while it is off, as the engine takes it; a trackpad sends a few
+// pixels an event, a mouse wheel held with Ctrl a whole notch, kept to 50 so it is not a jump
 function editorOnWheel(e)
 {
-    if (!editorIsOpen || editorIsTextField(e.target)) return;
+    // without focus, an iframe before its first click, the page around it scrolls and the editor does not zoom
+    if (!editorIsOpen || editorIsTextField(e.target) || e.ctrlKey && !touchPinchWheel || !document.hasFocus()) return;
     const pixels = e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 400 : 1);
-    editorZoom(Math.exp(-pixels * (e.ctrlKey ? .01 : .002)));
+    editorZoom(Math.exp(e.ctrlKey ? -clamp(pixels, -50, 50) * .01 : -pixels * .002));
 }
 
 // zoom by a factor, keeping the point under the mouse where it is
@@ -2628,10 +3058,10 @@ function editorSetSelectedProperty(name, value)
         (isColor(defaultValue) ? !isColor(value) : isVector2(defaultValue) ? !isVector2(value) :
         typeof value !== typeof defaultValue)) return false;
     editorStrokeEnd();
-    editorChangeObjects(editorObjectLayer, (list)=>
+    const changed = editorChangeObjects(editorObjectLayer, (list)=>
         editorObjectSetProperty(list.find((o)=> o.id === object.id), name, value, type.defaults[name]));
     editorStrokeEnd();
-    return true;
+    return changed; // false when it was refused, waiting edits or a restart, or changed nothing
 }
 
 // if the game has nothing where the level puts an object: gone in play, moved in play, or not a game object, like a
@@ -2655,7 +3085,7 @@ function editorDrawBox(center, size, color, width)
 function editorDrawObjectIcon(name, pos, size, alpha)
 {
     const tileInfo = objectLayersTypes.get(name)?.tileInfo;
-    if (tileInfo)
+    if (editorIconReady(tileInfo)) // one that failed, or a loadSprite still packing, shows its name
         drawTile(pos, size, tileInfo, hsl(0, 0, 1, alpha), 0, undefined, undefined, glEnable, false);
     else
     {
@@ -2702,13 +3132,14 @@ function editorPropertiesUpdate(box)
     if (!type) return;
 
     editorElement('div', box, 'color:#aaa;margin-bottom:2px', `${object.type || object.class} ${object.id}`);
-    const values = objectLayersProperties(type, object);
+    const values = objectLayersProperties(type, object, editorObjectLayer.record.map);
     for (const [name, defaultValue] of Object.entries(type.defaults))
     {
         const row = editorElement('label', box, 'display:flex;gap:6px;align-items:center;margin:2px 0');
         editorElement('span', row, 'flex:1', name);
         const value = values[name], input = editorElement('input', row, 'width:110px;background:#222;color:#eee');
-        const set = (v)=> { editorSetSelectedProperty(name, v); input.blur(); };
+        // an edit refused, or one that changed nothing, makes the box again with the value the object has
+        const set = (v)=> { editorSetSelectedProperty(name, v) || (box.dataset.key = ''); input.blur(); };
         if (typeof defaultValue === 'boolean')
         {
             input.type = 'checkbox';
@@ -2724,9 +3155,14 @@ function editorPropertiesUpdate(box)
         else if (typeof defaultValue === 'number')
         {
             input.type = 'number';
-            input.step = Number.isInteger(defaultValue) ? '1' : 'any';
+            input.step = 'any'; // any number, the arrows still step by 1
             input.value = String(value);
-            input.onchange = ()=> { const v = parseFloat(input.value); isFinite(v) && set(v); }; // 1e999 is not one
+            // an emptied field, or one that is not a number, 1e999 included, shows the object's value again
+            input.onchange = ()=>
+            {
+                const v = parseFloat(input.value);
+                isFinite(v) ? set(v) : (input.value = String(value), input.blur());
+            };
         }
         else if (typeof defaultValue === 'string')
         {
@@ -2758,9 +3194,9 @@ function editorPropertiesUpdate(box)
         }
         else
         {
-            // a type it has no input for, an array say, shown as it is
+            // a type it has no input for, an array or a class say, shown as it is, its members, not [object Object]
             input.readOnly = true;
-            input.value = String(value);
+            input.value = value && typeof value === 'object' ? JSON.stringify(value) : String(value);
         }
     }
 }
@@ -2778,12 +3214,14 @@ function editorUpdate()
         return;
     }
 
-    // Escape while a tool of the game's own is held takes its press back, and stays in the editor
+    // Escape while a tool of the game's own is held takes its press back, and stays in the editor; the rest of the
+    // press is spent, not the editor's brush's if the tool is put down while it is held
     if (editorToolHeld && debugKey && keyWasPressed(debugKey))
     {
         inputClearKey(debugKey);
         editorStrokeCancel();
         editorToolHeld = false;
+        mouseIsDown(0) && (editorLeftSpent = true);
         return;
     }
 
@@ -2795,7 +3233,8 @@ function editorUpdate()
         if (editorIsOpen)
         {
             editorApplyCamera(); // the mouse is read through the editor's view
-            editorPlay(screenToWorld(mousePosScreen));
+            // where the mouse is, or over the panel where it was last on the level, not under the panel
+            editorPlay(screenToWorld(editorMouseOnPanel ? editorMouseScreen : mousePosScreen));
         }
         else
             editorSetOpen(true);
@@ -2804,9 +3243,15 @@ function editorUpdate()
     if (!editorIsOpen) return;
     editorApplyCamera();
 
+    // a digit pressed while a tool of the game's own is held is taken, as the letters wait, so the tool's press ends
+    // with its release, neither the layers nor the debug views change under it
+    for (let i = 0; editorToolHeld && i <= 9; ++i)
+        keyWasPressed('Digit' + i) && inputClearKey('Digit' + i);
+
     // 0 exits the editor, the overlay's 0 does it while the overlay is open; cleared so debugKeysAlways
-    // does not toggle it back in the same step
-    if (!debugOverlay && keyWasPressed('Digit0'))
+    // does not toggle it back in the same step; not with Ctrl or Cmd, the browser's zoom, or a game's ctrl+ key
+    const ctrlHeld = ['ControlLeft', 'ControlRight', 'MetaLeft', 'MetaRight'].some((key)=> keyIsDown(key));
+    if (!debugOverlay && !ctrlHeld && keyWasPressed('Digit0'))
     {
         inputClearKey('Digit0');
         levelEditor.close();
@@ -2815,9 +3260,10 @@ function editorUpdate()
 
     // 1 to 9 pick a layer from the back; taken, so debugKeysAlways does not also flip the debug views, the overlay
     // keeps them while it is open
-    for (let i = 1; !debugOverlay && i <= 9; ++i)
+    for (let i = 1; !debugOverlay && !ctrlHeld && i <= 9; ++i)
     {
-        if (!keyWasPressed('Digit' + i) || levelEditor.keys[i]) continue; // a digit of the game's own is its
+        // a digit of the game's own is its, by the digit or its code
+        if (!keyWasPressed('Digit' + i) || levelEditor.keys[i] || levelEditor.keys['Digit' + i]) continue;
         inputClearKey('Digit' + i);
         const layer = editorLayers()[i - 1];
         layer && layer !== (editorObjectLayer ?? editorLayer) && editorSelectLayer(layer); // a drag does not carry across
@@ -2827,11 +3273,36 @@ function editorUpdate()
     const space = keyIsDown('Space');
     if (mouseIsDown(1) || space && mouseIsDown(0))
         editorCameraPos = editorCameraPos.subtract(screenToWorldDelta(mouseDeltaScreen));
+    // a pinch on a touch screen zooms toward the middle of the fingers, while touchPinchWheel makes two fingers a
+    // pinch; a trackpad's, a wheel with Ctrl, editorOnWheel took
+    const pinch = touchPinchWheel ? touchPinch - inputWheelPinch : 0;
+    pinch && editorZoom(Math.exp(-pinch * .15));
+    // the second finger took the press over: what its first finger began is taken back, no stray tile or move, a
+    // selection it dragged goes back where it was, and the press is spent, so two fingers landing in one frame are
+    // no quick click
+    if (inputPinchReleased)
+    {
+        editorSelectionDrag ? editorSelectionDragCancel() : editorStrokeCancel();
+        editorToolHeld = false;
+        editorObjectDrag = editorObjectBox = undefined;
+        // objects the first finger placed are a finished undo entry, taken back with no redo
+        const placed = editorPlacedHeld;
+        if (placed && editorUndoList.length === placed.undo)
+        {
+            const redo = editorRedoList.length;
+            editorUndo();
+            editorRedoList.length > redo && editorRedoList.pop();
+        }
+        editorLeftSpent = false;
+        inputClearKey(0);
+    }
+    mouseIsDown(0) || (editorPlacedHeld = undefined);
     editorApplyCamera();
 
     editorMouseOnPanel || (editorMouseScreen = mousePosScreen.copy());
     mouseWasPressed(0) && !space && !editorMouseOnPanel && editorRecord()?.pending && editorPendingNudge();
     editorCall('onUpdate');
+    if (!editorIsOpen) return; // closed by the game's onUpdate
     if (editorToolUpdate(space)) return; // a tool of the game's own has the mouse
     if (editorObjectLayer)
         return editorUpdateObjects(space);
@@ -2884,14 +3355,16 @@ function editorUpdate()
     else if (left && !space && !editorLeftSpent && !editorRightPress)
     {
         const last = editorLastPlaced, shift = keyIsDown('ShiftLeft') || keyIsDown('ShiftRight');
-        if (mouseWasPressed(0) && shift && last?.layer === layer)
+        if (mouseWasPressed(0) && editorBrush.objects?.length && editorRestartRunning)
+            editorBusyNudge(), editorLeftSpent = true; // its tiles and its objects wait as one
+        else if (mouseWasPressed(0) && shift && last?.layer === layer)
         {
             editorPaintBetween(layer, last.pos, editorHover);
             editorLastCell = editorHover;
         }
         else
             editorPaintLine(layer, editorHover);
-        if (mouseWasPressed(0) && editorBrush.objects)
+        if (mouseWasPressed(0) && editorBrush.objects && !editorLeftSpent)
             editorPlaceStampObjects(layer, editorHover, editorBrush); // once a click, not along the drag
     }
     if (!mouseIsDown(0))
@@ -2904,7 +3377,7 @@ function editorUpdate()
 
 // a tool of the game's own: if its press is held, and what was picked in the editor when it was turned on, since
 // picking a layer, a tile or an object type puts the game's tool down
-let editorToolHeld = false, editorToolName, editorToolPicked = [];
+let editorToolHeld = false, editorToolName, editorToolPicked = [], editorToolLastCell;
 
 // what a tool's callbacks are given: where the mouse is in the level, the cell under it on the selected tile
 // layer, and the keys held
@@ -2913,8 +3386,8 @@ function editorToolAt()
     const layer = editorObjectLayer || editorLayer?.live.destroyed ? undefined : editorLayer;
     const pos = screenToWorld(editorMouseScreen);
     return {pos, cell: layer && !editorMouseOnPanel ? editorCellAt(layer.live, pos) || undefined : undefined,
-        ray: undefined, shift: keyIsDown('ShiftLeft') || keyIsDown('ShiftRight'),
-        ctrl: keyIsDown('ControlLeft') || keyIsDown('ControlRight')};
+        lastCell: editorToolLastCell?.copy(), ray: undefined, shift: keyIsDown('ShiftLeft') || keyIsDown('ShiftRight'),
+        ctrl: keyIsDown('ControlLeft') || keyIsDown('ControlRight') || keyIsDown('MetaLeft') || keyIsDown('MetaRight')};
 }
 
 // the game's tool, when one is on: the left button is its, a press, a drag and a release one undo, the right
@@ -2923,16 +3396,34 @@ function editorToolUpdate(space)
 {
     const picked = [editorLayer, editorObjectLayer, editorBrush, editorObjectBrush];
     if (levelEditor.tool !== editorToolName)
+    {
+        // switched by the game while a press is held, or in the frame it is let go: the held tool is released, it or
+        // the editor's own drag ends as it is, one undo, and the press is spent, so the new tool waits for one of its own
+        const held = editorToolHeld, oldTool = levelEditor.tools[editorToolName];
+        if (held || editorStroke || mouseIsDown(0) && (editorObjectDrag || editorSelectionDrag))
+        {
+            editorToolHeld = false;
+            mouseIsDown(0) && (editorLeftSpent = true);
+            editorObjectDrag = editorSelectionDrag = editorObjectBox = undefined;
+            editorToolName = levelEditor.tool, editorToolPicked = picked;
+            try { held && oldTool?.onRelease?.(editorToolAt()); }
+            finally { editorStrokeEnd(); }
+        }
         editorToolName = levelEditor.tool, editorToolPicked = picked; // turned on, or off, by its key or button
+    }
     else if (picked.some((value, i)=> value !== editorToolPicked[i]))
         levelEditor.tool = editorToolName = undefined; // something of the editor's was picked
     const tool = editorGameTool();
     if (!tool)
     {
+        // put down while its press is held, its onDraw threw or the game cleared the tool: its stroke ends as it
+        // is, one undo, and the rest of the press is spent, not handed to the editor's brush
+        editorToolHeld && (editorStrokeEnd(), editorLeftSpent = true);
         editorToolHeld = false;
         return false;
     }
-    const at = editorToolAt();
+    editorToolHeld || (editorToolLastCell = undefined); // a press starts with none, not the last drag's
+    let at = editorToolAt();
     editorHover = at.cell;
     editorRightPress = undefined; // a right press from before the tool was on is not the editor's to finish
     if (editorToolHeld && mouseWasPressed(2))
@@ -2940,19 +3431,48 @@ function editorToolUpdate(space)
         inputClearKey(2);
         editorStrokeCancel();
         editorToolHeld = false;
+        mouseIsDown(0) && (editorLeftSpent = true); // the rest of the press is no brush stroke either
     }
     else if (mouseWasPressed(0) && !space && !editorMouseOnPanel)
-        editorToolHeld = tool.onPress?.(at) !== false;
+    {
+        // a held press let go and pressed again within one frame is released first, its own undo; the new press is
+        // spent if that release threw, put the tool down or closed the editor, and is given no last cell
+        if (editorToolHeld)
+        {
+            editorToolHeld = false;
+            editorLeftSpent = true;
+            try { tool.onRelease?.(at); }
+            finally { editorStrokeEnd(); }
+            if (levelEditor.tool !== editorToolName || !editorIsOpen)
+                return true;
+            editorToolLastCell = undefined;
+            at = editorToolAt();
+        }
+        // a press that is not held, as one returning false, throwing or closing the editor, ends the stroke it made,
+        // so the next press's edit is not one undo with it, and the rest of it is spent, not handed to the editor's
+        // brush if the tool is put down while it is held
+        try { editorToolHeld = tool.onPress?.(at) !== false && editorIsOpen; }
+        finally { editorToolHeld || (editorStrokeEnd(), editorLeftSpent = true); }
+    }
     else if (editorToolHeld && mouseIsDown(0))
         tool.onDrag?.(at);
+    // the cell under the mouse at the last callback, given to the next as lastCell, so a quick drag can fill between
+    // a frame off the map clears it, so a drag that comes back in elsewhere does not join the two
+    editorToolLastCell = editorToolHeld ? at.cell : undefined;
     if (editorToolHeld && !mouseIsDown(0))
     {
-        tool.onRelease?.(at);
-        editorStrokeEnd();
+        // let go first and the stroke ended whatever the release does, so one that throws is not released again
+        // every frame with the stroke left open
         editorToolHeld = false;
+        try { tool.onRelease?.(at); }
+        finally { editorStrokeEnd(); }
     }
     return true;
 }
+
+// the copy of an object list edit2D.changeObjects is editing, while it runs, for setProperty's assert
+/** @type {Array<TiledObject>|undefined} */
+let editorEdit2DChanging;
 
 // the 2D editor's edit functions, what levelEditor.edit2D gives a game's own keys, buttons and tools
 const editorEdit2D =
@@ -2965,17 +3485,57 @@ const editorEdit2D =
     paint(cell, tile, direction=0, mirror=false)
     {
         const layer = editorObjectLayer ? undefined : editorLayer, size = layer?.live.size;
-        if (!layer || layer.live.destroyed || layer.record.pending || !isVector2(cell)) return false;
+        if (!layer || layer.live.destroyed || layer.record.pending || editorLayerResizing(layer) || !isVector2(cell))
+            return false;
         const x = floor(cell.x), y = floor(cell.y);
         if (x < 0 || y < 0 || x >= size.x || y >= size.y) return false;
         editorPaint(layer, vec2(x, y), tile < 0 ? 0 : editorTileToGid(tile, direction & 3, mirror));
         return true;
     },
-    changeObjects(change) { return editorChangeObjects(editorObjectLayer, change); },
+    changeObjects(change)
+    {
+        // inside another the outer one would write its copy over this one's edit
+        if (editorEdit2DChanging)
+            return ASSERT(false, 'changeObjects inside changeObjects changes nothing'), false;
+        return editorChangeObjects(editorObjectLayer, (list)=>
+        {
+            editorEdit2DChanging = list;
+            try { change(list); }
+            finally { editorEdit2DChanging = undefined; }
+        });
+    },
+    setProperty(object, name, value)
+    {
+        const type = objectLayersTypes.get(object.type || object.class);
+        const defaultValue = type && objectPropertyDefault(type.defaults, name);
+        // a value the map can keep, of its default's kind, as the properties box takes, or the load would drop it
+        // a Vector2 over no default would be its text, x,y, which the load does not read back; a number must be
+        // finite, as JSON keeps NaN and Infinity as null, as the properties box takes
+        const fits = (typeof value != 'number' || isFinite(value)) && (isColor(defaultValue) ? isColor(value) :
+            isVector2(defaultValue) ? isVector2(value) :
+            defaultValue == null ? isColor(value) || /^(number|boolean|string)$/.test(typeof value) :
+            typeof defaultValue != 'object' && typeof value === typeof defaultValue);
+        // outside changeObjects, or on an object not of its list, it would write into a copy, lost without a word
+        ASSERT(!!editorEdit2DChanging?.includes(object),
+            'setProperty works on an object of the list changeObjects gives, inside changeObjects');
+        ASSERT(fits, `setProperty: ${name} can not be ${typeof value == 'number' ? value :
+            objectPropertyKindName(value)}, its default is ` + objectPropertyKindName(defaultValue));
+        fits && editorObjectSetProperty(object, name, value, defaultValue);
+    },
     strokeEnd() { editorStrokeEnd(); },
-    strokeCancel() { editorStrokeCancel(); },
+    strokeCancel()
+    {
+        // inside changeObjects the outer one would write its copy over what it took back
+        ASSERT(!editorEdit2DChanging, 'strokeCancel can not be called inside changeObjects');
+        editorEdit2DChanging || editorStrokeCancel();
+    },
     bulk(edit) { editorBulkEdit(edit); },
-    undo(redo=false) { return editorUndo(redo); },
+    undo(redo=false)
+    {
+        // inside changeObjects the outer one would write its copy over the undo, and its stroke clear the redo
+        ASSERT(!editorEdit2DChanging, 'undo can not be called inside changeObjects');
+        return !editorEdit2DChanging && editorUndo(redo);
+    },
     toJSON() { const record = editorRecord(); return record ? editorMapJSON(record) : ''; },
 };
 
@@ -2983,8 +3543,12 @@ const editorEdit2D =
 function editorRestart()
 {
     if (!editorHas('onRestart')) return;
+    if (editorRestartRunning) return editorBusyNudge(); // the last restart still makes the level
+    const view = editorCameraPos.copy();
     editorSetOpen(false); // ends a held stroke, and hands back the game's pause and camera, Escape comes back
-    levelEditor.onRestart();
+    editorCallRestart();
+    // with no debug key nothing would come back, so it stays in the editor, and its view where it was
+    debugKey || (editorSetOpen(true), editorCameraPos = view);
 }
 
 // called by the engine before the camera goes to WebGL, so the level is drawn with the editor's view, a game may move
@@ -3003,6 +3567,8 @@ function editorRender()
     }
     if (!editorIsOpen || headlessMode) return;
     editorRecord()?.pending && editorPendingNote();
+    editorBusyNudgeTime !== undefined && timeReal - editorBusyNudgeTime < 2 && drawTextScreen(
+        'Wait for Restart, it goes on while playing', mousePosScreen.add(vec2(0, -30)), 18, hsl(.1, 1, .7), 4, BLACK);
     const layer = editorLayer?.live.destroyed ? undefined : editorLayer;
     if (!layer && !editorObjectLayer) return;
 
@@ -3017,9 +3583,10 @@ function editorRender()
     const x0 = max(0, floor(low.x)), y0 = max(0, floor(low.y));
     const x1 = min(width, ceil(high.x)), y1 = min(height, ceil(high.y));
 
-    // ghosts, cells the map has that the layer does not show: markers a game made objects of, tiles broken in play
+    // ghosts, cells the map has that the layer does not show: markers a game made objects of, tiles broken in play;
+    // none while a restart makes a resized map's layers, the live layer is all there is to show then
     const ghost = hsl(0, 0, 1, .4);
-    for (let x = x0; live && !editorObjectLayer && x < x1; ++x)
+    for (let x = x0; live && !editorObjectLayer && !editorLayerResizing(layer) && x < x1; ++x)
     for (let y = y0; y < y1; ++y)
     {
         const t = editorGidToTile(source.data[x + (height - 1 - y) * width]);
@@ -3080,7 +3647,19 @@ function editorRenderGame()
 {
     if (!editorIsOpen) return;
     editorCall('onDraw');
-    editorGameTool()?.onDraw?.(editorToolAt());
+    editorToolDraw(()=> editorGameTool()?.onDraw?.(editorToolAt()));
+}
+
+// a game tool's onDraw, which runs every frame: one that throws is said once and the tool put down, so the game's
+// frame goes on, as a release that throws is let go
+function editorToolDraw(draw)
+{
+    try { draw(); }
+    catch (error)
+    {
+        console.error(`levelEditor: the tool ${levelEditor.tool}'s onDraw threw, the tool is put down`, error);
+        levelEditor.tool = undefined;
+    }
 }
 
 // the lines of the game's own keys in a panel's help, made again when they change
@@ -3092,7 +3671,34 @@ function editorGameHelp(element)
     element.replaceChildren(...lines.map((line)=> editorElement('div', undefined, 'margin:2px 0', line)));
 }
 
-debug && engineAddPlugin(editorUpdate, ()=> { editorRender(); editorRenderGame(); });
+// called by the engine after the plugins draw, so the editor is over the light system's darkening and the post process
+function editorRenderPost() { if (debug) { editorRender(); editorRenderGame(); } }
+
+// the game does not see the editor's wheel and pinch in its gameUpdatePost, as the 3D editor hides them; the
+// editor's own hooks and tools read them in its update
+debug && engineAddPlugin(()=>
+{
+    const open = editorIsOpen;
+    try { editorUpdate(); }
+    finally
+    {
+        open && (mouseWheel = touchPinch = inputWheelPinch = 0);
+        open && !editorIsOpen && editorClearPressed(); // closed in its update, by a game's tool, key or onUpdate
+    }
+});
+
+// what was pressed this frame is let go for the game until it is let go, when an editor closes in its own update, so
+// the game's gameUpdatePost does not take the click or key that closed it, as the editors' own close keys clear theirs
+function editorClearPressed()
+{
+    // every device, a gamepad's Start too, read up till it is let go
+    for (let device = 0; device < inputData.length; device++)
+    {
+        const keys = inputData[device];
+        for (const key in keys)
+            keys[key] & 2 && inputClearKey(key, device);
+    }
+}
 
 // the editor's own listeners for letter shortcuts and the wheel, the engine's input reads keys by position
 if (debug && globalThis.document?.addEventListener)

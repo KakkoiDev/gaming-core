@@ -24,14 +24,34 @@ function engineObjectOneWayPass(solid, solidPos, from, fromSize)
 
 // where a move from start to end goes into the cell at its corner, the first point of it inside the cell's box, and
 // whether it goes in through a side, x, or the top or bottom, the axis whose slab it enters last; one starting on a
-// face is on that face, as its entry there is 0 and the other's is before it
+// face is on that face, as its entry there is 0 and the other's is before it; corner when it enters both at once,
+// within rounding, since a 45 degree move through a corner gives times an ulp apart
 function engineObjectRayEntry(start, end, cell)
 {
     const dx = end.x - start.x, dy = end.y - start.y;
     const tx = dx ? min((cell.x - start.x) / dx, (cell.x + 1 - start.x) / dx) : -Infinity;
     const ty = dy ? min((cell.y - start.y) / dy, (cell.y + 1 - start.y) / dy) : -Infinity;
     const t = clamp(max(tx, ty));
-    return {pos: vec2(start.x + dx*t, start.y + dy*t), side: tx >= ty};
+    return {pos: vec2(start.x + dx*t, start.y + dy*t), side: tx >= ty, corner: abs(tx - ty) < 1e-9};
+}
+
+// whether a cell of the world grid is solid in a solid collision layer for a bullet that was at from, a one way tile
+// it may pass not, and a tile its collideWithTile does not take not, asked as a place only tried, so a marker like a
+// ladder's negative value is not solid; a bullet its own hit destroyed is not asked, as the sweep asks it nothing
+// more, and its tiles are solid by their value
+function engineObjectBulletSolid(object, x, y, from)
+{
+    for (const layer of tileCollisionLayers)
+    {
+        if (!layer.isSolid) continue;
+        const lx = x - layer.pos.x, ly = y - layer.pos.y;
+        if (lx < 0 || ly < 0 || lx >= layer.size.x || ly >= layer.size.y) continue;
+        const data = layer.collisionData[ly*layer.size.x + lx];
+        if (data && !tileCollisionOneWayPass(layer, lx, ly, from.x, from.y) &&
+            (object.destroyed ? data > 0 : object.collideWithTile(data, vec2(x, y), false)))
+            return true;
+    }
+    return false;
 }
 
 // a bullet's move from one point to another through the tiles: the first tile its collideWithTile takes, nearest
@@ -72,8 +92,15 @@ function engineObjectBulletSweep(object, from, to)
                 if (object.destroyed) return false; // nor the other layers' tiles in this cell
                 continue;
             }
-            const normal = entry.side ? vec2(-sign(move.x), 0) : vec2(0, -sign(move.y));
-            hit = {pos: entry.pos, normal, layer};
+            // a move into a cell exactly at its corner goes in through the face with nothing solid outside it, the
+            // side of a wall's tile under a floor is no face
+            const side = entry.corner ? !engineObjectBulletSolid(object, cell.x - sign(move.x), cell.y, from) :
+                entry.side;
+            const normal = side ? vec2(-sign(move.x), 0) : vec2(0, -sign(move.y));
+            // exactly on that face, not an ulp inside the tile, or the stop a hair off it is inside it too
+            const pos = entry.pos.copy();
+            side ? pos.x = cell.x + (move.x < 0 ? 1 : 0) : pos.y = cell.y + (move.y < 0 ? 1 : 0);
+            hit = {pos, normal, layer};
             return true;
         }
         return false;
@@ -106,7 +133,9 @@ function engineObjectBulletSweep(object, from, to)
         let t1 = stretches[i][1];
         while (++i < stretches.length && stretches[i][0] <= t1)
             t1 = max(t1, stretches[i][1]);
-        lineTest(at(t0), at(t1), testCell);
+        // a hair past the move's end, so a move that ends exactly on a tile's face is stopped in that frame, the cell
+        // entered at the end tested too; where it stops is clamped to the move
+        lineTest(at(t0), t1 >= 1 ? to.add(move.normalize(1e-6)) : at(t1), testCell);
     }
     return hit;
 }
@@ -115,27 +144,39 @@ function engineObjectBulletSweep(object, from, to)
 // it, or where it is when updatePhysics is called on its own
 function engineObjectStartPos(o) { return engineObjectsOneWayStart?.get(o) || o.pos; }
 
-// debug only: where each child was last placed from its parent, [x, y, angle], so a pos or angle the game set on it,
-// which its parent's transform puts back at once, can be said once; a WeakMap keeps the objects' own shape
-const engineObjectChildPlacedAt = new WeakMap;
-let engineObjectChildWarned = false;
+// a pos or angle the game set on a child since its parent last placed it is kept: made its localPos or localAngle,
+// so the child stays where it was put and moves with its parent from there; each is kept alone, so setting the
+// angle leaves localPos exactly as it was; setting one and its local value both is a mistake, the local one is lost
+function engineObjectChildKeep(o)
+{
+    const placed = o.placedTransform, parent = o.parent;
+    if (!placed || !parent) return;
+    const mirror = parent.getMirrorSign();
+    if (o.pos.x !== placed[0] || o.pos.y !== placed[1])
+    {
+        ASSERT(o.localPos.x === placed[3] && o.localPos.y === placed[4],
+            'a child\'s pos and localPos were both set before it was placed again, set one of them', o);
+        const local = parent.worldToLocal(o.pos);
+        o.localPos.set(local.x * mirror, local.y);
+    }
+    if (o.angle !== placed[2])
+    {
+        ASSERT(o.localAngle === placed[5],
+            'a child\'s angle and localAngle were both set before it was placed again, set one of them', o);
+        o.localAngle = mirror * (o.angle - parent.angle);
+    }
+    // kept now, so a later check before it is placed again does not take it from where the parent has moved to
+    engineObjectChildPlaced(o);
+}
+
+// keep where a child is placed, [x, y, angle], to tell what the game set since, and in a debug build the local
+// values it was placed from, [localPos.x, localPos.y, localAngle] after those, for the assert that both were set
 function engineObjectChildPlaced(o)
 {
-    const placed = engineObjectChildPlacedAt.get(o);
-    if (placed)
-        placed[0] = o.pos.x, placed[1] = o.pos.y, placed[2] = o.angle;
-    else
-        engineObjectChildPlacedAt.set(o, [o.pos.x, o.pos.y, o.angle]);
-}
-function engineObjectChildCheck(o)
-{
-    const placed = engineObjectChildPlacedAt.get(o);
-    if (!placed || engineObjectChildWarned) return;
-    const posSet = o.pos.x !== placed[0] || o.pos.y !== placed[1], angleSet = o.angle !== placed[2];
-    if (!posSet && !angleSet) return;
-    engineObjectChildWarned = true;
-    console.warn(`a child object's ${posSet ? 'pos' : 'angle'} was set, but its parent places it each frame: ` +
-        `set its ${posSet ? 'localPos' : 'localAngle'} instead, which is relative to the parent`, o);
+    const placed = o.placedTransform || (o.placedTransform = []);
+    placed[0] = o.pos.x, placed[1] = o.pos.y, placed[2] = o.angle;
+    if (debug)
+        placed[3] = o.localPos.x, placed[4] = o.localPos.y, placed[5] = o.localAngle;
 }
 
 /**
@@ -154,10 +195,11 @@ function engineObjectChildCheck(o)
  * The physics system used by objects is simple and fast with some caveats...
  * - Collision uses the axis aligned size, the object's rotation angle is only for rendering
  * - Objects are guaranteed to not intersect tile collision from physics
- * - If an object starts or is moved inside tile collision, it will not collide with that tile
+ * - If an object starts or is moved inside tile collision, it will not collide with tiles until it is out
  * - Collision for objects can be set to be solid to block other objects
  * - Objects may get pushed into overlapping other solid objects, if so they will push away
- * - A static solid (mass 0) moved by its velocity, like a door or an elevator, pushes objects out of its way
+ * - A static solid (mass 0) moved by its velocity, like a door or an elevator, moves before the other objects and
+ *   pushes them out of its way, so what rides it sits on it whatever the order they update in
  * - Solid objects are more performance intensive and should be used sparingly
  * @memberof Engine
  * @example
@@ -183,9 +225,10 @@ class EngineObject
         ASSERT(!tileInfo || tileInfo instanceof TileInfo, 'object tileInfo should be a TileInfo or undefined');
         ASSERT(typeof angle === 'number' && isFinite(angle), 'object angle should be a number');
         ASSERT(isColor(color), 'object color should be a valid rgba color');
-        ASSERT(typeof renderOrder === 'number', 'object renderOrder should be a number');
+        ASSERT(isNumber(renderOrder), 'object renderOrder should be a number, not NaN, which leaves the list unsorted');
 
-        /** @property {Vector2} - World space position of the object */
+        /** @property {Vector2} - World space position of the object, on a child too, where setting it moves the
+         *  child there and its localPos follows */
         this.pos = pos.copy();
         /** @property {Vector2} - World space width and height of the object */
         this.size = size.copy();
@@ -195,7 +238,8 @@ class EngineObject
         /** @property {TileInfo|undefined} - Tile info to render object (undefined is untextured)
          *  @type {TileInfo|undefined} */
         this.tileInfo = tileInfo;
-        /** @property {number} - Angle to rotate the object */
+        /** @property {number} - Angle to rotate the object, in world space on a child too, where setting it turns
+         *  the child and its localAngle follows */
         this.angle = angle;
         /** @property {Color} - Color to apply when rendered */
         this.color = color.copy();
@@ -215,6 +259,12 @@ class EngineObject
          *  renderEmissive, as 3D's emissive. Exact for solid pixels; a partly transparent one is self lit by its alpha
          *  too, so a half alpha pixel shows at a quarter and a fading emissive sprite fades a little faster */
         this.emissive = 0;
+        /** @property {TextureInfo|TileInfo|undefined} - With the light system's normalMaps on, a normal map the
+         *  lights shade it by: an image laid out like its tile sheet, read at the same place as whatever tile it
+         *  draws, so an animation's frames keep their normals, green up the image as 3D's normalMap has it; a
+         *  TileInfo is read as its whole texture, as 3D's is
+         *  @type {TextureInfo|TileInfo|undefined} */
+        this.normalMap = undefined;
         /** @property {boolean} - Should the rendered tile flip along the y axis. Affects rendering and the local→world transform of attached children (a mirrored parent flips its children's localPos.x and localAngle). Does not affect this object's own physics, collision, or localToWorld/worldToLocal. */
         this.mirror = false;
         /** @property {boolean} - Has object been destroyed? */
@@ -229,7 +279,8 @@ class EngineObject
         this.damping = objectDefaultDamping;
         /** @property {number} - Fraction of angular velocity kept each frame, 1 keeps all of it, 0 stops at once */
         this.angleDamping = objectDefaultAngleDamping;
-        /** @property {number} - How bouncy the object is when colliding (0-1) */
+        /** @property {number} - How bouncy the object is when colliding, 0 to 1; above 1 adds speed off tiles and
+         *  static solids, a bumper or a bounce pad, while between two moving bodies it is held to 1 */
         this.restitution = objectDefaultRestitution;
         /** @property {number} - Fraction of sliding speed kept each frame on the ground, 1 is no friction, 0 stops at
          *  once, the more slippery of the object and its ground is used */
@@ -278,8 +329,12 @@ class EngineObject
         /** @property {Vector2|undefined} - Position relative to the parent, only while attached to one
          *  @type {Vector2|undefined} */
         this.localPos = undefined;
-        /** @property {number} - Local angle if child  */
+        /** @property {number} - Angle relative to the parent, only while attached to one */
         this.localAngle = 0;
+        // where the parent last placed this child, with the local values it was placed from, so a pos or angle the
+        // game sets is kept, see engineObjectChildPlaced
+        /** @type {Array<number>|undefined} */
+        this.placedTransform = undefined;
 
         // collision flags
         /** @property {boolean} - Object collides with the level, its tile collision layers
@@ -301,14 +356,16 @@ class EngineObject
     }
 
     /** Update the object transform, called automatically by engine even when paused
+     *  - A child is placed from its parent, and a pos or angle set on it since is kept first, made its localPos or
+     *    localAngle; the engine does that each frame, call this after setting one to have them right away
      *  @param {boolean} [updateChildren] - Also update the children's transforms */
     updateTransforms(updateChildren=true)
     {
         const parent = this.parent;
         if (parent)
         {
-            // in a debug build, a pos or angle the game set on a child is said once, since it is placed over here
-            debug && engineObjectChildCheck(this);
+            // a pos or angle the game set is kept, made the local transform it is placed from
+            engineObjectChildKeep(this);
 
             // compose with parent transform inline to avoid intermediate vector allocs
             const mirror = parent.getMirrorSign();
@@ -322,7 +379,7 @@ class EngineObject
             else
                 this.pos.set(lx + pp.x, ly + pp.y);
             this.angle = mirror*this.localAngle + pa;
-            debug && engineObjectChildPlaced(this);
+            engineObjectChildPlaced(this);
         }
 
         // update children
@@ -346,6 +403,7 @@ class EngineObject
         // physics sanity checks
         ASSERT(this.angleDamping >= 0 && this.angleDamping <= 1, 'angleDamping must be 0 to 1, the fraction kept each frame');
         ASSERT(this.damping >= 0 && this.damping <= 1, 'damping must be 0 to 1, the fraction of velocity kept each frame');
+        ASSERT(this.friction >= 0 && this.friction <= 1, 'friction must be 0 to 1, the fraction of sliding speed kept each frame');
 
         // apply physics; only collision needs where the object was, so only then is it copied
         const solve = enablePhysicsSolver && this.mass;
@@ -421,6 +479,14 @@ class EngineObject
                     const collide2 = o.collideWithObject(this);
                     // a callback may have moved either one, the grid follows
                     engineCollideGrid?.built && engineCollideGridPlace(engineCollideGrid.built, o);
+                    // a callback that attached either one, an arrow sticking or a crate picked up, ends the pair: a
+                    // child rides along with its parent, and one that is a child now meets no more solids or tiles
+                    if (this.parent) return;
+                    if (o.parent)
+                    {
+                        engineObjectsCollidePairAdd(this, o);
+                        continue;
+                    }
                     if (!collide1 || !collide2)
                     {
                         engineObjectsCollidePairAdd(this, o);
@@ -474,6 +540,17 @@ class EngineObject
                     engineObjectsCollidePairAdd(this, o);
 
                     debugPhysics && debugOverlap(this.pos, this.size, o.pos, o.size, '#f00', undefined, false);
+                    continue;
+                }
+
+                // one already standing on something does not move down for one with mass above it, which would push it
+                // back into what it stands on, as the middle of a stack on a rising lift was; the pair is left for the
+                // one above, which sees this one fixed and is pushed up; only one that was above it, not beside it,
+                // or a player on a crate would walk through the stack in front of it
+                if (this.groundObject && o.mass && (o.pos.y - this.pos.y) * gravityY < 0 &&
+                    abs(oldPos.y - o.pos.y)*2 >= this.size.y + o.size.y)
+                {
+                    engineObjectsCollidePairAdd(this, o, true);
                     continue;
                 }
 
@@ -556,6 +633,7 @@ class EngineObject
             {
                 tileCollisionFromObject = fromObject, tileCollisionFromPos = fromPos;
                 tileCollisionHitObject = hitObject;
+                tileCollisionStuckTest = false;
             }
         }
     }
@@ -579,7 +657,13 @@ class EngineObject
             // stop at the surface, a hair off it, more than a one way tile's margin, so going on along a ceiling a
             // one way tile it rose through lets it on; bounce off it by the more bouncy of it and the layer
             const {normal, layer} = hit, restitution = max(this.restitution, layer.restitution);
-            const stop = hit.pos.add(normal.scale(2e-3));
+            // one that started on the face it hit stays on it when a hair off it is inside a tile behind, but not one
+            // that started in that cell, as in a one way tile's margin or on its edge, which would stay on the face
+            // for good
+            let stop = hit.pos.add(normal.scale(2e-3));
+            const sx = floor(stop.x), sy = floor(stop.y);
+            (floor(from.x) !== sx || floor(from.y) !== sy) && engineObjectBulletSolid(this, sx, sy, from) &&
+                (stop = hit.pos);
             const into = this.velocity.dot(normal);
             if (into < 0)
                 this.velocity = this.velocity.subtract(normal.scale(into * (1 + restitution)));
@@ -600,74 +684,87 @@ class EngineObject
     /** @private */
     updatePhysicsTiles(oldPos, gravityY, wasFalling)
     {
-        // the first test is where the move put it, so the tiles it asks about are hits; the tests after it only try
-        // places to find which side it hit and where it can go
+        // the first test is where the move put it, so the tiles it asks about are hits; the tests after it only
+        // try places to find which side it hit and where it can go
         tileCollisionHitObject = this;
         const hitLayer = tileCollisionTest(this.pos, this.size, this);
         tileCollisionHitObject = undefined;
-        if (hitLayer)
+        // one that started its move inside tiles, made, moved or grown there, is left alone till it is out; a one way
+        // tile does not count, or one in a platform's margin would meet no tiles
+        tileCollisionStuckTest = !!hitLayer;
+        const stuck = hitLayer && tileCollisionTest(oldPos, this.size, this);
+        tileCollisionStuckTest = false;
+        if (hitLayer && !stuck)
         {
-            // if already was stuck in collision, don't do anything
-            // this should not happen unless something starts in collision
-            if (!tileCollisionTest(oldPos, this.size, this))
+            // a place it snaps to is blocked when a one way tile blocks it judged from there or from where it was, so the
+            // snap never leaves it a hair inside one, less than the one way margin, nor takes it through one whose margin
+            // it rested in
+            const oneWay = tileCollisionLayers.some((layer)=> layer.oneWayTiles?.size); // only those judge by a place
+            const snapBlocked = (pos)=>
             {
-                // test which side we bounced off (or both if a corner)
-                const isBlockedX = tileCollisionTest(vec2(this.pos.x, oldPos.y), this.size, this);
-                const isBlockedY = tileCollisionTest(vec2(oldPos.x, this.pos.y), this.size, this);
-                const restitution = max(this.restitution, hitLayer.restitution);
-                if (isBlockedX)
+                if (!oneWay) return tileCollisionTest(pos, this.size, this);
+                const fromPos = tileCollisionFromPos;
+                tileCollisionFromPos = pos;
+                try { return tileCollisionTest(pos, this.size, this) || (tileCollisionFromPos = fromPos,
+                    tileCollisionTest(pos, this.size, this)); }
+                finally { tileCollisionFromPos = fromPos; }
+            };
+            // test which side we bounced off (or both if a corner)
+            const isBlockedX = tileCollisionTest(vec2(this.pos.x, oldPos.y), this.size, this);
+            const isBlockedY = tileCollisionTest(vec2(oldPos.x, this.pos.y), this.size, this);
+            const restitution = max(this.restitution, hitLayer.restitution);
+            if (isBlockedX)
+            {
+                // a ledge caught less than maxMove below its top lifts the object onto it instead of stopping it,
+                // down off a ceiling ledge when gravity points up; zero gravity counts as down
+                const epsilon = 1e-3;
+                const maxMove = .1;
+                const y = gravityY > 0 ?
+                    ceil( oldPos.y+this.size.y/2-1) - this.size.y/2 - epsilon :
+                    floor(oldPos.y-this.size.y/2+1) + this.size.y/2 + epsilon;
+                if (abs(y - this.pos.y) < maxMove && !tileCollisionTest(vec2(this.pos.x, y), this.size, this))
                 {
-                    // a ledge caught less than maxMove below its top lifts the object onto it instead of stopping it,
-                    // down off a ceiling ledge when gravity points up; zero gravity counts as down
-                    const epsilon = 1e-3;
-                    const maxMove = .1;
-                    const y = gravityY > 0 ?
-                        ceil( oldPos.y+this.size.y/2-1) - this.size.y/2 - epsilon :
-                        floor(oldPos.y-this.size.y/2+1) + this.size.y/2 + epsilon;
-                    if (abs(y - this.pos.y) < maxMove && !tileCollisionTest(vec2(this.pos.x, y), this.size, this))
-                    {
-                        this.pos.y = y;
-                        debugPhysics && debugRect(this.pos, this.size, '#ff0', 0, 0, false, false);
-                        return;
-                    }
-
-                    // move against the wall and bounce, its side on the tile edge it moved toward, rounded in the
-                    // layer's space as its collision test is; back to its previous X when that spot is not clear
-                    const snapEpsilon = .0001, layerX = hitLayer.pos.x, offsetX = this.size.x/2 + snapEpsilon;
-                    // never back past where it was: a leading edge already on a grid line would step back by
-                    // the epsilon and take its trailing edge into the tile behind, which nothing tests, since
-                    // only X is blocked; between there and the wall it covers no column it did not cover before
-                    const movingLeft = this.pos.x < oldPos.x;
-                    const snap = layerX + (movingLeft ?
-                        floor(oldPos.x - layerX - this.size.x/2) + offsetX :
-                        ceil( oldPos.x - layerX + this.size.x/2) - offsetX);
-                    const x = movingLeft ? min(snap, oldPos.x) : max(snap, oldPos.x);
-                    this.pos.x = tileCollisionTest(vec2(x, oldPos.y), this.size, this) ? oldPos.x : x;
-                    this.velocity.x *= -restitution;
+                    this.pos.y = y;
+                    debugPhysics && debugRect(this.pos, this.size, '#ff0', 0, 0, false, false);
+                    return;
                 }
-                if (isBlockedY || !isBlockedX)
-                {
-                    // adjust position to slightly away from the nearest tile, the floor or the ceiling it moved
-                    // toward, which prevents a gap between them; rounded in the layer's space as its collision
-                    // test is, or a bottom a hair below a grid line would round to the row under it, inside the
-                    // floor, and fall through; back to its previous Y when that spot is not clear
-                    const epsilon = .0001;
-                    const offset = this.size.y/2 + epsilon;
-                    const layerY = hitLayer.pos.y;
-                    const y = layerY + (this.pos.y < oldPos.y ?
-                        floor(oldPos.y - layerY - this.size.y/2) + offset :
-                        ceil( oldPos.y - layerY + this.size.y/2) - offset);
-                    const isClear = this.pos.y !== oldPos.y && !tileCollisionTest(vec2(this.pos.x, y), this.size, this);
-                    this.pos.y = isClear ? y : oldPos.y;
 
-                    // set ground object for tile collision
-                    this.groundObject = wasFalling ? hitLayer : undefined;
-
-                    // bounce velocity
-                    this.velocity.y *= -restitution;
-                }
-                debugPhysics && debugRect(this.pos, this.size, '#f00', 0, 0, false, false);
+                // move against the wall and bounce, its side on the tile edge it moved toward, rounded in the
+                // layer's space as its collision test is; back to its previous X when that spot is not clear
+                const snapEpsilon = .0001, layerX = hitLayer.pos.x, offsetX = this.size.x/2 + snapEpsilon;
+                // never back past where it was: a leading edge already on a grid line would step back by
+                // the epsilon and take its trailing edge into the tile behind, which nothing tests, since
+                // only X is blocked; between there and the wall it covers no column it did not cover before
+                const movingLeft = this.pos.x < oldPos.x;
+                const snap = layerX + (movingLeft ?
+                    floor(oldPos.x - layerX - this.size.x/2) + offsetX :
+                    ceil( oldPos.x - layerX + this.size.x/2) - offsetX);
+                const x = movingLeft ? min(snap, oldPos.x) : max(snap, oldPos.x);
+                this.pos.x = snapBlocked(vec2(x, oldPos.y)) ? oldPos.x : x;
+                this.velocity.x *= -restitution;
             }
+            if (isBlockedY || !isBlockedX)
+            {
+                // adjust position to slightly away from the nearest tile, the floor or the ceiling it moved
+                // toward, which prevents a gap between them; rounded in the layer's space as its collision
+                // test is, or a bottom a hair below a grid line would round to the row under it, inside the
+                // floor, and fall through; back to its previous Y when that spot is not clear
+                const epsilon = .0001;
+                const offset = this.size.y/2 + epsilon;
+                const layerY = hitLayer.pos.y;
+                const y = layerY + (this.pos.y < oldPos.y ?
+                    floor(oldPos.y - layerY - this.size.y/2) + offset :
+                    ceil( oldPos.y - layerY + this.size.y/2) - offset);
+                const isClear = this.pos.y !== oldPos.y && !snapBlocked(vec2(this.pos.x, y));
+                this.pos.y = isClear ? y : oldPos.y;
+
+                // set ground object for tile collision
+                this.groundObject = wasFalling ? hitLayer : undefined;
+
+                // bounce velocity
+                this.velocity.y *= -restitution;
+            }
+            debugPhysics && debugRect(this.pos, this.size, '#f00', 0, 0, false, false);
         }
     }
 
@@ -695,7 +792,14 @@ class EngineObject
      *  glows; override to glow a part, like a robot's eyes */
     renderEmissive() { this.render(); }
 
+    /** Draw this object into the light system's normal buffer, called for every object during its normal pass when
+     *  normalMaps is on: with its normalMap in place of its textures, or flat, facing the screen, without one. Calls
+     *  render() by default; screen space WebGL draws in render() are skipped during the pass */
+    renderNormal() { this.render(); }
+
     /** Destroy this object, destroy its children, detach its parent, and mark it for removal
+     *  - The children go in their order: one a child's destroy hands to another parent, attach or addChild, stays, when
+     *    it comes after that child, one before it is already gone
      *  @param {boolean} [immediate] - true removes attached effects like particle emitters at once, false lets them finish first */
     destroy(immediate=false)
     {
@@ -704,11 +808,14 @@ class EngineObject
         // disconnect from parent and destroy children
         this.destroyed = true;
         this.parent?.removeChild(this);
-        for (const child of this.children)
-        {
+        // the list is let go first, and every child's parent, so a child's callbacks this frame see it holds them no
+        // more, one that destroys a sibling too
+        const children = this.children;
+        this.children = [];
+        for (const child of children)
             child.parent = undefined;
-            child.destroy(immediate);
-        }
+        for (const child of children)
+            child.parent || child.destroy(immediate); // one a sibling handed to another parent meanwhile stays
     }
 
     /** Convert from local space to world space
@@ -812,10 +919,11 @@ class EngineObject
     getMirrorSign() { return this.mirror ? -1 : 1; }
 
     /** Attaches a child to this with a local transform, returns child for chaining
-     *  @param {EngineObject} child
-     *  @param {Vector2}      [localPos=vec2()]
-     *  @param {number}       [localAngle]
-     *  @return {EngineObject} The child object added */
+     *  @template {EngineObject} T
+     *  @param {T}       child
+     *  @param {Vector2} [localPos=vec2()]
+     *  @param {number}  [localAngle]
+     *  @return {T} The child object added */
     addChild(child, localPos=vec2(), localAngle=0)
     {
         ASSERT(!this.destroyed, 'cannot add child to destroyed object');
@@ -823,25 +931,35 @@ class EngineObject
         ASSERT(!child.parent && !this.children.includes(child), 'child already has a parent, removeChild it first or use attach');
         ASSERT(child instanceof EngineObject, 'child must be an EngineObject');
         ASSERT(!child.destroyed, 'cannot add a destroyed child');
+        if (child.destroyed) return child; // a release build leaves it out, it goes at the end of the frame
         for (let p = /** @type {EngineObject} */ (this); p; p = p.parent)
+        {
             ASSERT(p !== child, 'cannot add an object as a child of itself or of its own child');
+            if (p === child) return child; // a release build leaves it as it was, a loop would never end
+        }
+        child.parent?.removeChild(child); // and moves one from its old parent, as attach does
         this.children.push(child);
         child.parent = this;
         child.localPos = localPos.copy();
         child.localAngle = localAngle;
-        debug && engineObjectChildPlacedAt.delete(child); // where it was placed by an earlier parent does not count
+        child.placedTransform = undefined; // where it is now is not kept, it is placed from the local transform given
+        // carried, it stands on nothing, so a jump check fails and one let go starts in the air, its one way
+        // platforms judged afresh
+        child.groundObject = undefined;
         child.updateTransforms();
         return child;
     }
 
     /** Attaches a child to this without moving it: the local transform is worked out from where the child is now,
      *  where addChild takes one; a child of something else is moved over, returns child for chaining
-     *  @param {EngineObject} child
-     *  @return {EngineObject} The child object attached */
+     *  @template {EngineObject} T
+     *  @param {T} child
+     *  @return {T} The child object attached */
     attach(child)
     {
         ASSERT(child instanceof EngineObject, 'child must be an EngineObject');
-        ASSERT(child !== this, 'cannot attach self');
+        ASSERT(/** @type {EngineObject} */ (child) !== this, 'cannot attach self');
+        if (engineObjectAttachRefused(this, child)) return child; // before it leaves its old parent
         child.parent?.removeChild(child);
         // the local values that updateTransforms turns back into the child's current pos and angle
         const mirror = this.getMirrorSign(), local = this.worldToLocal(child.pos);
@@ -853,8 +971,9 @@ class EngineObject
      *  @param {EngineObject} child */
     removeChild(child)
     {
-        ASSERT(child.parent === this && this.children.includes(child), 'removeChild: that object is not a child of this one',
-            child);
+        // a parent being destroyed let go of its children already, so a child's callback dropping a sibling is fine
+        ASSERT(this.destroyed && !child.parent || child.parent === this && this.children.includes(child),
+            'removeChild: that object is not a child of this one', child);
         const i = this.children.indexOf(child);
         if (i < 0) return; // not a child of this one, release has no assert
         this.children.splice(i, 1);
@@ -875,6 +994,8 @@ class EngineObject
     { return isOverlapping(this.pos, this.size, pos, size); }
 
     /** Set how this object collides
+     *  - Each object is resolved in turn, once a frame, so a stack of more than two or three with mass depends on
+     *    the order they update in, and may sink or come apart when what it stands on drops; Box2D stacks
      *  @param {boolean} [collideSolidObjects] - Does it collide with solid objects?
      *  @param {boolean} [isSolid]             - Does it collide with and block other objects? (expensive in large numbers)
      *  @param {boolean} [collideLevel]        - Does it collide with the level, its tile collision layers?
@@ -923,4 +1044,17 @@ class EngineObject
             debugRect(this.pos, size.scale(.8), rgb(1,1,1,.5), 0, this.angle, false, false);
         this.parent && debugLine(this.pos, this.parent.pos, rgb(1,1,1,.5), .5, 0, false);
     }
+}
+
+// whether attach refuses a child, said in debug builds as addChild says it, checked before the child leaves its old
+// parent, so a refused one stays where it was: a destroyed parent or child, or a parent that is the child or its own
+function engineObjectAttachRefused(parent, child)
+{
+    ASSERT(!parent.destroyed, 'cannot add child to destroyed object');
+    ASSERT(!child.destroyed, 'cannot add a destroyed child');
+    let loop = false;
+    for (let p = parent; p && !loop; p = p.parent)
+        loop = p === child;
+    ASSERT(!loop, 'cannot add an object as a child of itself or of its own child');
+    return parent.destroyed || child.destroyed || loop;
 }

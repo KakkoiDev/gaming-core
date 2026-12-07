@@ -14,9 +14,10 @@
  *   color texture's uvs; roughness, metalness and occlusion maps are not loaded
  * - The base color texture reads the uv set its texCoord names, moved by KHR_texture_transform as gltfpack and
  *   Blender write it
- * - An OPAQUE material, the default, ignores its texture's alpha as the format says: a texture only such materials
- *   use loads with its alpha set to 1, so the 3D pass cuts no holes in it; MASK always cuts at half, alphaCutoff
- *   is not read
+ * - An OPAQUE material, the default, ignores its texture's alpha as the format says: its texture loads with alpha
+ *   set to 1, so the 3D pass cuts no holes in it, as a copy when a MASK or BLEND material uses the texture too;
+ *   MASK always cuts at half by the texture's alpha alone: alphaCutoff, the material's alpha and the vertex alpha
+ *   are not read, so a mask goes in the texture, as exporters write it
  * - Material and vertex colors are linear in glTF and are converted to sRGB at load, the space textures are in
  * - glTF and LittleJS agree on the axes, y up and -z forward, on counter clockwise triangles and on uvs running down
  * - Requires the Render3D plugin
@@ -54,8 +55,9 @@ class GLTFPart
         this.textureInfo = textureInfo;
         /** @property {boolean} - The material blends or is glass, so the part belongs in the transparent stage */
         this.transparent = transparent;
-        /** @property {boolean} - Its texture's sampler asks for nearest filtering, hard edged pixels, as pixel art
-         *  and voxel tools export; the object createObject makes draws it pixelated */
+        /** @property {boolean} - Its texture's sampler asks for nearest filtering and no mipmaps, hard edged pixels
+         *  near and far, as pixel art and voxel tools export; the object createObject makes draws it pixelated.
+         *  Nearest with mipmaps far away is the texture's own pixelated instead */
         this.pixelated = false;
         /** @property {number} - The node it came from, which an animation moves it with */
         this.node = 0;
@@ -99,6 +101,33 @@ class GLTFPart
  * @memberof GLTF
  */
 
+/** A node's place as an animation sets it: its translation, rotation as a quaternion x y z w, and scale
+ *  @typedef {Object} GLTFNodeTRS
+ *  @property {Array<number>} translation
+ *  @property {Array<number>} rotation
+ *  @property {Array<number>} scale
+ *  @memberof GLTF */
+
+/** A model's nodes as an animation needs them: each as the file has it, its parent, and where it rests
+ *  @typedef {Object} GLTFNodeTree
+ *  @property {Array<{name?: string, translation?: Array<number>, rotation?: Array<number>,
+ *    scale?: Array<number>, matrix?: Array<number>}>} nodes - The file's nodes
+ *  @property {Array<number|undefined>} parents - Each node's parent, undefined for a root
+ *  @property {Array<Matrix4>} restInverse - The inverse of where each node is baked in the model
+ *  @property {Array<Matrix4|undefined>} restPose - From where a node is baked to where it rests, when they differ
+ *  @memberof GLTF */
+
+/** What one channel of an animation moves, as the loader reads it
+ *  @typedef {Object} GLTFChannel
+ *  @property {number} node - The index of the node it moves
+ *  @property {'translation'|'rotation'|'scale'} path - Which of the node's transform
+ *  @property {'LINEAR'|'STEP'|'CUBICSPLINE'} interpolation - How to go between keys
+ *  @property {ArrayLike<number>} times - The key times in seconds
+ *  @property {ArrayLike<number>} values - The key values, components numbers each, and an in and out tangent
+ *    around each with CUBICSPLINE
+ *  @property {number} components - 4 for a rotation, 3 otherwise
+ *  @memberof GLTF */
+
 /**
  * GLTFAnimation - One animation of a model: keys that move, turn and scale its nodes over time
  * - Play it through the GLTFObject that model.createObject makes
@@ -107,14 +136,14 @@ class GLTFPart
 class GLTFAnimation
 {
     /** Make an animation from its channels, as the loader does
-     *  @param {string} name @param {Array<Object>} channels */
+     *  @param {string} name @param {Array<GLTFChannel>} channels */
     constructor(name, channels)
     {
         /** @property {string} - Its name in the file, or 'animation' and its number when it has none */
         this.name = name;
         /** @property {Array<Object>} - What it moves: for each, a node, which of its translation, rotation or scale,
          *  the key times and values, and how to go between keys, LINEAR, STEP or CUBICSPLINE
-         *  @type {Array<Object>} */
+         *  @type {Array<GLTFChannel>} */
         this.channels = channels;
         /** @property {number} - Length in seconds, the time of its last key
          *  @type {number} */
@@ -129,7 +158,7 @@ class GLTFAnimation
 class GLTFModel
 {
     /** Make a model from its parts, as the loader does
-     *  @param {Array<GLTFPart>} parts @param {Array<GLTFAnimation>} [animations] @param {Object} [nodeTree] */
+     *  @param {Array<GLTFPart>} parts @param {Array<GLTFAnimation>} [animations] @param {GLTFNodeTree} [nodeTree] */
     constructor(parts, animations=[], nodeTree)
     {
         /** @property {Array<GLTFPart>} - One per primitive of every node that has a mesh */
@@ -137,8 +166,7 @@ class GLTFModel
         /** @property {Array<GLTFAnimation>} - The animations, play one through createObject's GLTFObject
          *  @type {Array<GLTFAnimation>} */
         this.animations = animations;
-        /** @type {{nodes: Array<Object>, parents: Array<number|undefined>, restInverse: Array<Matrix4>,
-         *  restPose: Array<Matrix4|undefined>}|undefined} */
+        /** @type {GLTFNodeTree|undefined} */
         this.nodeTree = nodeTree;             // each node's parent and resting place, for animation
         this.modelMatrix = new Matrix4;       // what center, fit and transform did to the parts, animation works through it
         /** @property {Mesh} - Every part combined, each tinted with its material color; the texture is textureInfo,
@@ -218,7 +246,7 @@ class GLTFModel
     // each part's move from where it rests, with each node's place in the model from worldOf, through what center
     // and fit did: modelMatrix * now * rest inverse * modelMatrix inverse; a skinned part is posed by its joints
     // and stays where it is
-    partPoses(worldOf)
+    partPoses(/** @type {function(number): Matrix4} */ worldOf)
     {
         const tree = this.nodeTree, model = this.modelMatrix, modelInverse = model.copy().invert();
         return this.parts.map(part=> part.skin ? new Matrix4 :
@@ -252,6 +280,11 @@ class GLTFModel
  * - model.createObject makes one; move, turn and scale it like any EngineObject3D and the parts follow
  * - play starts an animation by name or number, and the object moves its parts each frame as it runs
  * - The parts' meshes stay where they rest, an animation moves the child objects that draw them
+ * - Its color multiplies every part's own and transparent makes them all blend, so a hit flash or a fade, by the
+ *   color's alpha, is set on the object; the other draw settings it sets away from the default, emissive or shader,
+ *   take the parts' place
+ * - A see through object casts a shadow only where it is textured, so with transparent set its untextured parts
+ *   cast none, whatever the alpha; set it only while it fades
  * @extends EngineObject3D
  * @memberof GLTF
  * @example
@@ -283,14 +316,16 @@ class GLTFObject extends EngineObject3D
         this.animationLoop = true;
         /** @property {boolean} - Whether it is moving through the animation now */
         this.animationPlaying = false;
+        this.blendPlayFrame = -2; // the update a play with a blend was last called in, see play
         // what a cross-fade comes from: an animation going on as it was, or a pose held, and how far it is
-        /** @type {{animation?: GLTFAnimation, time?: number, speed?: number, loop?: boolean, nodes?: Map<number, Object>}|undefined} */
+        /** @type {{animation?: GLTFAnimation, time?: number, speed?: number, loop?: boolean,
+         *  nodes?: Map<number, GLTFNodeTRS>}|undefined} */
         this.blendFrom = undefined;
         this.blendTime = 0;
         this.blendElapsed = 0;
         // each node's values and place in the model as last posed, for a fade from here and for getJointMatrix, and
         // whether that pose was a mix, as a fade stopped part way holds it
-        /** @type {Map<number, Object>|undefined} */
+        /** @type {Map<number, GLTFNodeTRS>|undefined} */
         this.poseNodes = undefined;
         this.poseMixed = false;
         /** @type {(function(number): Matrix4)|undefined} */
@@ -336,7 +371,14 @@ class GLTFObject extends EngineObject3D
 
     /** Play an animation from its start, at once or cross-faded from the pose it is in
      *  - A play with a blend of the animation already playing goes on with it, so state code may call it each
-     *    frame; without a blend it starts the animation again
+     *    update, and so does one of an animation that played to its end and stopped while it was called each
+     *    update, a death held on its last pose; without a blend it starts the animation again
+     *  - Each update means from update code, every update: one called from render, or missed for an update, starts it
+     *    again with the fade
+     *  - Called each update with a loop or speed that moves the held pose, played backward from its end or set to
+     *    loop, it goes on from there, a door closing; the same way again holds it, so an attack held down plays
+     *    once, and plays again on a play without a blend or after an update with no play. After stop() it starts
+     *    again
      *  @param {string|number|GLTFAnimation} [animation] - Its name, its number in model.animations, or itself
      *  @param {boolean} [loop] - Start again at the end, or stop there
      *  @param {number} [speed] - 1 is as made, negative plays it backward from its end
@@ -347,8 +389,14 @@ class GLTFObject extends EngineObject3D
         const found = this.model.getAnimation(animation);
         ASSERT(found, 'the model has no animation ' + animation, this.model.animations.map(a=> a.name));
         if (!found) return;
-        if (blend > 0 && found === this.animation && this.animationPlaying)
+        // called on the update before too, it is the same play going on, even once a clip that does not loop ended
+        const going = this.animationPlaying || this.blendPlayFrame >= frame - 1;
+        this.blendPlayFrame = blend > 0 ? frame : -2;
+        if (blend > 0 && found === this.animation && going)
         {
+            // held at an end, it goes on when the loop or speed now moves it from there
+            const t = this.animationTime;
+            this.animationPlaying ||= loop || (speed < 0 ? t > 0 : speed > 0 && t < found.duration);
             this.animationLoop = loop, this.animationSpeed = speed;
             return;
         }
@@ -371,7 +419,7 @@ class GLTFObject extends EngineObject3D
     }
 
     /** Stop the animation where it is, the parts hold that pose; a cross-fade going on stops too, holding the mix */
-    stop() { this.animationPlaying = false; this.blendFrom = undefined; }
+    stop() { this.animationPlaying = false; this.blendFrom = undefined; this.blendPlayFrame = -2; }
 
     /** Put the parts where the animation has them at a time, playing or not
      *  @param {number} time - Seconds into the animation */
@@ -523,12 +571,15 @@ async function parseGLTF(data, baseUrl='', files)
         json = JSON.parse(json);
     if (!json.asset || !String(json.asset.version).startsWith('2'))
         throw new Error('only glTF 2.0 is read'); // a file problem, not a code one, so it throws in every build
-    // compressed geometry has no plain accessors to read; the other extensions add to what is here, and can be left out
+    // compressed geometry has no plain accessors to read; a required extension the loader does not read refuses the
+    // file, as the format says, or it would load wrong with nothing said, as one instanced copy for many
     for (const name of json.extensionsRequired || [])
         if (name === 'KHR_draco_mesh_compression' || name === 'EXT_meshopt_compression')
             throw new Error(`glTF with ${name} is not read, export it uncompressed`);
         else if (name === 'KHR_texture_basisu')
             throw new Error('glTF with KHR_texture_basisu textures is not read, export them as png or jpeg');
+        else if (!GLTF_EXTENSIONS_READ.includes(name))
+            throw new Error(`glTF needs ${name}, which is not read, export without it`);
     // one that only may use them has other images to fall back on, or none: said, since it loads with them left out
     if (json.extensionsUsed?.includes('KHR_texture_basisu') && !json.extensionsRequired?.includes('KHR_texture_basisu'))
         console.warn('glTF: KHR_texture_basisu textures are not read and are left out, export them as png or jpeg');
@@ -549,8 +600,8 @@ async function parseGLTF(data, baseUrl='', files)
     const usedTextures = new Set((json.materials || []).flatMap(m=> [m.pbrMetallicRoughness?.baseColorTexture?.index,
         m.normalTexture?.index, m.emissiveTexture?.index]));
     const normalTextures = new Set((json.materials || []).map(m=> m.normalTexture?.index));
-    const opaqueTextures = gltfOpaqueTextures(json);
-    const textures = await Promise.all((json.textures || []).map(async (texture, index)=>
+    const {opaque: opaqueTextures, copies: opaqueCopies} = gltfOpaqueTextures(json);
+    const loadTexture = async (texture, index, opaqueOnly)=>
     {
         if (!glContext || typeof createImageBitmap == 'undefined' || !usedTextures.has(index)) return;
         try
@@ -566,9 +617,9 @@ async function parseGLTF(data, baseUrl='', files)
                 const view = json.bufferViews[image.bufferView];
                 blob = new Blob([new Uint8Array(buffers[view.buffer], view.byteOffset || 0, view.byteLength)], {type: image.mimeType});
             }
-            // an OPAQUE material ignores its texture's alpha, which the 3D pass would cut holes by, so a texture only
-            // those use has it set to 1; decoded as stored for that, and a jpeg has no alpha to set
-            const opaque = opaqueTextures.has(index) && blob.type !== 'image/jpeg';
+            // an OPAQUE material ignores its texture's alpha, which the 3D pass would cut holes by, so a texture for
+            // those has it set to 1; decoded as stored for that, and a jpeg has no alpha to set
+            const opaque = opaqueOnly && blob.type !== 'image/jpeg';
             // a normal map is directions, not colors, so it is decoded as stored; one a material also uses as a
             // color, an odd file, is decoded that way too
             const bitmap = normalTextures.has(index) ?
@@ -578,14 +629,17 @@ async function parseGLTF(data, baseUrl='', files)
             return new TextureInfo(bitmap, true, [sampler.wrapS ?? 10497, sampler.wrapT ?? 10497], sampler.magFilter === 9728);
         }
         catch (e) { console.warn('glTF image not loaded, left out: ' + (e?.message || e)); }
-    }));
+    };
+    const textures = await Promise.all((json.textures || []).map((texture, index)=>
+        loadTexture(texture, index, opaqueTextures.has(index))));
+    // a texture OPAQUE and MASK or BLEND materials share keeps its alpha, and the OPAQUE ones get a copy without
+    const copies = new Map(await Promise.all([...opaqueCopies].map(async (index)=>
+        /** @type {[number, TextureInfo|undefined]} */ ([index, await loadTexture(json.textures[index], index, true)]))));
+    const allTextures = [...textures, ...copies.values()];
 
     // the parts: the scene's nodes walked with their transforms, every primitive of a node's mesh placed by it;
     // each node's parent and resting place are kept, so an animation can move a part from where it rests
     const parts = [], parents = [], restInverse = [], restPose = [], visited = new Set;
-    // every node's parent from the children lists, so a joint outside the scene's nodes keeps its own; the walk
-    // below sets them again for the nodes it reaches
-    (json.nodes || []).forEach((node, i)=> (node.children || []).forEach((child)=> parents[child] ??= i));
     const visit = (index, parentMatrix, parentIndex, parentRest)=>
     {
         // nodes are trees, so one reached again is a cycle or a node with two parents, a file problem
@@ -617,7 +671,7 @@ async function parseGLTF(data, baseUrl='', files)
             {
                 const skinned = skin?.joints?.length && primitive.attributes.JOINTS_0 !== undefined &&
                     primitive.attributes.WEIGHTS_0 !== undefined;
-                const part = gltfPart(json, buffers, textures, primitive, skinned ? new Matrix4 : matrix,
+                const part = gltfPart(json, buffers, textures, copies, primitive, skinned ? new Matrix4 : matrix,
                     node.name || mesh.name || 'part ' + parts.length);
                 if (!part) continue;
                 part.node = index;
@@ -629,9 +683,12 @@ async function parseGLTF(data, baseUrl='', files)
         for (const child of node.children || [])
             visit(child, matrix, index, rest);
     };
-    let animations;
+    let model;
     try
     {
+        // every node's parent from the children lists, so a joint outside the scene's nodes keeps its own; the walk
+        // below sets them again for the nodes it reaches
+        (json.nodes || []).forEach((node, i)=> (node.children || []).forEach((child)=> parents[child] ??= i));
         const scene = json.scenes?.[json.scene ?? 0];
         if (scene)
             (scene.nodes || []).forEach(i=> visit(i)); // a scene may be empty
@@ -644,7 +701,7 @@ async function parseGLTF(data, baseUrl='', files)
 
         // the animations: each channel that moves a node's translation, rotation or scale, with its keys; morph
         // weights are not read, and a node given as a matrix cannot be animated, the format says
-        animations = (json.animations || []).map((animation, i)=> new GLTFAnimation(animation.name || 'animation ' + i,
+        const animations = (json.animations || []).map((animation, i)=> new GLTFAnimation(animation.name || 'animation ' + i,
             animation.channels.filter(c=> c.target.node !== undefined &&
                 ['translation', 'rotation', 'scale'].includes(c.target.path) && !json.nodes[c.target.node].matrix).map(c=>
             {
@@ -654,24 +711,27 @@ async function parseGLTF(data, baseUrl='', files)
                     values: gltfAccessor(json, buffers, sampler.output).data,
                     components: c.target.path === 'rotation' ? 4 : 3};
             })));
+
+        // a skinned part rests as its joints place it, with nothing moved
+        const nodeTree = {nodes: json.nodes, parents, restInverse, restPose};
+        const restWorlds = gltfNodeWorlds(nodeTree, new Map);
+        for (const part of parts)
+            part.skin && gltfSkinApply(part.skin, restWorlds, RENDER3D_IDENTITY, part.mesh);
+        model = new GLTFModel(parts, animations, nodeTree);
     }
     catch (error)
     {
         // a file that fails partway leaves no model to dispose, so the textures it made go now
-        for (const texture of textures)
+        for (const texture of allTextures)
             texture?.destroyWebGLTexture();
         throw error;
     }
 
     // a texture none of the parts draws with, another scene's, goes now too, since dispose finds them by the parts
     const used = new Set(parts.flatMap(p=> [p.textureInfo, p.normalMap, p.emissiveMap]));
-    for (const texture of textures)
+    for (const texture of allTextures)
         texture && !used.has(texture) && texture.destroyWebGLTexture();
-    // a skinned part rests as its joints place it, with nothing moved
-    const nodeTree = {nodes: json.nodes, parents, restInverse, restPose}, restWorlds = gltfNodeWorlds(nodeTree, new Map);
-    for (const part of parts)
-        part.skin && gltfSkinApply(part.skin, restWorlds, RENDER3D_IDENTITY, part.mesh);
-    return new GLTFModel(parts, animations, nodeTree);
+    return model;
 }
 
 // the values of each node an animation moves at a time, a Map of node to its translation, rotation and scale;
@@ -854,7 +914,8 @@ function gltfSkinApply(skin, worldOf, modelMatrix, mesh)
     }
     mesh.dirty = true;
 }
-const gltfSkinScratch = [new Matrix4, new Matrix4]; // a joint's matrix and its normal matrix, as it is worked out
+// a joint's matrix and its normal matrix, as it is worked out; pure, so a game that loads no glTF does not keep Matrix4
+const gltfSkinScratch = /* @__PURE__ */ (()=> [new Matrix4, new Matrix4])();
 
 // a node's translation, rotation and scale as arrays to animate, copies so the file's stay as they rest
 function gltfNodeTRS(node)
@@ -863,20 +924,23 @@ function gltfNodeTRS(node)
         scale: [...(node.scale || [1, 1, 1])]};
 }
 
-// the base color textures that only OPAQUE materials use, the default mode, which the format says ignores alpha;
-// one a MASK or BLEND material also uses keeps its alpha for that
+// the base color textures of OPAQUE materials, the default mode, which the format says ignores alpha: opaque, the
+// ones only those use, loaded with alpha 1; copies, the ones a MASK or BLEND material uses too, which keep their
+// alpha for that and get a copy with alpha 1 for the OPAQUE ones; only materials a primitive draws with count
 function gltfOpaqueTextures(json)
 {
+    const drawn = new Set((json.meshes || []).flatMap(m=> (m.primitives || []).map(p=> p.material)));
     const opaque = new Set, cut = new Set;
-    for (const material of json.materials || [])
+    (json.materials || []).forEach((material, i)=>
     {
         const index = material.pbrMetallicRoughness?.baseColorTexture?.index;
-        if (index !== undefined)
+        if (index !== undefined && drawn.has(i))
             (!material.alphaMode || material.alphaMode === 'OPAQUE' ? opaque : cut).add(index);
-    }
+    });
+    const copies = new Set([...opaque].filter((index)=> cut.has(index)));
     for (const index of cut)
         opaque.delete(index);
-    return opaque;
+    return {opaque, copies};
 }
 
 // an image decoded without premultiplied alpha, given alpha 1 all over and its colors as they are; read back through
@@ -1003,7 +1067,7 @@ function gltfFetch(uri, baseUrl, files)
         return Promise.reject(new Error('glTF needs ' + path + (named.size ? ', and more than one file has its name' :
             ', which is not among the files given')));
     }
-    if (uri.startsWith('data:'))
+    if (/^data:/i.test(uri)) // the scheme in any case, as the files branch takes it
     {
         const comma = uri.indexOf(','), bytes = atob(uri.slice(comma + 1)), data = new Uint8Array(bytes.length);
         for (let i = 0; i < bytes.length; ++i)
@@ -1037,9 +1101,16 @@ function gltfNodeMatrix(node)
 
 // an accessor's values as floats, one row per element, normalized integer types brought to 0 to 1; a sparse one
 // starts from its bufferView, or from zeros without one, and then has the listed elements replaced
+// the extensions it reads, which a file may require
+// KHR_mesh_quantization is the small integer accessors gltfpack writes, which it lists as required
+const GLTF_EXTENSIONS_READ = ['KHR_mesh_quantization', 'KHR_materials_emissive_strength', 'KHR_materials_unlit',
+    'KHR_texture_transform', 'KHR_materials_transmission', 'EXT_texture_webp', 'EXT_texture_avif'];
+
 function gltfAccessor(json, buffers, index)
 {
-    const a = json.accessors[index], view = json.bufferViews?.[a.bufferView];
+    const a = json.accessors?.[index];
+    if (!a) throw new Error('glTF accessor ' + index + ' is not in the file');
+    const view = json.bufferViews?.[a.bufferView];
     const components = {SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4, MAT4: 16}[a.type];
     const types = {5120: Int8Array, 5121: Uint8Array, 5122: Int16Array, 5123: Uint16Array, 5125: Uint32Array, 5126: Float32Array};
     const Type = types[a.componentType];
@@ -1066,8 +1137,13 @@ function gltfAccessor(json, buffers, index)
         if (stride === components * size)
             out.set(new Type(buffer, offset, a.count * components)); // packed, one view over all of it
         else
-            for (let i = 0; i < a.count; ++i) // interleaved with other attributes, an element at each stride
-                out.set(new Type(buffer, offset + i * stride, components), i * components);
+        {
+            // interleaved with other attributes, an element at each stride, read through one view over them all
+            const step = stride / size, all = new Type(buffer, offset, (a.count - 1) * step + components);
+            for (let i = 0; i < a.count; ++i)
+            for (let c = 0; c < components; ++c)
+                out[i * components + c] = all[i * step + c];
+        }
     }
     const sparse = a.sparse;
     if (sparse)
@@ -1096,7 +1172,7 @@ function gltfAccessor(json, buffers, index)
 }
 
 // one primitive as a part: its attributes into a mesh, the indices as triangles, then placed and given its material
-function gltfPart(json, buffers, textures, primitive, matrix, name)
+function gltfPart(json, buffers, textures, copies, primitive, matrix, name)
 {
     const mode = primitive.mode ?? 4; // triangles
     if (mode < 4)
@@ -1120,8 +1196,12 @@ function gltfPart(json, buffers, textures, primitive, matrix, name)
     // as the extension's text says and as Khronos's sample renderer and three.js turn it, which models are made to
     // look right in; the GLSL sample in the extension's readme, read column major, turns the other way
     const material = json.materials?.[primitive.material] || {}, pbr = material.pbrMetallicRoughness || {};
-    const textureRef = pbr.baseColorTexture, uvTransform = textureRef?.extensions?.KHR_texture_transform;
-    const uvAccessor = attributes['TEXCOORD_' + (uvTransform?.texCoord ?? textureRef?.texCoord ?? 0)];
+    // with no base color texture, the normal or emissive map's, which the same uvs are read for
+    // the base color texture is the part's color; with none, the normal or emissive map lends its uvs, never its image
+    const textureRef = pbr.baseColorTexture;
+    const uvRef = textureRef ?? material.normalTexture ?? material.emissiveTexture;
+    const uvTransform = uvRef?.extensions?.KHR_texture_transform;
+    const uvAccessor = attributes['TEXCOORD_' + (uvTransform?.texCoord ?? uvRef?.texCoord ?? 0)];
     const [ox, oy] = uvTransform?.offset || [0, 0], [sx, sy] = uvTransform?.scale || [1, 1], r = uvTransform?.rotation || 0;
     const c = cos(r), s = sin(r);
     const uvs = uvAccessor !== undefined ? read(uvAccessor, (d, k)=>
@@ -1133,6 +1213,11 @@ function gltfPart(json, buffers, textures, primitive, matrix, name)
         indices = indices.flatMap((_, i, s)=> i < 2 ? [] : i & 1 ? [s[i-1], s[i-2], s[i]] : [s[i-2], s[i-1], s[i]]);
     else if (mode === 6) // a fan around the first entry
         indices = indices.flatMap((_, i, s)=> i < 2 ? [] : [s[0], s[i-1], s[i]]);
+    // indices past its points, or a list that is not of whole triangles, are a file problem, so it throws in every
+    // build, as a release build would load it and fail at every pick
+    if (indices.length % 3 || indices.some((i)=> !(Number.isInteger(i) && i >= 0 && i < points.length)))
+        throw new Error('glTF primitive of ' + name +
+            ' has indices past its vertices or not in triangles');
     const mesh = new Mesh().addTriangles(points, indices, normals, uvs, colors);
     // flat when the file gives none, as the format says, which gives each corner a vertex of its own: which of the
     // file's each one is, kept for a skin
@@ -1146,10 +1231,15 @@ function gltfPart(json, buffers, textures, primitive, matrix, name)
     // only a blending material reads its alpha, an opaque or masked one is solid whatever the factor says
     const transmission = material.extensions?.KHR_materials_transmission?.transmissionFactor || 0;
     const blend = material.alphaMode === 'BLEND', alpha = (blend ? factor[3] : 1) * (1 - .8 * transmission);
+    const opaqueMaterial = !material.alphaMode || material.alphaMode === 'OPAQUE';
     const texture = textureRef && json.textures?.[textureRef.index];
     const part = new GLTFPart(name, mesh, rgb(gltfSRGB(factor[0]), gltfSRGB(factor[1]), gltfSRGB(factor[2]), alpha),
-        textureRef ? textures[textureRef.index] : undefined, blend || transmission > 0);
-    part.pixelated = json.samplers?.[texture?.sampler]?.magFilter === 9728; // NEAREST
+        textureRef ? opaqueMaterial && copies.get(textureRef.index) || textures[textureRef.index] : undefined,
+        blend || transmission > 0);
+    // hard edged with no mipmaps far away, as the 3D pass draws a pixelated object; nearest up close with mipmaps
+    // is the texture's own pixelated, which keeps them
+    const sampler = json.samplers?.[texture?.sampler];
+    part.pixelated = sampler?.magFilter === 9728 && !(sampler.minFilter >= 9984 && sampler.minFilter <= 9987);
     part.vertexSource = vertexSource;
     part.unlit = !!material.extensions?.KHR_materials_unlit;
 
@@ -1187,3 +1277,262 @@ function gltfWhiteTexture()
 // brought across at load or a mid gray material would come out nearly black; 0 and 1 stay exact
 function gltfSRGB(c)
 { return c <= .0031308 ? c * 12.92 : c >= 1 ? c : 1.055 * c ** (1 / 2.4) - .055; }
+
+///////////////////////////////////////////////////////////////////////////////
+// glTF export
+
+/** A piece of what exportGLB writes: a mesh with its material, one mesh and node of the file each
+ *  - A GLTFPart of a loaded model is one too, its textureInfo read when it has no tileInfo
+ *  @typedef {Object} GLTFExportPart
+ *  @property {Mesh} mesh - The geometry, as a strip or indexed, left as it is
+ *  @property {TileInfo|TextureInfo} [tileInfo] - Its texture, the mesh's uvs across the tile, as an object draws it
+ *  @property {TextureInfo} [textureInfo] - A GLTFPart's texture, its uvs across the whole image
+ *  @property {Color} [color] - The material's color, multiplies the vertex colors
+ *  @property {boolean} [transparent] - Blended, as the transparent stage draws it; a color with alpha under 1 is too
+ *  @property {boolean} [pixelated] - Hard edged texture pixels
+ *  @memberof GLTF */
+
+/** Write meshes as a glTF binary file (.glb), which Blender, other engines and parseGLTF read
+ *  - Points, normals, uvs and vertex colors, each part a mesh, node and material of its own; a part with no
+ *    triangles is left out
+ *  - A strip mesh is written through an indexed copy, so the meshes given are never changed
+ *  @param {Mesh|GLTFExportPart|GLTFPart|Array<GLTFExportPart|GLTFPart>} parts - A mesh, or the parts to write
+ *  @param {TileInfo|TextureInfo} [tileInfo] - The texture of a lone mesh
+ *  @param {Color} [color] - The color of a lone mesh
+ *  @return {Promise<ArrayBuffer>} - The file's bytes
+ *  @example
+ *  const bytes = await exportGLB(buildTorus(2), tile(10), hsl(.6, .8, .5));
+ *  @memberof GLTF */
+async function exportGLB(parts, tileInfo, color)
+{
+    const list = parts instanceof Mesh ? [{mesh: parts, tileInfo, color}] : isArray(parts) ? parts : [parts];
+    const json = /** @type {any} */ ({asset: {version: '2.0', generator: 'LittleJS ' + engineVersion}, scene: 0,
+        scenes: [{nodes: []}]});
+    const views = [];
+    let byteLength = 0;
+
+    // a typed array as a buffer view, 4 byte aligned, and an accessor over it
+    const bufferView = (data, target)=>
+    {
+        (json.bufferViews ||= []).push({buffer: 0, byteOffset: byteLength, byteLength: data.byteLength, target});
+        views.push({offset: byteLength, data});
+        byteLength = ceil((byteLength + data.byteLength) / 4) * 4;
+        return json.bufferViews.length - 1;
+    };
+    const accessor = (data, type, componentType, count, target, extra)=>
+    {
+        (json.accessors ||= []).push({bufferView: bufferView(data, target), componentType, count, type, ...extra});
+        return json.accessors.length - 1;
+    };
+
+    // a part's texture as a texture of the file: its tile cut from the sheet into a PNG of its own, so the uvs go
+    // out as they are, an image for each tile and a texture for each tile and way of filtering; undefined when there
+    // is no image to read, as headless, and whether it has see through pixels, which a solid material cuts as the
+    // 3D pass does
+    const images = new Map, textures = new Map, samplers = new Map;
+    const once = (map, key, make)=> (map.has(key) || map.set(key, make()), map.get(key));
+    const texture = async (part)=>
+    {
+        const source = part.tileInfo ?? part.textureInfo;
+        const sheet = source instanceof TextureInfo ? source : source?.textureInfo, image = sheet?.image;
+        const whole = source instanceof TextureInfo || render3DWholeTiles.has(source);
+        const [x, y, w, h] = !image?.width || !image.height ? [] : whole ? [0, 0, image.width, image.height] :
+            [source.pos.x, source.pos.y, source.size.x, source.size.y];
+        if (!(w > 0 && h > 0) || !canvasAvailable())
+        {
+            sheet && LOG('exportGLB: a texture with no image to read is left out');
+            return;
+        }
+        // filtered as the 3D pass samples it: hard edged up close when the part or its texture is pixelated, and
+        // through mipmaps far away unless the part is
+        const texturePixelated = sheet.pixelated ?? tilesPixelated;
+        const magFilter = part.pixelated || texturePixelated ? 9728 : 9729; // NEAREST or LINEAR
+        const minFilter = part.pixelated ? 9728 : texturePixelated ? 9986 : 9987; // or NEAREST or LINEAR_MIPMAP_LINEAR
+        const rect = [x, y, w, h].join();
+        const cut = once(once(images, sheet, ()=> new Map), rect, async ()=>
+        {
+            const context = createCanvasContext(w, h, true);
+            const canvas = /** @type {OffscreenCanvas|HTMLCanvasElement} */ (context.canvas); // either, by browser
+            context.drawImage(image, x, y, w, h, 0, 0, w, h);
+            const alpha = context.getImageData(0, 0, w, h).data;
+            let seeThrough = false;
+            for (let i = 3; i < alpha.length && !seeThrough; i += 4)
+                seeThrough = alpha[i] < 255;
+            const blob = 'convertToBlob' in canvas ? await canvas.convertToBlob() :
+                await new Promise((resolve)=> canvas.toBlob(resolve));
+            (json.images ||= []).push({bufferView: bufferView(new Uint8Array(await blob.arrayBuffer())),
+                mimeType: 'image/png'});
+            return {source: json.images.length - 1, seeThrough};
+        });
+        return once(once(textures, sheet, ()=> new Map), rect + ',' + magFilter + ',' + minFilter, async ()=>
+        {
+            const {source, seeThrough} = await cut;
+            const sampler = once(samplers, magFilter + ',' + minFilter, ()=>
+                (json.samplers ||= []).push({magFilter, minFilter, wrapS: 10497, wrapT: 10497}) - 1);
+            (json.textures ||= []).push({source, sampler});
+            return {index: json.textures.length - 1, seeThrough};
+        });
+    };
+
+    for (const part of list)
+    {
+        const mesh = part?.mesh;
+        ASSERT(mesh instanceof Mesh, 'exportGLB takes a Mesh or parts with a mesh');
+        if (!(mesh instanceof Mesh))
+            continue; // left out in a release build, as an empty part is
+        ASSERT(!mesh.vertexData, RENDER3D_VERTEX_DATA_MESH + 'exportGLB');
+        const m = mesh.indices ? mesh : new Mesh().combine(mesh).toIndexed(), count = m.points.length;
+        if (!m.indices.length)
+            continue; // glTF has no empty geometry, and the rest of a scene still goes out
+        const positions = new Float32Array(count * 3), normals = new Float32Array(count * 3);
+        const uvs = new Float32Array(count * 2), colors = new Float32Array(count * 4);
+        const low = [Infinity, Infinity, Infinity], high = [-Infinity, -Infinity, -Infinity];
+        for (let i = 0; i < count; ++i)
+        {
+            const p = m.points[i], n = m.normals[i] || RENDER3D_DEFAULT_NORMAL;
+            const uv = m.uvs[i] || RENDER3D_DEFAULT_UV, c = m.colors[i] || WHITE;
+            positions.set([p.x, p.y, p.z], i * 3);
+            normals.set([n.x, n.y, n.z], i * 3);
+            uvs.set([uv.x, uv.y], i * 2);
+            colors.set([gltfLinear(c.r), gltfLinear(c.g), gltfLinear(c.b), clamp(c.a)], i * 4);
+            [p.x, p.y, p.z].forEach((v, k)=> { low[k] = min(low[k], v); high[k] = max(high[k], v); });
+        }
+        // 16 bit indices while every index is under 65535, which the format keeps for restarting a strip
+        const indices = count > 65535 ? new Uint32Array(m.indices) : new Uint16Array(m.indices);
+        const attributes = {
+            POSITION: accessor(positions, 'VEC3', 5126, count, 34962, {min: low, max: high}),
+            NORMAL: accessor(normals, 'VEC3', 5126, count, 34962),
+            TEXCOORD_0: accessor(uvs, 'VEC2', 5126, count, 34962),
+            COLOR_0: accessor(colors, 'VEC4', 5126, count, 34962),
+        };
+        const index = accessor(indices, 'SCALAR', count > 65535 ? 5125 : 5123, indices.length, 34963);
+
+        const tint = part.color || WHITE, material = /** @type {any} */ ({pbrMetallicRoughness:
+            {baseColorFactor: [gltfLinear(tint.r), gltfLinear(tint.g), gltfLinear(tint.b), clamp(tint.a)],
+            metallicFactor: 0}});
+        const image = await texture(part);
+        if (image)
+            material.pbrMetallicRoughness.baseColorTexture = {index: image.index};
+        if (part.transparent || tint.a < 1)
+            material.alphaMode = 'BLEND';
+        else if (image?.seeThrough)
+            material.alphaMode = 'MASK'; // cut at half, as the 3D pass draws a solid texture
+        if (mesh.doubleSided)
+            material.doubleSided = true;
+        (json.materials ||= []).push(material);
+        (json.meshes ||= []).push({primitives: [{attributes, indices: index, material: json.materials.length - 1}]});
+        (json.nodes ||= []).push({mesh: json.meshes.length - 1});
+        json.scenes[0].nodes.push(json.nodes.length - 1);
+    }
+    ASSERT(json.meshes, 'exportGLB: nothing to write, every mesh is empty');
+    if (byteLength)
+        json.buffers = [{byteLength}];
+
+    // the container: a header, the JSON padded with spaces and the binary with zeros, each to 4 bytes
+    const text = new TextEncoder().encode(JSON.stringify(json));
+    const textLength = ceil(text.length / 4) * 4, binLength = byteLength && byteLength + 8;
+    const bytes = new Uint8Array(20 + textLength + binLength), view = new DataView(bytes.buffer);
+    view.setUint32(0, 0x46546C67, true); // glTF
+    view.setUint32(4, 2, true);
+    view.setUint32(8, bytes.length, true);
+    view.setUint32(12, textLength, true);
+    view.setUint32(16, 0x4E4F534A, true); // JSON
+    bytes.fill(0x20, 20, 20 + textLength);
+    bytes.set(text, 20);
+    if (byteLength)
+    {
+        const start = 20 + textLength;
+        view.setUint32(start, byteLength, true);
+        view.setUint32(start + 4, 0x004E4942, true); // BIN
+        for (const {offset, data} of views)
+            bytes.set(new Uint8Array(data.buffer, data.byteOffset, data.byteLength), start + 8 + offset);
+    }
+    return bytes.buffer;
+}
+
+/** Save meshes as a glTF binary file (.glb), a download, as exportGLB writes them
+ *  @param {Mesh|GLTFExportPart|GLTFPart|Array<GLTFExportPart|GLTFPart>} parts - A mesh, or the parts to write
+ *  @param {string} [filename] - The file's name, .glb added when it has no such ending
+ *  @param {TileInfo|TextureInfo} [tileInfo] - The texture of a lone mesh
+ *  @param {Color} [color] - The color of a lone mesh
+ *  @return {Promise<void>} - Done once the download is handed to the browser
+ *  @example
+ *  saveGLB(bakeObjects3D(), 'level');
+ *  @memberof GLTF */
+async function saveGLB(parts, filename='model', tileInfo, color)
+{
+    const bytes = await exportGLB(parts, tileInfo, color);
+    /\.glb$/i.test(filename) || (filename += '.glb');
+    // freed once the download has it, as saveText does
+    saveDataURL(URL.createObjectURL(new Blob([bytes], {type: 'model/gltf-binary'})), filename, 1e3);
+}
+
+/** Bake 3D objects into the parts exportGLB writes: every mesh where it is in the world, its tint in its vertex
+ *  colors, one part for each tile and way of drawing (transparent, pixelated, double sided)
+ *  - Takes each object's 3D children too, the parts of a glTF model in its pose and of a prefab, and a voxel map's
+ *    blocks; each object once however it is reached
+ *  - Leaves out destroyed objects, objects with no mesh, and an InstancedMesh3D, whose copies it does not bake
+ *  @param {Array<EngineObject>} [objects] - The objects, every object by default
+ *  @return {Array<GLTFExportPart>}
+ *  @example
+ *  saveGLB(bakeObjects3D(), 'level'); // the whole scene as one model
+ *  @memberof GLTF */
+function bakeObjects3D(objects=engineObjects)
+{
+    const seen = new Set, groups = new Map, textures = new Map;
+
+    // a mesh into the part for its tile and way of drawing
+    const add = (mesh, matrix, color, tileInfo, transparent, pixelated)=>
+    {
+        ASSERT(!mesh.vertexData, RENDER3D_VERTEX_DATA_MESH + 'bakeObjects3D');
+        if (mesh.vertexData) return;
+        // a texture set as the tile, or a whole one's tile, covers all of the texture at any size
+        const whole = tileInfo instanceof TextureInfo || render3DWholeTiles.has(tileInfo);
+        const texture = tileInfo instanceof TextureInfo ? tileInfo : tileInfo?.textureInfo;
+        texture && !textures.has(texture) && textures.set(texture, textures.size);
+        const key = [texture ? textures.get(texture) : -1, !texture ? '' : whole ? 'whole' : tileInfo.pos.x + ',' +
+            tileInfo.pos.y + ',' + tileInfo.size.x + ',' + tileInfo.size.y, transparent, texture && pixelated,
+            mesh.doubleSided].join();
+        let part = groups.get(key);
+        part || groups.set(key, part = {mesh: new Mesh, tileInfo: texture && tileInfo, transparent, pixelated});
+        part.mesh.combine(mesh, matrix, color.copy());
+    };
+
+    // an object, its parts and its children, each once
+    const bake = (o)=>
+    {
+        if (!(o instanceof EngineObject3D) || o.destroyed || seen.has(o)) return;
+        seen.add(o);
+        const color = o.drawOwner ? render3DPartColor(o) : o.color;
+        const transparent = !!render3DSetting(o, 'transparent'), pixelated = !!render3DSetting(o, 'pixelated');
+        // a voxel map and a model or prefab with parts are known by their fields, so baking needs neither plugin
+        const fields = /** @type {any} */ (o);
+        if (fields.chunkMeshes)
+        {
+            // a voxel map: its chunks at their centers, upright and unscaled, the uvs across the whole sheet
+            const map = /** @type {VoxelMap} */ (fields), sheet = map.tileInfo.textureInfo;
+            const whole = sheet && new TileInfo(vec2(), sheet.size, sheet, 0, 0);
+            map.buildChunks();
+            map.chunkCenters.forEach((center, i)=>
+            {
+                const at = map.pos3D.add(center), solid = map.chunkMeshes[i], glass = map.chunkTransparentMeshes[i];
+                solid && add(solid, at, color, whole, transparent, pixelated);
+                glass && add(glass, at, color, whole, true, pixelated);
+            });
+        }
+        // a MeshCollider, known by its triangles, draws nothing: the object that shows its mesh is baked instead
+        else if (o.mesh && !(o instanceof InstancedMesh3D) && !(fields.triangles instanceof Float64Array))
+            add(o.mesh, render3DObjectMatrix(o), color, o.tileInfo, transparent, pixelated);
+        for (const part of isArray(fields.parts) ? fields.parts : [])
+            bake(part);
+        for (const child of o.children)
+            bake(child);
+    };
+    for (const o of objects)
+        bake(o);
+    return [...groups.values()];
+}
+
+// an sRGB color channel as glTF keeps it, linear, the inverse of gltfSRGB, held to 0 to 1
+function gltfLinear(c)
+{ return c <= 0 ? 0 : c >= 1 ? 1 : c <= .04045 ? c / 12.92 : ((c + .055) / 1.055) ** 2.4; }

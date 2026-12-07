@@ -20,6 +20,9 @@
  *  @type {UISystemPlugin}
  *  @memberof UISystem */
 let uiSystem;
+// its hooks are added once; there is one UI system, made in gameInit, and a debug build asserts on a second, while
+// in a release build a second takes the first's place, the first's edit ended so its key listener lets go
+let uiSystemPluginAdded = false;
 
 /** Enable UI system debug drawing
  *  0=off, 1=normal, 2=show invisible
@@ -32,6 +35,10 @@ let uiDebug = 0;
 // then; a click needs a release, which the mouse let go of by a window losing focus is not
 let uiActiveReleased = false;
 
+// the mouse was pressed this frame, read before any object updates, since one that takes no press, disabled or not
+// interactive, still clears it, and a held object after it must still see the press that ended its hold
+let uiMousePressed = false;
+
 /** Enable UI system debug drawing
  *  0=off, 1=normal, 2=show invisible
  *  @param {number|boolean} debugMode
@@ -42,6 +49,7 @@ function uiSetDebug(debugMode)
 /**
  * @callback DragAndDropCallback - Callback for drag and drop events
  * @param {DragEvent} event - The drag event
+ * @return {void}
  * @memberof UISystem
  */
 
@@ -62,6 +70,8 @@ class UISystemPlugin
     {
         ASSERT(!uiSystem, 'UI system already initialized');
         ASSERT(context || headlessMode, 'create the UISystemPlugin after engineInit, in gameInit');
+        const old = uiSystem?.keyInputObject; // a field the one replaced was editing stops, and its key listener
+        old instanceof UITextInput && !old.destroyed && old.stopEditing();
         uiSystem = this;
 
         // default settings
@@ -143,6 +153,9 @@ class UISystemPlugin
         /** @property {UIObject|undefined} - Hover object at start of update
          *  @type {UIObject|undefined} */
         this.lastHoverObject = undefined;
+        // for each mouse button, if its press held now began over the UI, see isPressOverUI
+        /** @type {Array<boolean>} */
+        this.pressesOverUI = [false, false, false];
         /** @property {UIObject|undefined} - Current confirm menu being shown
          *  @type {UIObject|undefined} */
         this.confirmDialog = undefined;
@@ -160,6 +173,16 @@ class UISystemPlugin
             // way whichever comes first
             const o = this._keyInputObject;
             if (!o || !uiObjectIsUsable(o) || uiObjectIsBehindDialog(o)) return;
+            // a key typed into a text field of the page is that field's: the edit ends; a slider, checkbox or button
+            // of the page that has the focus, as a click on the canvas leaves it, takes no typing and is passed by
+            const target = e.target, tag = target?.tagName;
+            const typing = target?.isContentEditable || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'INPUT' &&
+                !['button','checkbox','color','file','image','radio','range','reset','submit'].includes(target.type);
+            if (typing)
+            {
+                o instanceof UITextInput ? o.stopEditing() : this.keyInputObject = undefined;
+                return;
+            }
 
             // the field has the key, the game's input never sees it; browser shortcuts still work,
             // and only the keys a field uses lose their default, so F5, F11, F12 and the like still work
@@ -172,7 +195,8 @@ class UISystemPlugin
             e.type === 'keydown' && o.onKeyDown(e);
         };
 
-        engineAddPlugin(uiUpdate, uiRender);
+        uiSystemPluginAdded || engineAddPlugin(uiUpdate, uiRender);
+        uiSystemPluginAdded = true;
 
         // set object position based on anchor target (parent box, or canvas for roots),
         // self-pivot, and localPos offset
@@ -189,7 +213,7 @@ class UISystemPlugin
                 // anchor to canvas in native coords (handles nativeHeight if set)
                 targetPos = uiSystem.screenToNative(mainCanvasSize.scale(.5));
                 targetSize = uiSystem.nativeHeight
-                    ? vec2(mainCanvasSize.x * uiSystem.nativeHeight / mainCanvasSize.y,
+                    ? vec2(mainCanvasSize.x * uiSystem.nativeHeight / max(mainCanvasSize.y, 1),
                            uiSystem.nativeHeight)
                     : mainCanvasSize;
             }
@@ -207,10 +231,31 @@ class UISystemPlugin
         function uiUpdate()
         {
             ++updatePass;
+            uiMousePressed = mouseWasPressed(0);
+            // the level editor has the mouse and keys while it is open, so a click paints and does not also press
+            // the game's button under it: what was held lets go, what was hovered is left, an edit ends, and the
+            // objects still update, their onUpdate and a video's volume and mute, with no input
+            if (levelEditor.isOpen)
+            {
+                const held = uiSystem.activeObject, hover = uiSystem.hoverObject;
+                uiSystem.activeObject = uiSystem.hoverObject = uiSystem.lastHoverObject = undefined;
+                uiSystem.navigationObject = undefined;
+                const editing = uiSystem.keyInputObject;
+                editing instanceof UITextInput && !editing.destroyed && editing.stopEditing();
+                held && !held.destroyed && held !== editing && held.onRelease();
+                hover && !hover.destroyed && hover.onLeave();
+                const uiObjects = uiSystem.uiObjects;
+                for (let i = uiObjects.length; i--;)
+                    uiObjects[i].parent || updateObject(uiObjects[i]);
+                uiSystem.uiObjects = uiSystem.uiObjects.filter(o=>!o.destroyed);
+                return;
+            }
             // a held or focused object that can no longer be used, itself or through a parent, lets go,
             // and one that was hidden or disabled is still released, a destroyed one stays silent
+            // and one held when a confirm dialog opened over it lets go, so it does not follow the mouse behind it
             const activeObject = uiSystem.activeObject;
-            if (activeObject && !uiObjectIsUsable(activeObject))
+            if (activeObject && (!uiObjectIsUsable(activeObject) ||
+                activeObject !== uiSystem.keyInputObject && uiObjectIsBehindDialog(activeObject)))
             {
                 // a text field being edited is active without being held, it was released when the press ended
                 uiSystem.activeObject = undefined;
@@ -246,6 +291,14 @@ class UISystemPlugin
                 lastHoverObject.onLeave();
             }
 
+            // each button's press that began over the UI, before anything uses it up, till that button is up, the
+            // frame it is let go included, so a game acting on its release knows it began on the UI
+            for (let button = 0; button < 3; ++button)
+            {
+                mouseIsDown(button) || mouseWasReleased(button) || (uiSystem.pressesOverUI[button] = false);
+                mouseWasPressed(button) && (uiSystem.pressesOverUI[button] = uiSystem.isMouseOverUI());
+            }
+
             if (mouseWasPressed(0))
             {
                 // exit navigation mode on mouse press
@@ -270,7 +323,7 @@ class UISystemPlugin
                 if (!navigableObjects.includes(uiSystem.navigationObject))
                     uiSystem.navigationObject = undefined;
 
-                if (!isTouchDevice)
+                if (!inputTouchLast)
                 if (uiSystem.navigationMode && !uiSystem.navigationObject)
                 {
                     // select first auto focus object
@@ -370,48 +423,51 @@ class UISystemPlugin
         {
             const context = uiSystem.uiContext;
             context.save();
-            if (uiSystem.nativeHeight)
+            try // a widget that throws leaves no transform or clip behind
             {
-                // convert to native height
-                const s = mainCanvasSize.y / uiSystem.nativeHeight;
-                context.translate(-s*mainCanvasSize.x/2,0);
-                context.scale(s,s);
-                context.translate(mainCanvasSize.x/2/s,0);
-            }
-
-            function renderObject(o)
-            {
-                // a destroyed object stays in the list until the next update, but is gone now
-                if (o.destroyed || !o.visible) return;
-
-                // render object and children
-                updateTransforms(o);
-                o.render();
-                for (const c of o.children)
-                    renderObject(c);
-            }
-            // a confirm dialog is drawn over everything, UI made after it opened too
-            const dialog = uiSystem.confirmDialog;
-            uiSystem.uiObjects.forEach(o=> o.parent || o === dialog || renderObject(o));
-            dialog && renderObject(dialog);
-
-            if (uiDebug > 0)
-            {
-                // debug render all objects
-                function renderDebug(o, visible=true)
+                if (uiSystem.nativeHeight)
                 {
-                    visible &&= !!o.visible;
-                    if (o.destroyed || !visible && uiDebug < 2)
-                        return; // only mode 2 shows the invisible ones
-                    updateTransforms(o);
-                    o.renderDebug(visible);
-                    for (const c of o.children)
-                        renderDebug(c, visible);
+                    // convert to native height
+                    const s = max(mainCanvasSize.y, 1) / uiSystem.nativeHeight; // a canvas with no height yet
+                    context.translate(-s*mainCanvasSize.x/2,0);
+                    context.scale(s,s);
+                    context.translate(mainCanvasSize.x/2/s,0);
                 }
-                uiSystem.uiObjects.forEach(o=> o.parent || o === dialog || renderDebug(o));
-                dialog && renderDebug(dialog);
+
+                function renderObject(o)
+                {
+                    // a destroyed object stays in the list until the next update, but is gone now
+                    if (o.destroyed || !o.visible) return;
+
+                    // render object and children
+                    updateTransforms(o);
+                    o.render();
+                    for (const c of o.children)
+                        renderObject(c);
+                }
+                // a confirm dialog is drawn over everything, UI made after it opened too
+                const dialog = uiSystem.confirmDialog;
+                uiSystem.uiObjects.forEach(o=> o.parent || o === dialog || renderObject(o));
+                dialog && renderObject(dialog);
+
+                if (uiDebug > 0)
+                {
+                    // debug render all objects
+                    function renderDebug(o, visible=true)
+                    {
+                        visible &&= !!o.visible;
+                        if (o.destroyed || !visible && uiDebug < 2)
+                            return; // only mode 2 shows the invisible ones
+                        updateTransforms(o);
+                        o.renderDebug(visible);
+                        for (const c of o.children)
+                            renderDebug(c, visible);
+                    }
+                    uiSystem.uiObjects.forEach(o=> o.parent || o === dialog || renderDebug(o));
+                    dialog && renderDebug(dialog);
+                }
             }
-            context.restore();
+            finally { context.restore(); }
         }
     }
 
@@ -434,6 +490,7 @@ class UISystemPlugin
         ASSERT(isNumber(lineWidth), 'lineWidth must be a number');
         ASSERT(isColor(lineColor), 'lineColor must be a color');
         ASSERT(isNumber(cornerRadius), 'cornerRadius must be a number');
+        cornerRadius = max(0, cornerRadius); // a tween that overshoots past 0, which the canvas would throw on
         
         const context = uiSystem.uiContext;
         if (gradientColor)
@@ -537,7 +594,12 @@ class UISystemPlugin
     {
         const context = uiSystem.uiContext;
         if (textShadow && shadowColor.a > 0)
-            drawTextScreen(text, pos.add(textShadow), size.y, shadowColor, lineWidth, lineColor, align, font, fontStyle, applyMaxWidth ? size.x : undefined, 0, context);
+        {
+            // icons in the text are shapes of the shadow's color in its shadow
+            textIconsSilhouette = true;
+            try { drawTextScreen(text, pos.add(textShadow), size.y, shadowColor, lineWidth, lineColor, align, font, fontStyle, applyMaxWidth ? size.x : undefined, 0, context); }
+            finally { textIconsSilhouette = false; }
+        }
         uiSetShadow(context, shadowColor, shadowBlur, shadowOffset);
         drawTextScreen(text, pos, size.y, color, lineWidth, lineColor, align, font, fontStyle, applyMaxWidth ? size.x : undefined, 0, context);
         context.shadowColor = '#0000';
@@ -580,7 +642,7 @@ class UISystemPlugin
         if (!uiSystem.nativeHeight)
             return pos;
     
-        const s = mainCanvasSize.y / uiSystem.nativeHeight;
+        const s = max(mainCanvasSize.y, 1) / uiSystem.nativeHeight; // a canvas with no height yet
         const sInv = 1/s;
         const p = pos.copy();
         p.x += s*mainCanvasSize.x/2;
@@ -665,13 +727,23 @@ class UISystemPlugin
         return objects;
     }
 
+    /** Check if a mouse button's press held now began over the UI, a button or a plain panel, till that button is
+     *  let go, the frame of the release included, so a drag begun on the UI does not drag the world under it, as the 3D camera controls check it
+     *  - The UI sets it when it updates, after gameUpdate: on the frame of the press, gameUpdate reads
+     *    isMouseOverUI() instead, and gameUpdatePost and the objects read this
+     *  @param {number} [button] - 0 left, 1 middle, 2 right
+     *  @return {boolean} */
+    isPressOverUI(button=0) { return !!uiSystem.pressesOverUI[button]; }
+
     /** Check if the mouse is over a visible UI object that can be hovered, or anywhere while the
      *  confirm dialog is open, so a game can leave world clicks on the UI alone, on touch too.
      *  The UI uses up a click before objects update and gameUpdatePost, so read world clicks there,
-     *  or check this in gameUpdate, which runs first. Positions are from the last UI update.
+     *  or check this in gameUpdate, which runs first. Positions are from the last UI update; false while a level
+     *  editor is open, which has the mouse.
      *  @return {boolean} */
     isMouseOverUI()
     {
+        if (levelEditor.isOpen) return false; // the editor has the mouse, the game's UI takes none
         function isOverRecursive(o)
         {
             if (o.destroyed || !o.visible)
@@ -691,7 +763,7 @@ class UISystemPlugin
         return uiSystem.uiObjects.some(o=> !o.parent && isOverRecursive(o));
     }
 
-    /** Get navigation direction from gamepad or keyboard
+    /** Get navigation direction from gamepad or keyboard, a stick by its main axis only, once pushed past half
      *  @return {number} */
     getNavigationDirection()
     {
@@ -699,7 +771,7 @@ class UISystemPlugin
         const both = uiSystem.navigationDirection === 2;
         if (isUsingGamepad)
         {
-            const stick = gamepadStick(0, gamepadPrimary);
+            const stick = uiNavigationStick();
             const dpad = gamepadDpad(gamepadPrimary);
             if (both)
                 return -(stick.y || dpad.y) || (stick.x || dpad.x);
@@ -726,7 +798,7 @@ class UISystemPlugin
         const vertical = uiSystem.navigationDirection === 1;
         if (isUsingGamepad)
         {
-            const stick = gamepadStick(0, gamepadPrimary);
+            const stick = uiNavigationStick();
             const dpad = gamepadDpad(gamepadPrimary);
             return !vertical ? (stick.y || dpad.y) : (stick.x || dpad.x);
         }
@@ -778,7 +850,8 @@ class UISystemPlugin
         {
             // not the press that opened it, a game may open it on the same back button, so its first update is skipped
             // (not by frame number, which does not advance while paused, where a confirm is usually shown)
-            if (opened && (keyWasPressed(exitKey) || gamepadWasPressed(1)))
+            // and not while a level editor is open, which has the keys and pads
+            if (opened && !levelEditor.isOpen && (keyWasPressed(exitKey) || gamepadWasPressed(1)))
             {
                 closeMenu(); // the exit key or gamepad B answers no
                 noCallback && noCallback();
@@ -823,7 +896,9 @@ class UISystemPlugin
                 uiSystem.navigationDirection = savedNavigationDirection;
             }
             destroy(); // its buttons go, and the one selected clears the selection
-            if (closing && savedNavigationObject && !savedNavigationObject.destroyed)
+            // only while the keys or a pad are still in use: answered with the mouse, it gives no selection back,
+            // or the next Space or A would press the item that opened it again
+            if (closing && savedNavigationObject && !savedNavigationObject.destroyed && uiSystem.navigationMode)
                 uiSystem.navigationObject = savedNavigationObject;
         };
 
@@ -836,6 +911,14 @@ class UISystemPlugin
         }
         return confirmMenu;
     }
+}
+
+// the primary gamepad's left stick as the UI reads it: its main axis alone, past half, so a push to the side with a
+// little up or down in it is a push to the side, as the round dead zone lets the wobble through
+function uiNavigationStick()
+{
+    const stick = gamepadStick(0, gamepadPrimary), x = abs(stick.x), y = abs(stick.y);
+    return max(x, y) < .5 ? vec2() : x >= y ? vec2(stick.x, 0) : vec2(0, stick.y);
 }
 
 // whether a UI object can still be used: it and every parent visible, enabled and not destroyed
@@ -1072,9 +1155,10 @@ class UIObject
     {
         if (!mouseInWindow) return false;
 
-        const size = !isTouchDevice ? this.size :
+        const size = !inputTouchLast ? this.size :
                 this.size.add(vec2(this.extraTouchSize || 0));
-        const pos = uiSystem.screenToNative(mousePosScreen);
+        // the middle of the pixel under the mouse, as mousePosScreen is the pixel and the rects draw on their edges
+        const pos = uiSystem.screenToNative(mousePosScreen.add(vec2(.5)));
         return isOverlapping(this.nativePos, size, pos);
     }
 
@@ -1102,7 +1186,8 @@ class UIObject
             // a field being edited is ended by the next UI update, through stopEditing, so onChange keeps its text
         }
 
-        if (uiSystem.keyInputObject)
+        // no mouse while a field is edited, nor while a level editor is open, which has it
+        if (uiSystem.keyInputObject || levelEditor.isOpen)
             return;
 
         const wasHover = uiSystem.lastHoverObject === this;
@@ -1113,7 +1198,7 @@ class UIObject
 
         // a new press while this is still active from the one before means that one was let go of in between, by a
         // second quick tap or a release missed in a hitch: it is clicked and released first, so neither is lost
-        if (isActive && mouseWasPressed(0))
+        if (isActive && uiMousePressed)
         {
             if (!uiSystem.activateOnPress && this.interactive && !disabled)
                 this.click();
@@ -1126,7 +1211,7 @@ class UIObject
         }
         if (this.canBeHover)
         if (!uiSystem.navigationMode) // no mouse hover in navigation mode
-        if (mousePress || isActive || (!mouseDown && !isTouchDevice))
+        if (mousePress || isActive || (!mouseDown && !inputTouchLast))
         if (!uiSystem.hoverObject && this.isMouseOverlapping())
             uiSystem.hoverObject = this;
         if (this.isHoverObject())
@@ -1157,7 +1242,7 @@ class UIObject
                         else
                         {
                             uiSystem.activeObject = this;
-                            uiActiveReleased = !mouseDown;
+                            uiActiveReleased = !mouseDown && !inputPinchReleased; // a pinch's let go is no click
                         }
 
                         if (newPress && uiSystem.activateOnPress)
@@ -1170,7 +1255,7 @@ class UIObject
                 // frame is clicked on the next, with its release, not on both
                 if (!uiSystem.activateOnPress)
                 if (!mouseDown && isActive && this.isActiveObject() && this.interactive)
-                if (mouseWasReleased(0) || uiActiveReleased)
+                if (mouseWasReleased(0) && !inputPinchReleased || uiActiveReleased) // a pinch's let go is no click
                     this.click();
                 if (this.destroyed) return;
             }
@@ -1184,6 +1269,7 @@ class UIObject
             this.onRelease();
             this.soundRelease && this.soundRelease.play();
             uiSystem.activeObject = undefined;
+            if (this.destroyed) return; // its release destroyed it, nothing more is called on it
         }
 
         // call enter/leave events
@@ -1355,6 +1441,7 @@ class UIText extends UIObject
         ASSERT(isStringLike(font), 'ui text font must be a string');
 
         // set properties
+        /** @property {string} - The text shown */
         this.text = text;
         this.align = align;
         this.font = font;
@@ -1409,6 +1496,7 @@ class UITextInput extends UIObject
         this.maxLength = 0;
 
         // set properties, as a string, which typing adds to
+        /** @property {string} - The text typed in it */
         this.text = text + '';
         this.interactive = true;
         this.canBeHover = true;
@@ -1418,7 +1506,7 @@ class UITextInput extends UIObject
      *  @param {boolean} [playSound] */
     click(playSound=true)
     {
-        // an edit in another field ends first, with its onChange, like a Tab to the next field
+        // an edit in another field ends first, with its onChange, as a click away from it ends it
         const editing = uiSystem.keyInputObject;
         if (editing !== this && editing instanceof UITextInput)
             editing.stopEditing();
@@ -1447,7 +1535,8 @@ class UITextInput extends UIObject
      *  @param {KeyboardEvent} e */
     onKeyDown(e)
     {
-        // named keys by key, so numpad Enter works as Enter
+        // named keys by key, so numpad Enter works as Enter; a key of an IME composing a character is its, not text
+        if (e.isComposing || e.keyCode === 229) return;
         const code = e.code, key = e.key || ''; // autofill sends a keydown with no key
         if (e.repeat && (key === 'Enter' || code === 'Space'))
             return; // a key held when editing began repeats, it should not type or stop editing
@@ -1492,8 +1581,14 @@ class UITextInput extends UIObject
         let text = this.text;
         if (this.isKeyInputObject()) // add a cursor to end of text
             text += timeReal%1 < .5 ?  '█' : '░';
-        uiSystem.drawText(text, this.getTextPos(textSize), textSize, 
-            this.textColor, this.textLineWidth, this.textLineColor, this.align, this.font, this.fontStyle, true, this.textShadow);
+        // typed text shows as typed, a :name: of an icon too
+        textIconsOff = true;
+        try
+        {
+            uiSystem.drawText(text, this.getTextPos(textSize), textSize,
+                this.textColor, this.textLineWidth, this.textLineColor, this.align, this.font, this.fontStyle, true, this.textShadow);
+        }
+        finally { textIconsOff = false; }
     }
 }
 
@@ -1567,6 +1662,7 @@ class UIButton extends UIObject
         this.textOffset = vec2();
 
         // set properties
+        /** @property {string} - The label shown on the button */
         this.text = text;
         this.color = color.copy();
         this.interactive = true;
@@ -1607,6 +1703,7 @@ class UICheckbox extends UIObject
         /** @property {boolean} - Is the checkbox currently checked? */
         this.checked = checked;
         // set properties
+        /** @property {string} - The label shown beside the box */
         this.text = text;
         this.color = color.copy();
         this.interactive = true;
@@ -1617,12 +1714,12 @@ class UICheckbox extends UIObject
     {
         this.checked = !this.checked;
         super.click(playSound); // the click callback and sound, as every UI object has
-        this.onChange();
+        this.destroyed || this.onChange(); // not after an onClick that destroyed it
     }
     render()
     {
         super.render();
-        if (this.checked)
+        if (this.checked && min(this.size.x, this.size.y) > 0) // a box of no size, as one growing in, has no mark
         {
             const p = this.cornerRadius / min(this.size.x, this.size.y) * 2;
             const length = lerp(1, 2**.5/2, p) / 2;
@@ -1659,7 +1756,7 @@ class UISlider extends UIObject
     {
         super(pos, size);
 
-        ASSERT(isNumber(value), 'ui slider value must be a number');
+        ASSERT(isNumber(value) && value >= 0 && value <= 1, 'ui slider value is a number from 0 to 1, scale it to yours', value);
         ASSERT(isStringLike(text), 'ui slider must be a string');
         ASSERT(isColor(color), 'ui slider color must be a color');
         ASSERT(isColor(handleColor), 'ui slider handleColor must be a color');
@@ -1676,20 +1773,23 @@ class UISlider extends UIObject
         this.fillMode = false;
 
         // set properties
+        /** @property {string} - The label shown on the slider */
         this.text = text;
         this.color = color.copy();
         this.interactive = true;
     }
     update()
     {
-        // held when the frame began, so a release in the same frame as the last move still reads it
-        const wasActive = this.isActiveObject();
+        // held when the frame began, so a release in the same frame as the last move still reads it, but not by a
+        // new press, after a release it missed, which is another widget's or none
+        const wasActive = this.isActiveObject() && !uiMousePressed;
         super.update();
-        if (!this.interactive)
-            return;
+        if (!this.interactive || this.destroyed)
+            return; // destroyed by its onUpdate, it no longer follows the mouse or calls onChange
 
         const oldValue = this.value;
-        if (wasActive || this.isActiveObject())
+        // not in the frame a second finger turns the press into a pinch, whose mouse is between the fingers
+        if ((wasActive || this.isActiveObject()) && !inputPinchReleased)
         {
             // handle horizontal or vertical slider
             const isHorizontal = this.size.x > this.size.y;
@@ -1698,13 +1798,24 @@ class UISlider extends UIObject
             const centerPos = isHorizontal ? this.nativePos.x : this.nativePos.y;
 
             // check if value changed
-            const handleWidth = barSize - handleSize;
-            const p1 = centerPos - handleWidth/2;
-            const p2 = centerPos + handleWidth/2;
-            const p = uiSystem.screenToNative(mousePosScreen);
-            this.value = isHorizontal ? 
-                percent(p.x, p1, p2) :
-                percent(p.y, p2, p1);
+            const p = uiSystem.screenToNative(mousePosScreen.add(vec2(.5))); // the pixel's middle, as above
+            if (this.fillMode)
+            {
+                // the fill's edge is under the mouse: it grows from the bar's start, left or bottom, from the
+                // narrowest it draws to the whole bar, as render draws it
+                const minWidth = min(handleSize, max(0, this.cornerRadius) * 2);
+                const along = isHorizontal ? p.x - (centerPos - barSize/2) : centerPos + barSize/2 - p.y;
+                this.value = percent(along, minWidth, barSize);
+            }
+            else
+            {
+                const handleWidth = barSize - handleSize;
+                const p1 = centerPos - handleWidth/2;
+                const p2 = centerPos + handleWidth/2;
+                this.value = isHorizontal ?
+                    percent(p.x, p1, p2) :
+                    percent(p.y, p2, p1);
+            }
         }
         else if (this.isNavigationObject())
         {
@@ -1740,7 +1851,7 @@ class UISlider extends UIObject
         if (this.fillMode)
         {
             // draw progress bar
-            const minWidth = min(handleWidth, this.cornerRadius * 2);
+            const minWidth = min(handleWidth, max(0, this.cornerRadius) * 2);
             const progressWidth = lerp(minWidth, barWidth, this.value);
             const p = (progressWidth - barWidth) * (isHorizontal ? .5 : -.5);
             const pos = this.nativePos.add(isHorizontal ? vec2(p, 0) : vec2(0, p));
@@ -1768,8 +1879,9 @@ class UISlider extends UIObject
         // toggle value between 0 and 1
         this.value = this.value ? 0 : 1;
         this.onChange();
+        if (this.destroyed) return; // a callback that destroyed it ends it
         this.onRelease();
-        super.navigatePressed();
+        this.destroyed || super.navigatePressed();
     }
 }
 
@@ -1778,8 +1890,8 @@ class UISlider extends UIObject
  * UIVideo - A UI object that plays video
  * @extends UIObject
  * @example
- * // Create a video player UI object
- * const video = new UIVideo(vec2(400, 300), vec2(320, 240), 'video.mp4', true);
+ * // Create a video player UI object, in the middle of the canvas
+ * const video = new UIVideo(vec2(), vec2(320, 240), 'video.mp4', true);
  * video.play();
  * @memberof UISystem
  */
@@ -1810,7 +1922,7 @@ class UIVideo extends UIObject
         /** @property {HTMLVideoElement} - The video player */
         this.video = document.createElement('video');
         this.video.loop = loop;
-        this.video.volume = clamp(volume * soundVolume);
+        this.video.volume = audioFinite(clamp(max(volume, 0) * max(soundVolume, 0)), 0);
         this.video.muted = !soundEnable;
         /** @private */
         this._soundEnabled = soundEnable; // the sound setting the mute last followed
@@ -1818,23 +1930,38 @@ class UIVideo extends UIObject
         this.video.playsInline = true; // an iPhone would play it fullscreen and block its muted autoplay
         this.video.src = src;
         document.body.appendChild(this.video);
+        uiVideos.add(this);
+        if (!uiVideosListening)
+        {
+            // as the engine's sound does: a hidden page, and a blurred one with soundPauseWhenBlurred
+            document.addEventListener?.('visibilitychange', uiVideosPageChange);
+            globalThis.addEventListener?.('blur', uiVideosPageChange);
+            globalThis.addEventListener?.('focus', uiVideosPageChange);
+            audioPageSettingChange = uiVideosPageChange; // and soundPauseWhenHidden changed while hidden
+        }
+        uiVideosListening = true;
         autoplay && this.play();
     }
     
-    /** Play or resume the video
-     *  @return {Promise<boolean>} Resolves true once playback starts, false if the browser refused it */
+    /** Play or resume the video; on a page hidden now it waits, as one paused by the page does, and plays when the
+     *  page shows
+     *  @return {Promise<boolean>} Resolves true once playback starts, false if the browser refused it or it waits */
     async play()
     {
+        // as the page's pause would have it: waiting while hidden, muted while blurred
+        if (soundPauseWhenHidden && document.hidden)
+            return uiVideosPaused.add(this), false;
+        uiVideosBlurred && !this.video.muted && (this.video.muted = true, uiVideosMuted.add(this));
         // try to play the video, catch any errors (autoplay may be blocked)
         try { await this.video.play(); return true; }
         catch(e) { return false; }
     }
     
-    /** Pause the video */
-    pause() { this.video.pause(); }
-    
-    /** Stop and reset the video */
-    stop() { this.video.pause(); this.video.currentTime = 0; }
+    /** Pause the video, it stays paused when a hidden page shows again */
+    pause() { this.video.pause(); uiVideosPaused.delete(this); }
+
+    /** Stop and reset the video, it stays stopped when a hidden page shows again */
+    stop() { this.pause(); this.video.currentTime = 0; }
     
     /** Check if video is currently loading
      *  @return {boolean} */
@@ -1859,7 +1986,7 @@ class UIVideo extends UIObject
     setVolume(volume)
     {
         this.volume = volume;
-        this.video.volume = clamp(volume * soundVolume);
+        this.video.volume = audioFinite(clamp(max(volume, 0) * max(soundVolume, 0)), 0);
     }
     
     /** Set playback speed
@@ -1894,9 +2021,13 @@ class UIVideo extends UIObject
 
         // update volume based on global sound volume, and the mute when sound is turned on or off,
         // so a game's own mute stays until then
-        this.video.volume = clamp(this.volume * soundVolume);
+        this.video.volume = audioFinite(clamp(max(this.volume, 0) * max(soundVolume, 0)), 0);
         if (this._soundEnabled !== soundEnable)
             this.video.muted = !(this._soundEnabled = soundEnable);
+        // the window's blur read each frame, not only from its events, so a video made while it is blurred and a
+        // change of soundPauseWhenBlurred take, and one started blurred is muted as the others are
+        uiVideosBlurredNow() === uiVideosBlurred || uiVideosPageChange();
+        uiVideosBlurred && !this.video.muted && (this.video.muted = true, uiVideosMuted.add(this));
     }
     
     /** Render video to UI canvas */
@@ -1925,7 +2056,43 @@ class UIVideo extends UIObject
         this.video.removeAttribute?.('src');
         this.video.load?.();
         this.video.remove();
+        uiVideos.delete(this);
+        uiVideosPaused.delete(this);
+        uiVideosMuted.delete(this);
         super.destroy();
+    }
+}
+
+// the videos there are, those paused while the page is hidden, as soundPauseWhenHidden pauses the game's sound, and
+// those muted while the window is blurred, as soundPauseWhenBlurred stops its sound: a blurred window still shows
+// them, so they go on playing and the game sees them play; each comes back when the page does
+const uiVideos = /* @__PURE__ */ new Set, uiVideosPaused = /* @__PURE__ */ new Set, uiVideosMuted = /* @__PURE__ */ new Set;
+let uiVideosListening = false, uiVideosBlurred = false;
+// the window blurred with its sound paused, but not hidden, which pauses the videos instead
+const uiVideosBlurredNow = ()=> !(soundPauseWhenHidden && document.hidden) && audioPagePaused();
+function uiVideosPageChange()
+{
+    const hidden = soundPauseWhenHidden && !!document.hidden;
+    uiVideosBlurred = uiVideosBlurredNow();
+    if (hidden)
+    {
+        for (const video of uiVideos)
+            video.isPaused() || (video.pause(), uiVideosPaused.add(video)); // added after, so it plays again
+    }
+    else
+    {
+        for (const video of uiVideosPaused)
+            video.play();
+        uiVideosPaused.clear();
+    }
+    if (uiVideosBlurred)
+        for (const video of uiVideos)
+            video.video.muted || (video.video.muted = true, uiVideosMuted.add(video));
+    else
+    {
+        for (const video of uiVideosMuted)
+            video.video.muted = !soundEnable;
+        uiVideosMuted.clear();
     }
 }
 

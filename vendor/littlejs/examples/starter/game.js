@@ -58,7 +58,7 @@ function gameInit()
         // set tile data
         const pos = vec2(x, y);
         const tileIndex = 1;
-        const direction = randInt(4)
+        const direction = randInt(4);
         const mirror = randBool();
         const color = randColor();
         const data = new TileLayerData(tileIndex, direction, mirror, color);
@@ -105,7 +105,7 @@ function gameUpdate()
     if (mouseWheel)
     {
         // zoom in and out with mouse wheel
-        cameraScale -= sign(mouseWheel)*cameraScale/5;
+        cameraScale *= .8 ** mouseWheel; // a notch a step, a pinch a part of one
         cameraScale = clamp(cameraScale, 10, 300);
     }
 

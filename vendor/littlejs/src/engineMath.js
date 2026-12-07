@@ -146,7 +146,7 @@ function lerp(valueA, valueB, percent)
 function percentLerp(value, percentA, percentB, lerpA, lerpB)
 { return lerp(lerpA, lerpB, percent(value, percentA, percentB)); }
 
-/** Returns signed wrapped distance between the two values passed in
+/** Returns signed wrapped distance between the two values passed in, A minus B, the shortest way round
  *  @param {number} valueA
  *  @param {number} valueB
  *  @param {number} [wrapSize]
@@ -169,7 +169,7 @@ function distanceWrap(valueA, valueB, wrapSize=1)
 function lerpWrap(valueA, valueB, percent, wrapSize=1)
 { return valueA + clamp(percent) * distanceWrap(valueB, valueA, wrapSize); }
 
-/** Returns signed wrapped distance between the two angles passed in
+/** Returns signed wrapped distance between the two angles passed in, A minus B, the shortest way round
  *  @param {number} angleA
  *  @param {number} angleB
  *  @return {number}
@@ -237,21 +237,21 @@ function isOverlapping(posA, sizeA, posB, sizeB=vec2())
  *  @memberof Math */
 function isIntersecting(start, end, pos, size)
 {
-    // Liang-Barsky algorithm
-    const boxMin = pos.subtract(size.scale(.5));
-    const boxMax = boxMin.add(size);
-    const delta = end.subtract(start);
-    const a = start.subtract(boxMin);
-    const b = start.subtract(boxMax);
-    const p = [-delta.x, delta.x, -delta.y, delta.y];
-    const q = [a.x, -b.x, a.y, -b.y];
+    // Liang-Barsky algorithm, in plain numbers, as a raycast asks it of every object
+    const minX = pos.x - size.x * .5, minY = pos.y - size.y * .5;
+    const maxX = minX + size.x, maxY = minY + size.y;
+    const dx = end.x - start.x, dy = end.y - start.y;
+    const ax = start.x - minX, ay = start.y - minY, bx = start.x - maxX, by = start.y - maxY;
     let tMin = 0, tMax = 1;
+    // each side in turn, the last first as before, narrowing the part of the line inside
     for (let i = 4; i--;)
     {
-        if (p[i])
+        const p = i === 3 ? dy : i === 2 ? -dy : i === 1 ? dx : -dx;
+        const q = i === 3 ? -by : i === 2 ? ay : i === 1 ? -bx : ax;
+        if (p)
         {
-            const t = q[i] / p[i];
-            if (p[i] < 0)
+            const t = q / p;
+            if (p < 0)
             {
                 if (t > tMax) return false;
                 tMin = max(t, tMin);
@@ -262,7 +262,7 @@ function isIntersecting(start, end, pos, size)
                 tMax = min(t, tMax);
             }
         }
-        else if (q[i] < 0)
+        else if (q < 0)
             return false;
     }
 
@@ -389,11 +389,13 @@ function isArray(a) { return Array.isArray(a); }
 /**
  * @callback LineTestFunction - Checks if a position is colliding
  * @param {Vector2} pos
+ * @return {unknown} - Truthy where it collides, which ends the cast
  * @memberof Math
  */
 
 /**
  * Casts a ray and returns position of the first collision found, or undefined if none are found
+ * - A ray of no length tests the cell it starts in, and a hit there is its start, with a normal of 0
  * @param {Vector2} posStart
  * @param {Vector2} posEnd
  * @param {LineTestFunction} testFunction - Check if colliding
@@ -411,7 +413,14 @@ function lineTest(posStart, posEnd, testFunction, normal)
     const dx = posEnd.x - posStart.x;
     const dy = posEnd.y - posStart.y;
     const totalLength = (dx*dx + dy*dy)**.5;
-    if (!totalLength) return;
+    if (!totalLength)
+    {
+        // a ray of no length is where it starts, a hit in the cell it starts in, with no way it came from, as
+        // engineObjectsRaycast and 3D picking hit what they start in
+        if (!testFunction(posStart.floor())) return;
+        normal && normal.set(0, 0);
+        return posStart.copy();
+    }
 
     // current integer cell we are in, the one below a whole start heading down the grid, which it goes into
     const pos = posStart.floor();
@@ -530,6 +539,53 @@ function randInCircle(radius=1, minRadius=0)
     return randVec2(radius * rand(ratio*ratio, 1)**.5);
 }
 
+/** Returns a random element of an array or a Set, each as likely, undefined when it is empty
+ *  @template T
+ *  @param {Array<T>|Set<T>} items
+ *  @return {T|undefined}
+ *  @example
+ *  const enemy = randPick(['slime', 'bat', 'ghost']);
+ *  @memberof Random */
+function randPick(items) { return randomPick(items, rand()); }
+
+/** Returns a random element of an array or a Set, each picked in proportion to its weight, undefined when none has
+ *  any weight
+ *  @template T
+ *  @param {Array<T>|Set<T>} items
+ *  @param {Array<number>} weights - One for each item in order, 0 or more, 0 never picked
+ *  @return {T|undefined}
+ *  @example
+ *  const drop = randWeighted(['coin', 'heart', 'gem'], [10, 3, 1]); // a gem 1 time in 14
+ *  @memberof Random */
+function randWeighted(items, weights) { return randomWeighted(items, weights, rand()); }
+
+// the element of a list at a random value from 0 to 1, as randPick and RandomGenerator.pick take it
+function randomPick(items, value)
+{
+    ASSERT(isArray(items) || items instanceof Set, 'pick from an array or a Set', items);
+    const list = isArray(items) ? items : [...items];
+    return list[value * list.length | 0];
+}
+
+// the element of a list a random value from 0 to 1 lands on, each taking a share as large as its weight
+function randomWeighted(items, weights, value)
+{
+    ASSERT(isArray(items) || items instanceof Set, 'pick from an array or a Set', items);
+    const list = isArray(items) ? items : [...items];
+    ASSERT(isArray(weights) && weights.length === list.length, 'one weight for each item', weights);
+    ASSERT(weights.every((w)=> isNumber(w) && w >= 0 && w < Infinity), 'weights are finite numbers, 0 or more', weights);
+    let total = 0;
+    for (const w of weights) total += w;
+    if (!(total > 0)) return;
+    let at = value * total;
+    for (let i = 0; i < list.length; ++i)
+        if ((at -= weights[i]) < 0)
+            return list[i];
+    for (let i = list.length; i--;) // a value of exactly the total, past the last by rounding
+        if (weights[i] > 0)
+            return list[i];
+}
+
 /** Returns a random color between the two passed in colors, combine components if linear
  *  @param {Color}   [colorA=WHITE]
  *  @param {Color}   [colorB=BLACK]
@@ -560,9 +616,12 @@ function randColor(colorA=new Color, colorB=new Color(0,0,0,1), linear=false)
 class RandomGenerator
 {
     /** Create a random number generator with the seed passed in
-     *  @param {number} [seed] - Starting seed, 0 as an integer uses the default seed */
+     *  @param {number} [seed] - Starting seed, a whole number, 0 as an integer uses the default seed; a fraction is
+     *  cut to a whole number, so Math.random() is always 0, the default, use randInt(1e9) for a seed of chance */
     constructor(seed = 123456789)
     {
+        ASSERT(!isNumber(seed) || seed % 1 === 0 || abs(seed) >= 1,
+            'RandomGenerator: a seed is a whole number, a fraction like Math.random() is always the same seed', seed);
         /** @property {number} - random seed, set it to reseed */
         this.seed = seed;
     }
@@ -631,6 +690,19 @@ class RandomGenerator
     *  @return {Vector2} */
     direction(length=1) { return new Vector2().setAngle(this.float(2*PI), length); }
 
+    /** Returns a seeded random element of an array or a Set, the twin of randPick
+    *  @template T
+    *  @param {Array<T>|Set<T>} items
+    *  @return {T|undefined} */
+    pick(items) { return randomPick(items, this.float()); }
+
+    /** Returns a seeded random element picked in proportion to its weight, the twin of randWeighted
+    *  @template T
+    *  @param {Array<T>|Set<T>} items
+    *  @param {Array<number>} weights - One for each item in order, 0 or more
+    *  @return {T|undefined} */
+    weighted(items, weights) { return randomWeighted(items, weights, this.float()); }
+
     /** Returns a random color between the two passed in colors, combine components if linear
     *  @param {Color}   [colorA=WHITE]
     *  @param {Color}   [colorB=BLACK]
@@ -680,9 +752,11 @@ class RandomGenerator
 function vec2(x=0, y) { return new Vector2(x, y ?? x); }
 
 /**
- * Check if object is a valid Vector2
+ * Check if object is a valid Vector2, a type guard in TypeScript
+ *  - One with a component that is not a number is not valid and reads as not one, and TypeScript takes it as not
+ *    one in the else branch too
  * @param {any} v
- * @return {boolean}
+ * @return {v is Vector2}
  * @memberof Math */
 function isVector2(v) { return v instanceof Vector2 && v.isValid(); }
 
@@ -936,6 +1010,8 @@ class Vector2
 
 /**
  * Create a color object with RGBA values, white by default
+ *  - Each value is 0 to 1, not 0 to 255: rgb(1, .5, 0) is orange; 2D draws clamp each to 1, while a 3D tint or
+ *    light color above 1 is brighter
  * @param {number} [r=1] - red
  * @param {number} [g=1] - green
  * @param {number} [b=1] - blue
@@ -961,10 +1037,12 @@ function colorRangeWarn(example)
 
 /**
  * Create a color object with HSLA values, white by default
- * @param {number} [h=0] - hue
- * @param {number} [s=0] - saturation
- * @param {number} [l=1] - lightness
- * @param {number} [a=1] - alpha
+ *  - Each value is 0 to 1, the hue too, not degrees or percents: hsl(1/3, 1, .5) is green, which CSS writes
+ *    hsl(120deg 100% 50%); the hue wraps around, so 1 is red again and 1.25 the same as .25
+ * @param {number} [h=0] - hue, 0 to 1 around the color wheel from red
+ * @param {number} [s=0] - saturation, 0 to 1
+ * @param {number} [l=1] - lightness, 0 to 1
+ * @param {number} [a=1] - alpha, 0 to 1
  * @return {Color}
  * @memberof Math */
 function hsl(h, s, l, a)
@@ -974,9 +1052,11 @@ function hsl(h, s, l, a)
 }
 
 /**
- * Check if object is a valid Color
+ * Check if object is a valid Color, a type guard in TypeScript
+ *  - One with a component that is not a number is not valid and reads as not one, and TypeScript takes it as not
+ *    one in the else branch too
  * @param {any} c
- * @return {boolean}
+ * @return {c is Color}
  * @memberof Math */
 function isColor(c) { return c instanceof Color && c.isValid(); }
 
@@ -995,7 +1075,7 @@ function ASSERT_COLOR_VALID(c) { ASSERT(isColor(c), 'expected a color', c); }
  */
 class Color
 {
-    /** Create a color with the rgba components passed in, white by default
+    /** Create a color with the rgba components passed in, white by default, each 0 to 1, as rgb takes them
      *  @param {number} [r] - red
      *  @param {number} [g] - green
      *  @param {number} [b] - blue
@@ -1100,11 +1180,12 @@ class Color
             c.a*p + this.a*(1-p));
     }
 
-    /** Sets this color given a hue, saturation, lightness, and alpha
-     * @param {number} [h] - hue
-     * @param {number} [s] - saturation
-     * @param {number} [l] - lightness
-     * @param {number} [a] - alpha
+    /** Sets this color given a hue, saturation, lightness, and alpha, each 0 to 1 as hsl takes them
+     *  - The hue is not degrees: setHSLA(1/3, 1, .5) is green, and it wraps around, so 120 is red
+     * @param {number} [h] - hue, 0 to 1 around the color wheel from red
+     * @param {number} [s] - saturation, 0 to 1
+     * @param {number} [l] - lightness, 0 to 1
+     * @param {number} [a] - alpha, 0 to 1
      * @return {Color} */
     setHSLA(h=0, s=0, l=1, a=1)
     {

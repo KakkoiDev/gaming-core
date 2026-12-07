@@ -28,6 +28,9 @@ const dataFiles =
     // add your game's data files here
 ];
 
+// the versions this build runs, as the repository pins them: a newer bestzip hides its cli
+const toolVersions = {'google-closure-compiler': '20230502', 'uglify-js': '3.17', bestzip: '2', roadroller: '2.1'};
+
 console.log(`Building ${PROGRAM_NAME}...`);
 const startTime = Date.now();
 
@@ -78,9 +81,10 @@ function moduleFixStep(filename)
     
     let code = fs.readFileSync(filename, 'utf8');
     
-    // update the import path to use the local minified version
-    code = code.replace(/import \* as LJS from ['"].*littlejs\.esm(?:\.min)?\.js['"];?/g, 
-        "import * as LJS from './littlejs.esm.min.js';");
+    // update the engine's import path to use the local minified version, whatever is imported from it, and a
+    // dynamic import() of it
+    code = code.replace(/(from\s*|import\s*\(?\s*)(['"])[^'"]*littlejs\.esm(?:\.min)?\.js\2/g,
+        "$1'./littlejs.esm.min.js'");
     
     // also fix relative imports to other game modules
     code = code.replace(/from ['"]\.\.\//g, "from './");
@@ -91,7 +95,7 @@ function moduleFixStep(filename)
 function uglifyBuildStep(filename)
 {
     console.log('Running uglify...');
-    runTool('uglify-js/bin/uglifyjs', [filename, '-c', '-m', '-o', filename]);
+    runTool('uglify-js/bin/uglifyjs', [filename, '--module', '-c', '-m', '-o', filename]);
 }
 
 function htmlBuildStep()
@@ -125,8 +129,17 @@ function zipBuildStep()
 // so a file name can not run as a command; a tool that is not installed fails instead of being downloaded
 function runTool(binPath, args, options)
 {
-    let bin;
-    try { bin = require.resolve(binPath); }
-    catch { throw new Error(`${binPath.split('/')[0]} is not installed, run "npm install" first`); }
-    execFileSync(process.execPath, [bin, ...args], {stdio: 'inherit', ...options});
+    execFileSync(process.execPath, [toolPath(binPath), ...args], {stdio: 'inherit', ...options});
+}
+
+function toolPath(binPath)
+{
+    try { return require.resolve(binPath); }
+    catch (error)
+    {
+        // a copy outside the repository has no package.json, so the tool is named to install, with its version
+        const name = binPath.split('/')[0], install = `npm install --save-dev ${name}@${toolVersions[name]}`;
+        throw new Error(error.code === 'MODULE_NOT_FOUND' ? `${name} is not installed, run "${install}" first` :
+            `the ${name} installed is a version this build can not run, run "${install}"`);
+    }
 }

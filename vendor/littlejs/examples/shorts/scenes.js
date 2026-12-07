@@ -147,7 +147,8 @@ A switch does three things, in this order:
 So a scene starts with an empty world and never has to clean up after
 the one before. It happens at once and can be called from anywhere
 except a `leave`: here a click in a scene's `update` does it, and so
-does a ball's own `update` when the last life goes.
+does a ball's own `update` when the last life goes. One asked for by
+an object the switch itself destroys is dropped.
 
 ### The scenes
 `titleScene` and `overScene` only wait for a click in `update` and draw
@@ -176,8 +177,8 @@ looks at, so the 80 stars made in `gameInit` drift on through every
 switch. A star moves .02 units left each update and `mod` wraps it
 around the 40 unit width.
 
-`Ball` starts above the view with a speed downward, and
-`super.update()` moves it. It is caught when it is level with the
+`Ball` starts above the view with a speed downward, and the
+engine's physics moves it each update. It is caught when it is level with the
 paddle and within 3 units of its middle, and lost below the view. The
 paddle is not an object: the scene keeps its x and draws a rectangle.
 
@@ -197,6 +198,9 @@ returns the current scene, so P only works in the game.
   the title shows, cleared by the first `setScene` in `gameInit`.
 - Change `setScene(overScene);` to `setScene(gameScene);`. Setting the
   current scene again restarts it, with no game over screen.
+- UI made with the UI plugin in a scene's `enter` is not an object of the
+  scene and stays after `setScene`: end it in the scene's `leave` with
+  `uiSystem.destroyObjects()`, and a tween with `tweenStopAll()`.
 
 ## See also
 Pong Game for a paddle and ball made of objects with collision. Timers

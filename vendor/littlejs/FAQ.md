@@ -9,17 +9,19 @@ If you don't find an answer here, feel free to ask the community or check the do
 - [How do I set up a basic LittleJS project?](#how-do-i-set-up-a-basic-littlejs-project)
 - [How do I use LittleJS as an ES module?](#how-do-i-use-littlejs-as-an-es-module)
 - [How do I use LittleJS with TypeScript?](#how-do-i-use-littlejs-with-typescript)
+- [How do I use an unreleased version of LittleJS?](#how-do-i-use-an-unreleased-version-of-littlejs)
 - [Why do I see a blank screen when I run my game?](#why-do-i-see-a-blank-screen-when-i-run-my-game)
 - [Why does my game say a name "has already been declared"?](#why-does-my-game-say-a-name-has-already-been-declared)
 - [Do I need a local server to run LittleJS games, and how do I set one up?](#do-i-need-a-local-server-to-run-littlejs-games-and-how-do-i-set-one-up)
 - [Which browsers does LittleJS run in?](#which-browsers-does-littlejs-run-in)
-- [How far can my world go, and how long can my game run?](#how-far-can-my-world-go-and-how-long-can-my-game-run)
 - [How does the camera and world coordinate systems work?](#how-does-the-camera-and-world-coordinate-systems-work)
+- [How far can my world go, and how long can my game run?](#how-far-can-my-world-go-and-how-long-can-my-game-run)
 - [How do I configure engine settings?](#how-do-i-configure-engine-settings)
 - [What plugins ship with LittleJS?](#what-plugins-ship-with-littlejs)
 - [How do I use Vite with LittleJS?](#how-do-i-use-vite-with-littlejs)
 - [How do I use Box2D with Vite?](#how-do-i-use-box2d-with-vite)
 - [How do I build and publish my game?](#how-do-i-build-and-publish-my-game)
+- [How do I make a standalone game, like an exe?](#how-do-i-make-a-standalone-game-like-an-exe)
 - [How do I shrink my game for js13kGames?](#how-do-i-shrink-my-game-for-js13kgames)
 
 **Graphics and Sound**
@@ -29,6 +31,10 @@ If you don't find an answer here, feel free to ask the community or check the do
 - [There are thin lines around my sprites sometimes, how can I fix that?](#there-are-thin-lines-around-my-sprites-sometimes-how-can-i-fix-that)
 - [How do I handle animations in LittleJS?](#how-do-i-handle-animations-in-littlejs)
 - [How do I control the camera in LittleJS?](#how-do-i-control-the-camera-in-littlejs)
+- [How do I add lights and shadows to a 2D game?](#how-do-i-add-lights-and-shadows-to-a-2d-game)
+- [Can I make a 3D game with LittleJS?](#can-i-make-a-3d-game-with-littlejs)
+- [How do I move the 3D camera myself?](#how-do-i-move-the-3d-camera-myself)
+- [How do I bring a model and its materials in from Blender?](#how-do-i-bring-a-model-and-its-materials-in-from-blender)
 - [How do I use post-processing shaders?](#how-do-i-use-post-processing-shaders)
 - [How do I play sounds in LittleJS?](#how-do-i-play-sounds-in-littlejs)
 - [How do I play music?](#how-do-i-play-music)
@@ -39,13 +45,19 @@ If you don't find an answer here, feel free to ask the community or check the do
 **Gameplay and Programming**
 - [How do I add keyboard or mouse input to my game?](#how-do-i-add-keyboard-or-mouse-input-to-my-game)
 - [How does touch input work on mobile?](#how-does-touch-input-work-on-mobile)
+- [Why does a click on a UI button also act in the game?](#why-does-a-click-on-a-ui-button-also-act-in-the-game)
 - [How do I create and update game objects?](#how-do-i-create-and-update-game-objects)
 - [How do I use parent/child objects?](#how-do-i-use-parentchild-objects)
 - [How do collisions work?](#how-do-collisions-work)
 - [How can I load a 2D level map?](#how-can-i-load-a-2d-level-map)
+- [How do I use the level editor?](#how-do-i-use-the-level-editor)
 - [Can I use physics with LittleJS?](#can-i-use-physics-with-littlejs)
+- [How do I make slopes or diagonal tiles?](#how-do-i-make-slopes-or-diagonal-tiles)
 - [How do I add particle effects to my game?](#how-do-i-add-particle-effects-to-my-game)
 - [How do I use timers?](#how-do-i-use-timers)
+- [How do I make a title screen, a menu and game over?](#how-do-i-make-a-title-screen-a-menu-and-game-over)
+- [How do I pause the game?](#how-do-i-pause-the-game)
+- [How do I animate a value smoothly, like a fade or a slide?](#how-do-i-animate-a-value-smoothly-like-a-fade-or-a-slide)
 - [How do I save and load game state?](#how-do-i-save-and-load-game-state)
 - [How do I use the medals (achievements) system?](#how-do-i-use-the-medals-achievements-system)
 
@@ -59,11 +71,15 @@ If you don't find an answer here, feel free to ask the community or check the do
 ### What is LittleJS, and how is it different from other JavaScript game engines?
 
 LittleJS is a lightweight, high-performance JavaScript game engine designed for simplicity and speed.
-It offers a hybrid rendering system that combines the advantages of WebGL and 2D Canvas, and [bench/](bench/) runs the same scenes in it and in three.js, PixiJS and Phaser.
+It offers a hybrid rendering system that combines the advantages of WebGL and 2D Canvas, and the [WebGL Engine Bench](https://github.com/KilledByAPixel/webgl-engine-bench) measures it against PixiJS, Three.js, PlayCanvas and more.
 Unlike those feature-heavy engines, LittleJS keeps to a comprehensive set of simple, easy to use features, for 2D games first, with a 3D renderer of its own as well.
 LittleJS is perfect for developers who want a minimal yet powerful engine to bring their 2D game ideas to life without the complexity of larger frameworks, and it's especially well suited for size-constrained competitions like js13kGames.
 
+It is plain object-oriented, not an entity component system: everything in the world is an `EngineObject`, which you extend, overriding `update()` and `render()`, while the engine keeps the list and handles physics, collision, drawing and parent/child attachment.
+
 ### How do I set up a basic LittleJS project?
+
+The quickest start is one HTML file beside the engine, in the [README's Quick Start](README.md#quick-start), and the [Vite starter](#how-do-i-use-vite-with-littlejs) is a whole project in four commands. To work from the examples, which is what this answer covers, get the repository.
 
 Clone the LittleJS repository, or use Download ZIP on its GitHub page: the examples are only there, the npm package and the release zip hold the engine alone.
 Include one of the LittleJS builds from the dist folder.
@@ -75,6 +91,9 @@ The most basic example is just an empty project. Its `import '../../dist/littlej
 <!DOCTYPE html><head>
 <title>LittleJS Hello World Demo</title>
 <meta charset=utf-8>
+<meta name=viewport content=width=device-width,height=device-height,initial-scale=1,maximum-scale=1>
+<meta name=apple-mobile-web-app-capable content=yes>
+<meta name=mobile-web-app-capable content=yes>
 </head><body>
 <script src=game.js type=module></script>
 ```
@@ -91,7 +110,7 @@ The most basic example is just an empty project. Its `import '../../dist/littlej
 
 // import LittleJS module
 import * as LJS from '../../dist/littlejs.esm.js';
-const {vec2, hsl} = LJS;
+const {vec2, hsl} = LJS; // the Breakout Tutorial builds on these two
 
 ///////////////////////////////////////////////////////////////////////////////
 function gameInit()
@@ -140,7 +159,7 @@ This is the simplest setup — three files served by a local web server. If you'
 
 ### How do I use LittleJS as an ES module?
 
-If you're using a bundler (Vite, Rollup, webpack, etc.) or just want to use native ES modules, install via npm and import what you need:
+With a bundler (Vite, Rollup, webpack, etc.), install via npm and import what you need:
 
 ```
 npm install littlejsengine
@@ -167,7 +186,13 @@ import * as LJS from 'littlejsengine';
 LJS.drawText('Hello!', LJS.vec2(0,0), 4);
 ```
 
-For a working example, see [examples/module/](examples/module/). That example imports from a relative path (`'../../dist/littlejs.esm.js'`) since it runs straight out of the repo without `npm install` — once you've installed the package, replace that with `'littlejsengine'` as shown above. The Vite section below shows the full bundler-based setup.
+A bare `'littlejsengine'` like this needs a bundler to find the package. A browser with no bundler can only find it through an import map in the page, before the game's script, pointing the name at the engine file:
+
+```html
+<script type=importmap>{"imports": {"littlejsengine": "./node_modules/littlejsengine/dist/littlejs.esm.js"}}</script>
+```
+
+[examples/typescript/](examples/typescript/) has one. Without a bundler or a map, import the engine file by its path instead, as [examples/module/](examples/module/) does (`'../../dist/littlejs.esm.js'`), which its build rewrites for the zip, whatever the import takes from it, so keep a path to `littlejs.esm.js` there. The Vite section below shows the full bundler-based setup.
 
 ### How do I use LittleJS with TypeScript?
 
@@ -193,6 +218,17 @@ engineInit(gameInit, gameUpdate, gameUpdatePost, gameRender, gameRenderPost, ['t
 
 See [examples/typescript/](examples/typescript/) for a complete TypeScript project with `tsconfig.json`. You can also adapt the Vite starter — Vite supports TypeScript out of the box, just rename `src/main.js` to `src/main.ts` and update the `index.html` script reference.
 
+### How do I use an unreleased version of LittleJS?
+
+The `dist` folder in the repository is the last release. To use what is on main, build it from a clone of the repository, into a folder of your project:
+
+```
+npm --prefix LittleJS ci
+node LittleJS/src/engineBuild.mjs --out-dir vendor/littlejs
+```
+
+`--out-dir` is from the folder the command runs in, other files there are left alone, and the clone's own `dist` is not touched. With no `--out-dir`, or with `npm run build`, it builds to the clone's `dist`.
+
 ### Why do I see a blank screen when I run my game?
 
 If you are seeing a blank screen, first try opening the dev tools console (F12 in most browsers).
@@ -208,13 +244,14 @@ Rename yours, keep your game's state inside an object or class, or use the ES mo
 
 ### Do I need a local server to run LittleJS games, and how do I set one up?
 
-Yes, this is a necessary step because web browsers just have protection from loading local files which includes images.
-So any JavaScript projects that load images like games must be opened from a local web server.
-Don't panic though, it's very easy to fix! 
+For most games, yes. Browsers do not let a page opened from a file on disk load images or ES modules, so a game that loads a tile sheet, or that imports the engine as a module, has to be opened through a local web server. A game in one HTML file that loads no images, like the Hello World in the README, runs straight from the file.
 
-If you are using [Visual Studio Code](https://code.visualstudio.com/) there is a [Live Preview Extension](https://marketplace.visualstudio.com/items?itemName=ms-vscode.live-server) that will handle this for you automatically.
+It is quick to set up. Any one of these does it:
 
-Another option is to setup a simple local web server like [http-server](https://www.npmjs.com/package/http-server) via npm.
+- **Node**: run `npx http-server` in your project's folder and open `http://localhost:8080`. To run the repository's examples, run it in the repository's root and open `http://localhost:8080/examples/`.
+- **Python**: run `python -m http.server` and open `http://localhost:8000`.
+- **[Visual Studio Code](https://code.visualstudio.com/)**: the [Live Preview extension](https://marketplace.visualstudio.com/items?itemName=ms-vscode.live-server) serves the folder you have open.
+- **Vite**: `npm run dev` in a project made from the [Vite starter](#how-do-i-use-vite-with-littlejs) is a server already.
 
 ### Which browsers does LittleJS run in?
 
@@ -252,7 +289,7 @@ engineInit(gameInit, gameUpdate, gameUpdatePost, gameRender, gameRenderPost, ['t
 
 A few common categories of settings:
 
-- **Canvas** — `setCanvasFixedSize`, `setCanvasMaxSize`, `setCanvasMinAspect`, `setCanvasPixelated`, `setCanvasPixelRatio`
+- **Canvas** — `setCanvasFixedSize`, `setCanvasMaxSize`, `setCanvasMinAspect`, `setCanvasMaxAspect`, `setCanvasPixelated`, `setCanvasPixelRatio`
 - **Rendering** — `setGLEnable`, `setTilesPixelated`, `setCanvasClearColor`
 - **Physics** — `setGravity`, `setObjectDefaultDamping`, `setObjectDefaultRestitution`, `setEnablePhysicsSolver`
 - **Audio** — `setSoundEnable`, `setSoundVolume`, `setSoundDefaultRange`
@@ -283,7 +320,7 @@ Plugins are self-contained features that live alongside the engine but aren't pa
 | `tweakables.js` | A debug panel to change values live while the game runs, press 9 with the debug overlay open |
 | `medalSystem.js` | Achievement / medal tracking with popup notifications |
 | `newgrounds.js` | Newgrounds.io integration (medals held on the server, scoreboards, cloud saves, events) |
-| `wavedash.js` | Wavedash integration (achievements, leaderboards, cloud saves, stats, presence), the same shape as the Newgrounds one |
+| `wavedash.js` | Wavedash integration (achievements, leaderboards, cloud saves, stats, presence); medals and cloud saves the same shape as the Newgrounds one, scores its own |
 | `audioEffects.js` | Web Audio effects like filter, reverb, delay, distortion and compressor, for a group of sounds or everything |
 | `drawUtilities.js` | Higher-level drawing helpers like nine-slice and three-slice |
 | `render3dVoxels.js` | `VoxelMap`, a 3D grid of blocks that draws itself and that objects collide with |
@@ -292,6 +329,7 @@ Plugins are self-contained features that live alongside the engine but aren't pa
 | `render3dEditor.js` | The free camera and the 3D level editor, in debug builds only |
 | `sceneSystem.js` | Scenes as plain objects, switched with `setScene` |
 | `parallax.js` | `ParallaxLayer`, a background that follows the camera at its own depth and repeats |
+| `camera.js` | `FollowCamera`, a 2D camera that follows a target smoothly, with a dead zone, look ahead and bounds |
 | `particleEffects.js` | A library of ready made particle effects, and their designer's file format |
 
 This self-contained design means the community can also ship plugins independently of the main repo — you can write your own plugin as just a JavaScript file that uses the engine's public API.
@@ -388,6 +426,52 @@ Then zip up your game folder for itch.io or push to GitHub Pages.
 
 **For size coding competitions** like js13kGames, see the [js13k branch](https://github.com/KilledByAPixel/LittleJS/tree/js13k) which provides a build that fits in 7KB zipped.
 
+### How do I make a standalone game, like an exe?
+
+A LittleJS game is a web page, so it becomes a desktop program by putting it in a wrapper that opens the page in a window of its own. [Electron](https://www.electronjs.org) is the most used one, and it takes very little. In your game's folder, beside its `index.html`, install it:
+
+```
+npm init -y
+npm install --save-dev electron @electron/packager
+```
+
+Add a file, `electron.js`, that opens the game in a window. It serves the game's folder to the window as `app://`, the way a web server would: a page opened straight from a file can not load everything, Box2D's `box2d.wasm.wasm` for one.
+
+```javascript
+const { app, BrowserWindow, protocol, net } = require('electron');
+const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+
+// the game's files, served to the window as app://game/...
+protocol.registerSchemesAsPrivileged([{scheme: 'app',
+    privileges: {standard: true, secure: true, supportFetchAPI: true, stream: true}}]); // stream, for video and audio
+
+app.whenReady().then(()=>
+{
+    protocol.handle('app', (request)=>
+    {
+        const file = path.join(__dirname, decodeURIComponent(new URL(request.url).pathname));
+        return net.fetch(pathToFileURL(file).toString());
+    });
+    const mainWindow = new BrowserWindow({width: 1280, height: 720});
+    mainWindow.setMenu(null);                     // no menu bar
+    mainWindow.loadURL('app://game/index.html');  // the game's page
+    //mainWindow.setFullScreen(true);
+});
+
+app.on('window-all-closed', ()=> app.quit());
+```
+
+And point `package.json` at it:
+
+```json
+"main": "electron.js"
+```
+
+`npx electron .` runs the game in its window, and `npx @electron/packager . --overwrite` builds a folder with the program in it, an exe on Windows, for the system it is run on. That folder is what you zip for itch.io or upload to Steam.
+
+The game needs no changes: use the release build of the engine as for the web, and keep file paths relative. In a Vite project, whose `package.json` has `"type": "module"`, name the file `electron.cjs` (and point `"main"` at it), run `npm run build`, and serve the built `dist` folder: `path.join(__dirname, 'dist', ...)`. The program is large, 100 MB or more, since Electron carries a whole browser with it; the engine is a small part of that, and in the game itself the music and images take most of the space. [Tauri](https://tauri.app) is a wrapper that uses the browser already on the player's machine, for a far smaller program, at the cost of the game running in whichever browser that is.
+
 ### How do I shrink my game for js13kGames?
 
 LittleJS has a dedicated [js13k branch](https://github.com/KilledByAPixel/LittleJS/tree/js13k) that builds to about 7KB zipped, leaving most of the 13KB budget for your game. A few practical tips for hitting tiny sizes:
@@ -397,7 +481,7 @@ LittleJS has a dedicated [js13k branch](https://github.com/KilledByAPixel/Little
 - **Lean on built-ins to avoid asset files**: `Sound` with ZzFX parameters generates sound effects from a tiny array, and built-in shape drawing avoids shipping image assets.
 - **Use a packer**: the js13k branch is set up to compress the final bundle with Roadroller or a similar packer. Check the branch's build script for the current toolchain.
 
-For normal production (non-13KB) builds, the engine ships `dist/littlejs.release.js` (asserts stripped, about 1.6 MB with every plugin and its comments) and `dist/littlejs.min.js` (minified, about 450 KB, about 135 KB gzipped). A bundler like Vite leaves out the plugins a game does not use, which makes a small game far smaller.
+For normal production (non-13KB) builds, the engine ships `dist/littlejs.release.js` (asserts stripped, about 1.9 MB with every plugin and its comments) and `dist/littlejs.min.js` (minified, about 540 KB, about 165 KB gzipped). A bundler like Vite leaves out the plugins a game does not use, which makes a small game far smaller.
 
 ---
 
@@ -415,6 +499,21 @@ LittleJS works best when your tile sheet is broken up into grids of tiles becaus
 
 ```javascript
 drawTile(vec2(21,5), vec2(4.5), tile(3,128));
+```
+
+An image that fails to load does not stop the game: the engine prints a warning and leaves an empty texture with a size of 0. Every image passed to `engineInit` has loaded or failed before `gameInit` runs, so check there:
+
+```javascript
+const images = ['tiles.png', 'player.png'];
+
+function gameInit()
+{
+    const failed = images.filter((src, i)=> !textureInfos[i].size.x);
+    if (failed.length)
+        showLoadError(failed); // your own handling, with the files that failed
+}
+
+engineInit(gameInit, gameUpdate, gameUpdatePost, gameRender, gameRenderPost, images);
 ```
 
 Once loaded, the underlying images are available via `textureInfos[0].image`, `textureInfos[1].image`, etc. This is useful for tasks like reading pixel data to generate a level — the [Level Editor short](https://killedbyapixel.github.io/LittleJS/examples/?example=Level%20Editor) loads a level from data instead, and [examples/module/game.js](examples/module/game.js) builds one from a string.
@@ -460,7 +559,7 @@ this.tileInfo = tile(3, 16); // now showing tile index 3
 **For frame-based animation**, store a base `TileInfo` and use `.frame(n)` to offset along the row:
 
 ```javascript
-const baseSprite = tile(2, 16);
+const baseSprite = tile(2, 16); // in gameInit or later, once the images have loaded, as every tile() call
 this.tileInfo = baseSprite.frame(animationFrame); // 0, 1, 2... walks to the right
 ```
 
@@ -483,22 +582,32 @@ That's called tile bleeding — pixels from one tile blend into a neighboring ti
 Use `SpriteAnimation`, which steps through frames laid out left-to-right on your sprite sheet, and can loop, play once or ping-pong, pausing with the game:
 
 ```javascript
-const walk = new SpriteAnimation(tile(0, 16), 4, .1); // four frames, a tenth of a second each
-const attack = new SpriteAnimation(tile(4, 16), 3, .05).play(); // once, then holds the last frame
+// in the object's constructor, made in gameInit or later, once the images have loaded
+this.walk = new SpriteAnimation(tile(0, 16), 4, .1); // four frames, a tenth of a second each
+this.attack = new SpriteAnimation(tile(4, 16), 3, .05).play(); // once, then holds the last frame
 
 // in update()
+const {walk, attack} = this;
 this.tileInfo = (attack.isDone ? walk : attack).tileInfo;
+```
+
+The frame time can also be a list, one time for each frame. For art from Aseprite, `atlasAnimation` makes the animation from the sheet loaded with `loadAtlas`, with each frame's time and the tag's direction as drawn:
+
+```javascript
+const atlas = loadAtlas('hero.png', 'hero.json'); // in gameInit
+await spritesReady();
+this.attack = atlasAnimation(atlas, 'attack').play(); // in the constructor
 ```
 
 To do it by hand, use the `TileInfo.frame(n)` method to offset along the row of frames from a base sprite:
 
 ```javascript
-// store the base sprite (the first frame of the animation)
-const playerSprite = tile(0, 16);
+// store the base sprite (the first frame of the animation), in the constructor, made in gameInit or later
+this.playerSprite = tile(0, 16);
 
 // inside update(), advance the frame based on time
 const animationFrame = Math.floor(time * 10) % 4; // 4-frame loop at 10 FPS
-this.tileInfo = playerSprite.frame(animationFrame);
+this.tileInfo = this.playerSprite.frame(animationFrame);
 ```
 
 `time` is a global updated by the engine each frame (in seconds). The `% 4` keeps the index inside the 4 frames you actually drew on the sheet — adjust to match your animation length.
@@ -506,14 +615,127 @@ this.tileInfo = playerSprite.frame(animationFrame);
 ### How do I control the camera in LittleJS?
 
 LittleJS uses a world space rendering system, so objects can move independently of the camera.
-The camera is easy to control using cameraPos and cameraScale, which indicate the world space position and how many pixels is equivalent to one world unit.
-The default cameraScale is 32 while the default cameraPos is just the origin.
+The camera is `cameraPos`, its position in the world, and `cameraScale`, how many pixels one world unit is.
+The default cameraScale is 32 while the default cameraPos is the origin.
 It is also possible to draw using screen space pixel coordinates by passing in true as the screenSpace parameter to most drawing functions.
 
 ```javascript
 setCameraPos(vec2(22,5)); // move camera to world position (22,5)
 setCameraScale(20);  // zoom camera to 20 pixels per world unit
 ```
+
+To follow the player, make a `FollowCamera` and it sets `cameraPos` for you each frame, after the objects have moved:
+
+```javascript
+const camera = new FollowCamera(player, .2); // catch up over about .2 seconds
+camera.deadZone = vec2(4, 2);    // the player moves this far before the view does
+camera.lookAhead = vec2(3, 0);   // show more of the way the player is going
+camera.boundsMin = vec2(0, 0);   // keep the view over the level
+camera.boundsMax = levelSize;
+```
+
+`cameraShake(amount)` shakes the view for a hit or an explosion and fades by itself, with or without a camera object. The [Camera Shake](https://killedbyapixel.github.io/LittleJS/examples/?example=Camera%20Shake) and [Platform Physics](https://killedbyapixel.github.io/LittleJS/examples/?example=Platform%20Physics) examples show both.
+
+### How do I add lights and shadows to a 2D game?
+
+The light system plugin darkens the scene and lets lights add back into it. Make the plugin in `gameInit`, set how dark it is with no light, and make lights:
+
+```javascript
+new LightSystemPlugin;
+lightSystem.ambientColor = hsl(.6, .5, .2);         // the scene with no light on it
+const lamp = new Light(vec2(5, 5), 12, hsl(.1, 1, .6)); // pos, radius, color
+lightSystem.shadows = true;                         // objects block the light
+```
+
+A `Light` is an engine object, so it can be moved, attached to another object with `addChild`, and destroyed. There is also a `DirectionalLight` for a sun with long shadows, cones and gels for spotlights, and normal maps. See the [Light System](https://killedbyapixel.github.io/LittleJS/examples/?example=Light%20System), [Light Shadows](https://killedbyapixel.github.io/LittleJS/examples/?example=Light%20Shadows) and [Normal Maps](https://killedbyapixel.github.io/LittleJS/examples/?example=Normal%20Maps) examples.
+
+### Can I make a 3D game with LittleJS?
+
+Yes. LittleJS has a 3D renderer of its own, a set of plugins included in every build, that draws into the same canvas as your 2D game. A 3D object is an `EngineObject3D`, with the same update, physics, children and timers as a 2D one. Make the plugin in `gameInit`:
+
+```javascript
+function gameInit()
+{
+    new Render3DPlugin;
+    render3D.setSky(hsl(.6,.5,.4), hsl(.6,.5,.8)); // the sky's colors, top and horizon
+    render3D.shadows = true;
+    new CameraControl3D(vec3(0,1,0), 15, .3);      // an orbit camera: drag to turn, wheel to zoom
+
+    // a floor and a spinning cube
+    new EngineObject3D(vec3(), buildGrid(vec2(30)));
+    const cube = new EngineObject3D(vec3(0,1.5,0), render3D.boxMesh);
+    cube.scale3D = vec3(3);
+    cube.color = hsl(.55,.8,.6);
+    cube.angleVelocity3D = vec3(0, .01, 0);
+}
+```
+
+Y is up, as in 2D. From there it has shape builders, OBJ and glTF models, terrain, voxels, lights, shadows, particles, custom shaders and a 3D level editor. The examples in the 3D section of the [example browser](https://killedbyapixel.github.io/LittleJS/examples/?example=3D%20Basics) each show one of them, starting with 3D Basics, and [REFERENCE.md](REFERENCE.md) has a "Coming from three.js" section. 2D drawing still works over the 3D scene, for a HUD. If you would rather render with [Three.js](https://threejs.org), the `threejs.js` plugin does that with LittleJS running the game.
+
+Objects are the usual way to draw, but there is a direct way too, like `drawTile` in 2D: an object can override `render3D()` and call `render3D.drawMesh(mesh, matrix)`, `drawBox`, `drawSphere` and the rest there, and with no objects at all the same calls go in a function set as `render3D.onRenderOpaque`, as the [3D Drawing](https://killedbyapixel.github.io/LittleJS/examples/?example=3D%20Drawing) example does.
+
+### How do I move the 3D camera myself?
+
+The 3D camera is `render3D.camera`, a position and a rotation you can set at any time, and wherever they are when the frame draws is the view:
+
+```javascript
+function gameUpdate()
+{
+    // circle a point, always looking at it
+    const camera = render3D.camera;
+    camera.pos = vec3(sin(time)*10, 5, cos(time)*10);
+    camera.lookAt(vec3(0, 1, 0)); // or set camera.rotation = vec3(pitch, yaw, roll), in radians
+}
+```
+
+`camera.follow(target, offset, percent)` chases something: it moves the camera toward `target + offset` and then points it at the target. The offset is a position, not a rotation, so `vec3(0, 9, 16)` sits 9 units above the target and 16 behind it, and the camera turns by itself to look at the target from there. What the camera looks at is in the middle of the screen, so to have the player lower on screen, follow a point above the player:
+
+```javascript
+// in gameUpdatePost, after the player moved this frame, or it aims at where the player was
+const lookPoint = player.pos3D.add(vec3(0, 3, 0)); // raise it to push the player lower
+render3D.camera.follow(lookPoint, vec3(0, 9, 16), .1);
+```
+
+`CameraControl3D`, `FirstPersonCamera3D` and `ThirdPersonCamera3D` are ready-made cameras that set `render3D.camera` every frame, after your update. To move the camera yourself, do not make one of them, or destroy it, or it overwrites what you set. The [3D First Person](https://killedbyapixel.github.io/LittleJS/examples/?example=3D%20First%20Person) and [3D Third Person](https://killedbyapixel.github.io/LittleJS/examples/?example=3D%20Third%20Person) examples use them, and the [3D Dodge Game](https://killedbyapixel.github.io/LittleJS/examples/?example=3D%20Dodge%20Game) uses `follow`.
+
+### How do I bring a model and its materials in from Blender?
+
+Export it as glTF, a `.glb` file, and load it with the glTF plugin:
+
+```javascript
+const model = await loadGLTF('ship.glb');          // in an async gameInit
+const ship = model.createObject(vec3(0, 1, 0));    // an object with a child for each part
+ship.play('fly');                                  // its animation, by name or number
+```
+
+The file carries the parts and how they are arranged, the geometry, the animations, skinned characters included, and a description of each material. LittleJS draws that material with its own lit shader, which is much simpler than Blender's Principled BSDF, so only part of a material crosses over.
+
+What comes across:
+- Base color, as a color or an image texture
+- A normal map
+- Emission, as a color or a texture, with its strength
+- Roughness as one number for the whole material, which sets how shiny it is
+- Alpha: opaque, cut out (alpha clip) or blended
+
+What does not:
+- A roughness map, which varies the roughness across the surface, and metallic and ambient occlusion maps; metalness is not read at all
+- Anything procedural: noise, color ramps, math nodes. glTF can not hold a node graph, so bake those to image textures before exporting
+- Subsurface, sheen, clearcoat and the other extras
+- Volumes. For fog use the engine's own, `render3D.setFog(fogStart, fogEnd, fogColor)`
+
+So build a material from a base color texture, a normal map, an emission map and one roughness value, and bake anything fancier into those textures. After loading, each object can still be changed in code, with `color`, `roughness`, `specular`, `reflectivity` and `emissive`, and a `Shader` of your own gives a look the built-in one does not have. The [3D Mesh](https://killedbyapixel.github.io/LittleJS/examples/?example=3D%20Mesh), [3D Materials](https://killedbyapixel.github.io/LittleJS/examples/?example=3D%20Materials) and [3D Shaders](https://killedbyapixel.github.io/LittleJS/examples/?example=3D%20Shaders) examples show these.
+
+### How do I save a mesh as a glTF file?
+
+`saveGLB` writes a mesh as a `.glb` file, the binary form of glTF, which Blender, other engines and `loadGLTF` open:
+
+```javascript
+const mesh = buildTorus(2, .5);                   // a mesh you built
+saveGLB(mesh, 'ring', tile(10), hsl(.6, .8, .5)); // downloads ring.glb, its tile and color in the file
+saveGLB(bakeObjects3D(), 'level');                 // the whole scene as one model
+```
+
+The file holds the points, normals, uvs and vertex colors, and the tile, cut from its sheet as an image of its own; a tile's see through pixels are cut out of the mesh, as the 3D pass draws it, so a solid tile makes a solid model. `bakeObjects3D` puts each object's mesh where it is in the world, with its tint, and makes a part for each tile, so a scene of a few tiles is a few parts. It takes the objects' children, a glTF model's parts as they are posed and a voxel map's blocks too. An `InstancedMesh3D` is left out, and so is a `MeshCollider`, which draws nothing. `exportGLB` gives the file's bytes instead, to send or keep. The [3D Mesh Operations](https://killedbyapixel.github.io/LittleJS/examples/?example=3D%20Mesh%20Operations) and [3D Voxels](https://killedbyapixel.github.io/LittleJS/examples/?example=3D%20Voxels) examples build things worth saving.
 
 ### How do I use post-processing shaders?
 
@@ -540,7 +762,7 @@ The shader gets these uniforms automatically:
 - `iChannel0` (`sampler2D`) — the rendered game frame
 - `iChannel1` (`sampler2D`) — the shader's own output from the previous frame, when `feedbackTexture` is on
 - `iResolution` (`vec3`) — canvas width, height, and `1`
-- `iTime` (`float`) — seconds since engine start
+- `iTime` (`float`) — the game's `time` in seconds, which stops while the game is paused
 
 The constructor has two optional positional arguments after the shader source:
 
@@ -567,15 +789,19 @@ sound_click.play(pos, volume, pitch); // play a sound
 
 ### How do I play music?
 
-Load an mp3 or ogg file with the regular `Sound` class and play it with `playMusic`, which loops by default.
+Load an mp3 or ogg file with the regular `Sound` class and play it with `playMusic`, which loops by default. A file loads in the background, and a sound that has not loaded yet plays nothing, so play it from the callback the `Sound` calls once it has loaded, or failed to, which `isLoaded()` tells apart.
 
 ```javascript
-// load an mp3/ogg and loop it
-const track = new Sound('music.mp3');
-const trackInstance = track.playMusic(1, true); // volume, loop
+// load an mp3/ogg and loop it once it has loaded
+let trackInstance;
+const track = new Sound('music.mp3', undefined, undefined, undefined, (sound)=>
+{
+    if (sound.isLoaded())
+        trackInstance = sound.playMusic(1, true); // volume, loop
+});
 ```
 
-Music pauses automatically when the tab loses focus (audio context suspends) and resumes when it comes back. `playMusic` returns a `SoundInstance`; keep it and call `trackInstance.stop()` to halt playback.
+Music pauses automatically while the page is hidden, another tab shown or the window minimized, and resumes when it comes back; `setSoundPauseWhenBlurred(true)` pauses it when the window loses focus too. `playMusic` returns a `SoundInstance`; keep it and call `trackInstance?.stop()` to halt playback, the `?.` for when it has not started.
 
 ### Why doesn't my audio play until the user clicks something?
 
@@ -600,14 +826,14 @@ The `texture` argument defaults to `0`, so single-image projects can ignore it. 
 
 ### How can I check if an object is on screen?
 
-You can use the `isOverlapping` function to check the object against the camera's viewable window. For culling you might want to enlarge the object size slightly to account for attached objects or rotation — I usually do `this.size.scale(2)`.
+Use `isOnScreen(pos, size)`, which checks a circle around the object against the screen, the camera's turn included. For culling you might want to enlarge the object size slightly to account for attached objects — I usually do `this.size.scale(2)`.
 
 ```javascript
-if (!isOverlapping(this.pos, this.size, cameraPos, getCameraSize()))
+if (!isOnScreen(this.pos, this.size))
     return;
 ```
 
-`getCameraSize()` returns the viewable window in world units (canvas pixel size divided by `cameraScale`).
+Comparing the object's box with `cameraPos` and `getCameraSize()` through `isOverlapping` works only while the camera is not turned: `getCameraSize()` is the view's width and height, not turned with `cameraAngle`.
 
 ---
 
@@ -632,6 +858,8 @@ Keyboard keys are identified by `KeyboardEvent.code` strings (e.g. `'KeyA'`, `'S
 
 Touch input is routed to the mouse functions automatically — `mouseIsDown(0)`, `mouseWasPressed(0)`, and `mousePos` all work with a finger tap on the canvas. Games written for mouse usually work on mobile without code changes.
 
+A second finger is a pinch, not a second press: it turns `mouseWheel` by how far the fingers moved apart or together (`touchPinch` has the amount), the mouse goes between them, and the button the first finger pressed lets go, so a game that zooms with the wheel zooms with a pinch too. A game with its own use for two fingers calls `setTouchPinchWheel(false)`.
+
 For games that need movement and multiple buttons, enable the built-in on-screen gamepad:
 
 ```javascript
@@ -640,7 +868,33 @@ setTouchGamepadEnable(true);
 
 Once enabled, an analog stick and face buttons appear on touch devices, and the regular gamepad input functions (`gamepadIsDown`, `gamepadStick`) work normally — so the same code can drive both a physical gamepad and the touch overlay. Customization helpers like `setTouchGamepadSize`, `setTouchGamepadAnalog`, `setTouchGamepadButtonCount`, and `setTouchGamepadAlpha` let you tune the appearance.
 
+To draw an icon of your own on a button, like one that changes with what the button does, `touchGamepadButtonPos(button)` gives the button's center and size in screen pixels and how visible the gamepad is, so the icon stays centered whatever the layout and screen:
+
+```javascript
+// in gameRenderPost
+const b = touchGamepadButtonPos(0); // 0 is the right side's first button
+if (b && b.alpha)
+{
+    const color = hsl(0, 0, 1, b.alpha / touchGamepadAlpha); // fades with the buttons
+    drawTile(b.pos, vec2(b.size * .6), actionIcon, color, 0, false, undefined, glEnable, true);
+}
+```
+
 You can also branch behavior on `isTouchDevice` if you need to detect touch hardware explicitly.
+
+### Why does a click on a UI button also act in the game?
+
+The UI system and the game read the same mouse. Before acting on a click in the world, check that it is not one the UI took: in `gameUpdate`, `uiSystem.isMouseOverUI()` is true while the mouse is over a UI object.
+
+```javascript
+function gameUpdate()
+{
+    if (mouseWasPressed(0) && !uiSystem.isMouseOverUI())
+        shootAt(mousePos);
+}
+```
+
+To act when a press is let go, `uiSystem.isPressOverUI(button)` says the press began over the UI, through the frame it is let go, so a press begun on a button and let go off it is not read as a click in the world either. The UI reads the mouse after `gameUpdate`, so on the frame of a press it is set in `gameUpdatePost`, not before.
 
 ### How do I create and update game objects?
 
@@ -732,24 +986,81 @@ For raycasting against the tile collision map (line-of-sight checks, hitscan wea
 
 ### How can I load a 2D level map?
 
-There are two parts that work together to make 2D level maps in LittleJS.
-The tileCollision system is an array of values that correspond to each tile in the map.
-The built in physics system can resolve collisions against this tile map very quickly.
-For the visual side of things, there is a class called TileLayer which can be used in conjunction with tileCollision.
-The TileLayer system works by pre-rendering the entire level to a texture so it can be drawn extremely fast each frame.
-It is also possible to have multiple TileLayers for foreground and background layers.
-[The platformer example shows a basic example of how to load data that was exported from an external editor.](https://killedbyapixel.github.io/LittleJS/examples/platformer/)
+A level is made of tile layers. A `TileCollisionLayer` is a grid of tiles drawn once into a texture, so a whole level costs one draw a frame, with a grid of collision values the physics tests objects against. A level can have several layers, for a background and a foreground.
+
+The quickest way to make one is from a file. `tileLayersLoad` reads a map in [Tiled](https://www.mapeditor.org/)'s JSON format and makes its layers:
+
+```javascript
+async function gameInit()
+{
+    const map = await fetchJSON('level.json');
+    // the map, the tile sheet's tiles, render order, and which layer is solid
+    const layers = tileLayersLoad(map, tile(0, 16), 0, 'Collision');
+    objectLayersLoad(map); // make the map's objects, see below
+}
+```
+
+The map can come from Tiled, from the built-in level editor (see the next answer), or from [LDtk](https://ldtk.io/) through `tileLayersFromLDtk(project, level)`, which turns an LDtk level into the same kind of map.
+
+A map's object layers place your game's own objects. Name each type once with `objectLayersAddType`, and `objectLayersLoad` makes one for every object of that name in the map:
+
+```javascript
+objectLayersAddType('Enemy', Enemy, {health: 3}); // made with new Enemy(pos), then its properties are set
+```
+
+The type is the object's Class in Tiled, not its Name. A tile object is placed by its bottom left corner and a rectangle by its top left corner, as Tiled keeps them, so snap a rectangle to a cell and move to its middle in the constructor if you want it centered.
+
+You can also build a layer in code with `setData` and `setCollisionData`, as the [Tile Layer](https://killedbyapixel.github.io/LittleJS/examples/?example=Tile%20Layer) example does. The [Level Editor](https://killedbyapixel.github.io/LittleJS/examples/?example=Level%20Editor) example loads a map with objects, and the [platformer](https://killedbyapixel.github.io/LittleJS/examples/platformer/) is a whole game built on one.
+
+### How do I use the level editor?
+
+The debug build has a level editor that edits your game's level while the game is paused. Press `Esc` for the debug overlay, then `0`. Paint tiles with the left button, pick one with a right click, and place and move objects on an object layer; `?` lists every key. Press `Esc` to play what you made and again to go back to editing.
+
+The editor changes the map your game gave `tileLayersLoad`. Every change is autosaved in the browser and comes back after a reload, and Save writes the map as Tiled JSON, the file your game loads, which Tiled can open too. A game with a 3D level gets the 3D level editor on the same key.
+
+A few hooks tell the editor about your game: `levelEditor.onTile` for what a painted tile does, `onRestart` to rebuild the level, and `objectLayersAddType` for the objects it can place. [EDITOR.md](EDITOR.md) is the guide to making it your own game's editor, with your own keys, buttons and tools. None of the editor is in the release builds.
 
 ### Can I use physics with LittleJS?
 
-Yes! LittleJS comes with a robust game physics system included and [also a plugin using Box2D.](https://killedbyapixel.github.io/LittleJS/examples/box2d/)
-The platformer example includes a character object class that can be used as a starting point for advanced platforming physics.
+Yes! LittleJS comes with a fast arcade physics system. Call `setCollision()` on an `EngineObject` and it moves by its `velocity`, falls with `gravity`, and collides with tile layers and other solid objects. A few properties tune each object:
+
+- `mass` — 0 makes it static, like a wall or a moving platform that nothing pushes
+- `restitution` — how much speed it keeps at a bounce, 0 to 1
+- `damping` and `friction` — how fast it slows in the air and along the ground
+- `gravityScale` — how much gravity pulls it, 0 for none
+- `isBullet` — sweeps its move so a small fast object never passes through a wall
+
+Velocity and gravity are in world units per frame, at 60 frames a second, so a velocity of `.1` is 6 units a second. The [Physics](https://killedbyapixel.github.io/LittleJS/examples/?example=Physics) and [Platform Physics](https://killedbyapixel.github.io/LittleJS/examples/?example=Platform%20Physics) examples show these, with one-way platforms and lifts, and the platformer example has a character class to start from.
+
+The arcade physics resolves each object in turn, once a frame, so a stack of more than two or three boxes with mass depends on the order they update in: listed from the top down, a stack can sink into itself a little, or come apart when what it stands on drops away. A floor, a crate on a box, a player on a platform are fine; for a game about stacking, use Box2D.
+
+For realistic physics, with turning bodies, joints and stacks that hold, there is [a plugin using Box2D.](https://killedbyapixel.github.io/LittleJS/examples/box2d/)
+
+### How do I make slopes or diagonal tiles?
+
+The 2D arcade physics is boxes only: every object and every solid tile is an upright box, so it has no slopes. In 3D, a `HeightMap` and a `MeshCollider` have slopes: a body walks up ground within its `groundAngle` of level and slides down steeper ground, and raises `groundAngle` to walk steeper ramps. For 2D slopes use the Box2D plugin. Keep tiles for most of the level, where a `Box2dTileLayer` gives the solid tiles their collision, and place a triangle wherever you want a slope:
+
+```javascript
+// a 45 degree slope rising to the right, its corner at pos
+const slope = new Box2dStaticObject(pos);
+slope.addPoly([vec2(0, 0), vec2(1, 0), vec2(1, 1)]);
+```
+
+For ground of any shape, a static object can take a line of points instead, with `addEdgeList`, or `addEdgeLoop` for a closed shape, which traces the surface as one line with no seams between tiles for a player to catch on. The points are in the object's own space. The [Box2D Tile Layer](https://killedbyapixel.github.io/LittleJS/examples/?example=Box2D%20Tile%20Layer) and [Box2D Platformer](https://killedbyapixel.github.io/LittleJS/examples/?example=Box2D%20Platformer) examples are good starting points.
 
 ### How do I add particle effects to my game?
 
-[There is a particle system designer that is useful for experimenting with particle designs.](https://killedbyapixel.github.io/LittleJS/examples/particles/)
+The quickest way is the library of ready made effects. One line makes one, sized and colored for the use:
 
-You can create a particle system in code using the ParticleEmitter object.
+```javascript
+particleEffect('explosion', pos);                     // a one-shot that ends itself
+const fire = particleEffect('fire', pos, {scale: 3}); // goes on until fire.destroy()
+particleEffect('sparks', pos, {hue: .5, emitRate: 200}); // any emitter setting by name
+```
+
+The [Particle Effects](https://killedbyapixel.github.io/LittleJS/examples/?example=Particle%20Effects) example shows every effect in the library.
+
+For an effect of your own, [the particle system designer](https://killedbyapixel.github.io/LittleJS/examples/particles/) lets you design one and copy its code. That code makes a `ParticleEmitter`, which you can also write by hand:
 
 ```javascript
 // fire particle system
@@ -764,6 +1075,8 @@ new ParticleEmitter(
     .5, 0, 1, 0, 1e9      // randomness, collide, additive, colorLinear, renderOrder
 );
 ```
+
+An emitter is an engine object: attach it to another object with `addChild` and it follows, and an `emitTime` of 0 keeps it going until it is destroyed.
 
 ### How do I use timers?
 
@@ -795,6 +1108,58 @@ const uiFade = new Timer(.5, true); // useRealTime = true
 
 Real-time timers track `timeReal` instead of `time` — unaffected by pause or time scale. You can also flip an existing timer between modes with `timer.setUseRealTime(true)` while it's unset.
 
+### How do I make a title screen, a menu and game over?
+
+Make each a scene, an object with the hooks it needs, and switch with `setScene`, which leaves the current one, destroys every object that is not `persistent` and enters the next. Buttons come from the UI plugin, made once in `gameInit`. UI objects are not objects of the scene and stay after `setScene`, so a scene that makes them ends them in its `leave`:
+
+```javascript
+const titleScene =
+{
+    enter()
+    {
+        const play = new UIButton(vec2(0, 60), vec2(200, 60), 'Play');
+        play.onClick = ()=> setScene(gameScene);
+    },
+    leave() { uiSystem.destroyObjects(); }, // or the Play button stays on screen in the game
+    renderPost() { drawTextScreen('My Game', mainCanvasSize.scale(.5).add(vec2(0, -80)), 80); },
+};
+const gameScene = { enter() { new Player(vec2()); } };
+
+function gameInit()
+{
+    new UISystemPlugin;
+    setScene(titleScene);
+}
+```
+
+Setting the current scene again restarts it. From a Box2D contact callback `setScene` waits for the physics step to end, so it is the safe way to restart when the player touches spikes, and two contacts in one step, as a body and its foot sensor make, restart once. The [Scenes](https://killedbyapixel.github.io/LittleJS/examples/?example=Scenes) example is a title, the game and game over, and [UI System](https://killedbyapixel.github.io/LittleJS/examples/?example=UI%20System) shows the buttons, sliders and checkboxes.
+
+### How do I pause the game?
+
+`setPaused(true)` stops the objects, physics and `gameUpdate`; `gameUpdatePost` and the render hooks keep running, so a pause menu can still be drawn and clicked, and `paused` says whether it is on:
+
+```javascript
+function gameUpdatePost()
+{
+    if (keyWasPressed('KeyP'))
+        setPaused(!paused);
+}
+```
+
+In a debug build Escape is the debug key, which opens the debug overlay, so a pause on Escape opens that too. Pick another key for the debugger with `setDebugKey('Backquote')`, or none with `setDebugKey('')`, before `engineInit`; a release build has no debug key. A tween or timer with `useRealTime` keeps going while paused.
+
+### How do I animate a value smoothly, like a fade or a slide?
+
+A tween moves a value from one end to another over a time, along an easing curve. `tweenProperty` tweens a property of an object by its path:
+
+```javascript
+tweenProperty(player, 'pos.y', 0, 3, .5).setEase(Ease.OUT(Ease.SINE)); // rise and slow down
+tweenProperty(sprite, 'color', WHITE, CLEAR_WHITE, 1).then(()=> sprite.destroy()); // fade out, then go
+tweenProperty(coin, 'size', vec2(1), vec2(1.2), .3).pingPong(); // pulse for ever, a UI object's size is in pixels
+```
+
+An ease is a curve, as `Ease.SINE`; `Ease.OUT` and `Ease.IN_OUT` make one from another, and `Ease.POWER(n)` is the curve x to the power n. A tween on an object stops when the object is destroyed, and `tweenStopAll()` stops every tween, as a restart should. The [Tween](https://killedbyapixel.github.io/LittleJS/examples/?example=Tween) and [Tween Advanced](https://killedbyapixel.github.io/LittleJS/examples/?example=Tween%20Advanced) examples show more.
+
 ### How do I save and load game state?
 
 LittleJS has built-in helpers for localStorage-backed save data — no need to roll your own JSON serialization:
@@ -807,7 +1172,7 @@ const saveData = readSaveData('MyGame', { highScore: 0, level: 1 });
 writeSaveData('MyGame', { highScore: 99999, level: 5 });
 ```
 
-The `saveName` should be unique per game so multiple LittleJS games on the same host don't collide. The data object must be JSON-serializable (no functions, no circular references). Under the hood these are thin wrappers around `localStorage` + `JSON.stringify` / `JSON.parse`.
+The `saveName` should be unique per game so multiple LittleJS games on the same host don't collide. The data object must be JSON-serializable (no functions, no circular references). A value whose default is a `vec2` or a Color, at the top level or inside an array or object, comes back as one, though JSON keeps only its numbers. A setting added to a nested default after a game saved comes back as its default, and an object saved as `null` comes back as its default, so give a value that may be none a `null` default, but not a `vec2` or a Color, which over a `null` default comes back as plain numbers, `{x, y}`, and has no methods: give it a `vec2` or Color default and a flag beside it, `{checkpoint: vec2(), hasCheckpoint: false}`, or rebuild it with `vec2(p.x, p.y)`. A `vec2` is rebuilt only where the default has one: points pushed onto a list that starts as `[]` come back as `{x, y}`, so rebuild them with `vec2(p.x, p.y)`. Under the hood these are thin wrappers around `localStorage` + `JSON.stringify` / `JSON.parse`.
 
 ### How do I use the medals (achievements) system?
 
@@ -837,6 +1202,11 @@ The plugin also supports [Newgrounds](https://www.newgrounds.com) scoreboards an
 
 In addition to your browser's built-in developer tools, LittleJS has its own debug overlay. Press `Esc` to show it — the overlay lists the available toggles and their number-key bindings, so you don't have to memorize them. `+` and `-` adjust the time scale, which is great for slowing tricky moments down or speeding past a slow section.
 
+Three bigger tools are on the overlay's keys too:
+- `9` shows the **tweakables panel**. Name a value with `tweak` and it gets a slider there, to tune it while the game runs. The [Tweakables](https://killedbyapixel.github.io/LittleJS/examples/?example=Tweakables) example shows how.
+- `0` opens the **level editor**, see [How do I use the level editor?](#how-do-i-use-the-level-editor)
+- `C` is the **free camera** of a 3D game: fly around the scene while the game runs on.
+
 **Debug draw functions** let you visualize state directly in the world without committing to permanent UI. They're drawn for one frame and only render in debug builds:
 
 ```javascript
@@ -856,14 +1226,13 @@ ASSERT(player.health > 0, 'player damaged below zero', player);
 LOG('spawned enemy at', pos);
 ```
 
----
-
 ### How do I record a smooth video of my game, like a trailer?
 
 A screen recorder such as OBS, the Xbox Game Bar or the macOS screen recorder is the quickest. For every frame at exactly 60 fps, even on a machine that cannot keep up, step the engine yourself and save each frame as an image: with `setEngineManualStep(true)` the game moves only when `engineStep` is called, one update of 1/60 of a second and its render, however long that takes.
 
 ```javascript
 // record a number of seconds of the game, one image every 1/60 of a second
+// call it from anywhere, gameUpdate too: it starts once the update is over, as engineStep can not run inside one
 function recordFrames(seconds)
 {
     setEngineManualStep(true);       // the engine moves only when engineStep is called
@@ -878,11 +1247,13 @@ function recordFrames(seconds)
         else
             setEngineManualStep(false); // back to real time
     };
-    next();
+    setTimeout(next);
 }
 ```
 
 The browser asks once to allow many downloads. The game plays slower than real time while it records, so this suits a scripted or replayed scene. Then make the video from the images, with ffmpeg for example: `ffmpeg -framerate 60 -i frame%05d.png -pix_fmt yuv420p trailer.mp4`.
+
+---
 
 ## Contribute to the FAQ
 If you have additional questions or think something should be added to this FAQ, please open an issue or pull request on the [LittleJS GitHub repository](https://github.com/KilledByAPixel/LittleJS).

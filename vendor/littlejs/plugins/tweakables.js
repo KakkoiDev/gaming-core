@@ -31,11 +31,12 @@ const tweakPathRegex = /^[A-Za-z_$][\w$]*(\.[A-Za-z_$][\w$]*)*$/;
 
 /** Options for a tweak
  *  @typedef {Object} TweakOptions
- *  @property {number} [min] - Lowest value on the slider, the slider shows when min and max are both set
- *  @property {number} [max] - Highest value on the slider
+ *  @property {number} [min] - Lowest value on the slider, the slider shows when min and max are both set; a value
+ *  typed lower is raised to it
+ *  @property {number} [max] - Highest value on the slider, and a value typed higher is lowered to it
  *  @property {number} [step] - Step for the slider and number box, a thousandth of the range by default
  *  @property {string} [label] - Name to show in place of the path, and the name it is saved by with an object
- *  @property {Object} [object] - Object the path is a field of, in place of a global, for an ES module game
+ *  @property {object} [object] - Object the path is a field of, in place of a global, for an ES module game
  *  @memberof Tweakables */
 
 /** Add a value to the tweakables panel, so it can be changed while the game runs
@@ -132,7 +133,10 @@ function tweakEngineDefaults()
 {
     if (!debug) return;
     tweakDivider('Engine');
-    tweakAdd('gravity', ()=> gravity, setGravity, (v)=> `setGravity(${v});`, {min: -.05, max: .05});
+    // Box2D takes gravity in units per second squared, the arcade physics per frame; called before Box2D is ready
+    // the range still takes in the gravity the game set, four times over
+    const range = typeof box2d !== 'undefined' && box2d ? 30 : max(.05, abs(gravity.x) * 4, abs(gravity.y) * 4);
+    tweakAdd('gravity', ()=> gravity, setGravity, (v)=> `setGravity(${v});`, {min: -range, max: range});
     tweakAdd('timeScale', ()=> timeScale, setTimeScale, (v)=> `setTimeScale(${v});`, {min: 0, max: 2});
     tweakAdd('cameraScale', ()=> cameraScale, setCameraScale, (v)=> `setCameraScale(${v});`,
         {min: 1, max: 128, step: 1});
@@ -163,7 +167,8 @@ function tweakAdd(name, get, set, toCode, options)
     tweakSaved ||= readSaveData(tweakSaveName(), {});
     const saved = tweakSaved[name];
     if (!saved) return;
-    if (tweakSaveText(saved.code) === tweakSaveText(tweakToSave(t.codeValue)))
+    // a value not of the tweak's type, a save edited by hand or from another version, is dropped as a changed one is
+    if (tweakSaveText(saved.code) === tweakSaveText(tweakToSave(t.codeValue)) && tweakSaveFits(type, saved.value))
         set(tweakFromSave(type, saved.value));
     else
     {
@@ -191,6 +196,12 @@ function tweakFromSave(type, v)
     return type === 'color' ? rgb(...v) : type === 'vector2' ? vec2(...v) : type === 'vector3' ? vec3(...v) : v;
 }
 function tweakSaveText(v) { return JSON.stringify(v); }
+function tweakSaveFits(type, v)
+{
+    const numbers = (n)=> isArray(v) && v.length === n && v.every(isNumber);
+    return type === 'color' ? numbers(4) : type === 'vector2' ? numbers(2) : type === 'vector3' ? numbers(3) :
+        type === 'number' ? isNumber(v) : typeof v === 'boolean';
+}
 
 // remember a tweak's value, or forget it when it is back to the code value
 function tweakSave(t)
@@ -207,7 +218,10 @@ function tweakSave(t)
 function tweakReset()
 {
     for (const t of tweakList)
-        t.set?.(tweakCopy(t.codeValue));
+    {
+        try { t.set?.(tweakCopy(t.codeValue)); }
+        catch { } // what it tweaks is gone, as a player set to undefined between levels
+    }
     tweakSaved = {};
     writeSaveData(tweakSaveName(), tweakSaved);
 }
@@ -275,8 +289,8 @@ function tweakPanelInit()
         'box-sizing:border-box;padding:8px;background:#111d;color:#eee;font:12px monospace;' +
         'border-radius:4px;z-index:9999');
 
-    // a click or touch on the panel is not the game's, a mouse up still goes on so a button can let go
-    for (const type of ['mousedown','wheel','touchstart','touchmove','touchend','touchcancel'])
+    // a click or touch on the panel is not the game's, a mouse up and a touch end still go on so a button can let go
+    for (const type of ['mousedown','wheel','touchstart','touchmove'])
         tweakPanel.addEventListener(type, (e)=> e.stopPropagation());
 
     tweakElement('div', tweakPanel, 'font-weight:bold;margin-bottom:4px', 'Tweakables');
@@ -287,10 +301,12 @@ function tweakPanelInit()
     button('Copy', (e)=>
     {
         // lines for the changed values, to paste over the values in the code
+        // with no clipboard, a page on plain http, or one that refuses, the lines go to the console, as it says
         const code = tweakChangedCode(), target = /** @type {HTMLElement} */ (e.target);
-        code && navigator.clipboard?.writeText(code).catch(()=> console.log(code));
-        target.textContent = code ? 'Copied' : 'No changes';
-        setTimeout(()=> target.textContent = 'Copy', 1e3);
+        const show = (text)=> { target.textContent = text; setTimeout(()=> target.textContent = 'Copy', 1e3); };
+        if (!code) return show('No changes');
+        const logged = ()=> { console.log(code); show('In console'); };
+        navigator.clipboard ? navigator.clipboard.writeText(code).then(()=> show('Copied'), logged) : logged();
     });
     button('Reset', tweakReset);
 }
@@ -327,7 +343,7 @@ function tweakRow(t)
 
     tweakElement('div', row, '', label);
     if (t.type === 'number')
-        return tweakNumber(row, '', t.get, t.set, t.options, save);
+        return tweakNumber(row, '', ()=> t.get(), (n)=> t.set(n), t.options, save); // added again, the new object's
 
     // a part of a vector or color is a number of its own, set as a new copy with that part changed
     const part = (key, options)=> tweakNumber(row, key, ()=> t.get()?.[key],
@@ -375,11 +391,16 @@ function tweakNumber(parent, axis, get, set, options, save)
     if (slider)
         Object.assign(slider, {type: 'range', min, max, step});
     Object.assign(box, {type: 'number', step});
+    isNumber(min) && (box.min = String(min));
+    isNumber(max) && (box.max = String(max));
 
     const change = (input)=>
     {
-        const v = parseFloat(input.value);
+        let v = parseFloat(input.value);
         if (!isFinite(v)) return; // a box part way through typing, or 1e999
+        // a number typed past the range is held to it, as the slider is, so a setter's assert is not reached
+        if (isNumber(min) && v < min) v = min;
+        if (isNumber(max) && v > max) v = max;
         set(v);
         save();
     };

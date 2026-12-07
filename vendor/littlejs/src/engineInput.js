@@ -7,7 +7,6 @@
  * - Virtual on-screen gamepad for mobile devices
  * - Automatic gamepad vs keyboard/mouse detection
  * - Input event prevention for canvas focus
- * - Clipboard copy/paste support
  * @namespace Input
  */
 
@@ -18,7 +17,8 @@
  *  @memberof Input */
 let mousePos = vec2();
 
-/** Mouse pos in screen space
+/** Mouse pos in screen space, in canvas pixels counted as the draws count them: pixel n is n - .5 to n + .5, so
+ *  it runs from -.5 to the canvas size less .5, and is a pixel's number when the pointer is over that pixel's middle
  *  @type {Vector2}
  *  @memberof Input */
 let mousePosScreen = vec2();
@@ -39,11 +39,19 @@ let mouseDeltaScreen = vec2();
 let mouseWheel = 0;
 
 /** Touch pinch delta this frame, in the mouse wheel's units: two fingers moving apart are negative, as the wheel
- *  turned up is, and moving together positive, 1 for every 50 pixels; added to mouseWheel while touchPinchWheel
- *  is on, so a game that zooms with the wheel zooms with a pinch
+ *  turned up is, and moving together positive, 1 for every 50 pixels; a trackpad pinch too while touchPinchWheel
+ *  is on; added to mouseWheel while touchPinchWheel is on, so a game that zooms with the wheel zooms with a pinch
  *  @type {number}
  *  @memberof Input */
 let touchPinch = 0;
+
+// a release of the mouse button this frame made by a second finger starting a pinch, not by lifting a finger, so the
+// UI does not take it as a click
+let inputPinchReleased = false;
+
+// the part of touchPinch this frame that came from a trackpad pinch, a wheel with Ctrl, for the 2D editor, which
+// zooms a touch screen's pinch at a rate of its own
+let inputWheelPinch = 0;
 
 /** True if mouse was inside the document window, set to false when mouse leaves
  *  @type {boolean}
@@ -135,11 +143,21 @@ const inputArrowToWASD = {ArrowUp:'KeyW', ArrowDown:'KeyS', ArrowLeft:'KeyA', Ar
 const inputKeysHeld = new Set; // the keys physically down, since an arrow's slot is shared with its alias
 let inputPinch; // the two fingers pinching and how far apart they were, undefined with no pinch
 let inputWasTouching = 0, inputTouchIdentifier; // the touch driving the mouse, cleared with the input so only a new touch presses
+// the touches the game saw start, so one that began on a debug panel, which keeps its touchstart, is no game finger
+const inputTouchIds = /* @__PURE__ */ new Set;
 let inputLastTouchTime = -1e9; // when a touch event last came, the mouse events a browser makes from a tap follow it
+// if the last pointer used was a finger, not a mouse, for a touch screen laptop, where both are; a touch device starts
+// with it, and the UI goes by it for hover and touch sizes
+let inputTouchLast = isTouchDevice;
 
-// is this mouse event one the browser made from a touch, which the touch input already handled
+// is this mouse event one the browser made from a touch, which the touch input already handled: what the browser
+// says when it says, as Chrome does, so a real mouse on a touch screen laptop is never taken for one, and otherwise
+// one that came within half a second of a touch
 function inputIsTouchMouseEvent(e)
-{ return e.sourceCapabilities?.firesTouchEvents || performance.now() - inputLastTouchTime < 500; }
+{
+    const caps = e.sourceCapabilities;
+    return caps ? !!caps.firesTouchEvents : performance.now() - inputLastTouchTime < 500;
+}
 
 // is a real gamepad being used, a button down or a standard stick pushed, only read to hand over from the touch
 // gamepad, a non standard pad's axes may rest at full deflection so they are not trusted here
@@ -168,11 +186,14 @@ function inputClearKeyboard()
 
 /** Clears all input
  *  @memberof Input */
-function inputClear()
+function inputClear() { inputClearDevices(); }
+
+// empty every device but keep which gamepad slots exist, so gamepadConnected still reads true through a clear; a
+// disconnect clears its slot in the poll. The clear every frame while the window is unfocused keeps the gamepads'
+// buttons when debug builds still read them then, or one held would read up from the second frame
+function inputClearDevices(keepGamepads=false)
 {
-    // empty every device but keep which gamepad slots exist, so gamepadConnected still reads true through a
-    // clear, like the one every frame while the window is unfocused; a disconnect clears its slot in the poll
-    for (let i = inputData.length; i--;)
+    for (let i = keepGamepads ? 1 : inputData.length; i--;)
         if (!i || inputData[i]) inputData[i] = [];
     inputKeysHeld.clear();
     inputWasTouching = 0;
@@ -182,11 +203,11 @@ function inputClear()
     touchGamepadButtons.length = 0;
     touchGamepadButtonsPressed.length = 0;
     touchGamepadSticks.length = 0;
-    touchGamepadStickPointerId.length = 0; // release floating sticks so they re-anchor
+    touchGamepadStickRelease(0), touchGamepadStickRelease(1); // release floating sticks so they re-anchor
     gamepadStickData.length = 0;
     gamepadDpadData.length = 0;
-    // gamepadButtonsLast and gamepadAxisCentered describe the pads, not input, so they are kept:
-    // a button held through the clear reads as down, not newly pressed, and axes stay trusted
+    // gamepadButtonsLast and gamepadAxisCentered describe the pads, not input, so they are kept: a button held
+    // through the clear is not newly pressed, and reads up until it is let go, as a key does, and axes stay trusted
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -199,8 +220,8 @@ function inputClear()
 function keyIsDown(key, device=0)
 {
     ASSERT(isStringLike(key), 'keyIsDown: key must be a code like \'KeyA\' or a number', key);
-    ASSERT(typeof key !== 'string' || key.length > 1,
-        "keyIsDown: keys are codes like 'KeyW' or 'Space', not characters", key);
+    ASSERT(typeof key !== 'string' || !key || key.length > 1 && key[0] >= 'A' && key[0] <= 'Z',
+        "keyIsDown: keys are codes like 'KeyW' or 'Space', with a capital, not characters", key);
     ASSERT(device > 0 || typeof key !== 'number' || key < 5,
         "keyIsDown: keyboard keys are codes like 'KeyA' or 'Space', the numbers 0 to 4 are mouse buttons", key);
     return !!(inputData[device]?.[key] & 1) && !inputCaptureHides(device);
@@ -214,8 +235,8 @@ function keyIsDown(key, device=0)
 function keyWasPressed(key, device=0)
 {
     ASSERT(isStringLike(key), 'keyWasPressed: key must be a code like \'KeyA\' or a number', key);
-    ASSERT(typeof key !== 'string' || key.length > 1,
-        "keyWasPressed: keys are codes like 'KeyW' or 'Space', not characters", key);
+    ASSERT(typeof key !== 'string' || !key || key.length > 1 && key[0] >= 'A' && key[0] <= 'Z',
+        "keyWasPressed: keys are codes like 'KeyW' or 'Space', with a capital, not characters", key);
     ASSERT(device > 0 || typeof key !== 'number' || key < 5,
         "keyWasPressed: keyboard keys are codes like 'KeyA' or 'Space', the numbers 0 to 4 are mouse buttons", key);
     return !!(inputData[device]?.[key] & 2) && !inputCaptureHides(device);
@@ -229,8 +250,8 @@ function keyWasPressed(key, device=0)
 function keyWasReleased(key, device=0)
 {
     ASSERT(isStringLike(key), 'keyWasReleased: key must be a code like \'KeyA\' or a number', key);
-    ASSERT(typeof key !== 'string' || key.length > 1,
-        "keyWasReleased: keys are codes like 'KeyW' or 'Space', not characters", key);
+    ASSERT(typeof key !== 'string' || !key || key.length > 1 && key[0] >= 'A' && key[0] <= 'Z',
+        "keyWasReleased: keys are codes like 'KeyW' or 'Space', with a capital, not characters", key);
     ASSERT(device > 0 || typeof key !== 'number' || key < 5,
         "keyWasReleased: keyboard keys are codes like 'KeyA' or 'Space', the numbers 0 to 4 are mouse buttons", key);
     return !!(inputData[device]?.[key] & 4) && !inputCaptureHides(device);
@@ -405,7 +426,7 @@ function inputGetGamepads()
 ///////////////////////////////////////////////////////////////////////////////
 
 /** Pulse the vibration hardware if it exists
- *  @param {number|Array} [pattern] - single value in ms or vibration interval array
+ *  @param {number|Array<number>} [pattern] - single value in ms or vibration interval array
  *  @memberof Input */
 function vibrate(pattern=100)
 {
@@ -420,10 +441,15 @@ function vibrateStop() { vibrate(0); }
 ///////////////////////////////////////////////////////////////////////////////
 // Pointer Lock
 
-/** Request to lock the pointer, for a mouse; a device with only touch refuses it
+/** Request to lock the pointer, for a mouse; a device with only touch refuses it, and a press that came from a
+ *  touch does not ask, since a locked pointer stops the touch gamepad taking its fingers
  *  @memberof Input */
 function pointerLockRequest()
 {
+    // a press a finger made, judged by the last pointer used too, so a real mouse's click right after a touch locks
+    if (inputTouchLast && performance.now() - inputLastTouchTime < 500)
+        return;
+
     // newer browsers return a promise that rejects when the lock is refused, like just after Esc left it,
     // or on a phone; a touchscreen laptop's mouse can still lock
     try { /** @type {any} */ (mainCanvas.requestPointerLock?.())?.catch?.(()=>{}); }
@@ -454,8 +480,23 @@ const inputData = [[]];
 // gamepad internal variables
 const gamepadStickData = [], gamepadDpadData = [], gamepadHadInput = [];
 // per gamepad, each button's raw pressed state from the last poll, kept through inputClear and cleared on
-// disconnect, so a button held through a clear reads as down and not newly pressed
+// disconnect, so a button held through a clear is not newly pressed, and reads up until it is let go
 const gamepadButtonsLast = [];
+const gamepadLettingGo = []; // the pads gone this poll whose held buttons read released, cleared on the next
+
+// let go of a gamepad slot's held buttons this poll, so a game waiting for their release gets it, the slot cleared on
+// the next poll with no pad there; one holding nothing clears now
+function gamepadSlotLetGo(i)
+{
+    const held = inputData[i+1];
+    if (held && held.some((v)=> v & 1))
+    {
+        held.forEach((v, k)=> held[k] = v & 1 ? 4 : 0);
+        gamepadLettingGo[i] = true;
+    }
+    else
+        inputData[i+1] = gamepadLettingGo[i] = undefined;
+}
 // per gamepad, how many consecutive frames each axis has rested inside the
 // dead zone, used to tell stick axes from axes that rest at full deflection
 const gamepadAxisCentered = [];
@@ -464,12 +505,23 @@ const gamepadAxisCenteredFrames = 15;
 
 // touch gamepad internal variables
 const touchGamepadTimer = new Timer(undefined, true), touchGamepadButtons = [], touchGamepadSticks = [];
+// a real gamepad took over since the last touch, so a touch gamepad always shown stays hidden until touched again
+let touchGamepadHandedOver = false;
 // buttons pressed since the last poll, so a tap that lifts before the poll still counts
 const touchGamepadButtonsPressed = [];
+// whether each button was held at the last poll, as the finger has it, not the input data an inputClear may have
+// emptied, so a cleared button stays up until it is let go, as a key does
+const touchGamepadButtonsLast = [];
+// whether the touch gamepad had gamepad 0 at the last poll, so taking it over lets go of the real pads' buttons once
+let touchGamepadOwning = false;
+// the touch buttons held when a real gamepad took over, released on the pad the game reads once the poll is done
+let touchGamepadHeldAtHandover = [];
 // floating stick anchors (stage-local CSS pixels) and owning pointer ids, indexed by stick (0=left, 1=right)
-const touchGamepadStickAnchors = [], touchGamepadStickPointerId = [];
+const touchGamepadStickAnchors = [], touchGamepadStickPointerId = [], touchGamepadStickStale = [];
 // pointerId -> control role ('stick0', 'stick1', 'face<n>', or 'start')
 const touchGamepadPointerRole = new Map();
+// the fingers that landed in a touch gamepad zone's box but on none of its controls, with passthrough the game's
+const touchGamepadGameTouches = /* @__PURE__ */ new Set;
 // overlay DOM elements (created lazily on touch devices) and cached SVG shapes
 let touchGamepadOverlay, touchGamepadStage, touchGamepadSvg, touchGamepadSvgEls;
 let touchGamepadSideZones = [], touchGamepadZoneC;
@@ -492,6 +544,8 @@ function inputInit()
     document.addEventListener('wheel', onMouseWheel, { passive: false });
     document.addEventListener('contextmenu', onContextMenu);
     addEventListener('blur', onBlur); // the window's, the browser fires blur there and it does not bubble to the document
+    // and the page hidden, which a phone switching apps may say without a blur, so no key or finger is held after
+    document.addEventListener('visibilitychange', ()=> document.hidden && onBlur());
 
     // init touch input, its handler checks touchInputEnable itself, so turning it on later works too
     if (isTouchDevice)
@@ -508,7 +562,8 @@ function inputInit()
         const typing = isTextInput(e.target) || isTextInput(document.activeElement);
         // a key already held, a keydown the browser did not mark as a repeat, is not pressed again, but with Cmd down
         // it is: a Mac sends no keyup for a key let go while Cmd is held, so each tap of Cmd+Z comes as a keydown alone
-        if (!e.repeat && !typing && (!inputKeysHeld.has(e.code) || e.metaKey))
+        // an event with no code, as an Android soft keyboard sends, is no key, '' reads as none
+        if (e.code && !e.repeat && !typing && (!inputKeysHeld.has(e.code) || e.metaKey))
         {
             inputKeysHeld.add(e.code);
             // an arrow its alias already holds down is not pressed again, like its release waits for both; a release
@@ -561,6 +616,7 @@ function inputInit()
     }
     function onKeyUp(e)
     {
+        if (!e.code) return; // no key's code, as an Android soft keyboard sends, '' is no key
         inputKeysHeld.delete(e.code);
         // the key's own slot and the arrow slot an alias shares, each released only once nothing holds it:
         // an arrow held with its alias stays down until both are let go; a slot not down was never pressed as far
@@ -586,7 +642,9 @@ function inputInit()
     function onMouseDown(e)
     {
         // a mouse on a touchscreen laptop works, only the mouse events a tap makes are left to the touch input
-        if (touchInputEnable && inputIsTouchMouseEvent(e)) return;
+        const fromTouch = inputIsTouchMouseEvent(e);
+        if (touchInputEnable && fromTouch) return;
+        fromTouch || (inputTouchLast = false); // a tap's mouse event, with touch input off, is still a finger
 
         // fix stalled audio requiring user interaction
         if (soundEnable && !headlessMode && audioContext && !audioIsRunning())
@@ -613,9 +671,8 @@ function inputInit()
     }
     function onMouseUp(e)
     {
-        if (touchInputEnable && inputIsTouchMouseEvent(e)) return;
-
-        // released only if it was pressed, like a key or a touch
+        // released only if it was pressed, like a key or a touch, so a release the browser made from a tap, which
+        // the touch let go already, does nothing, and a real mouse's is never lost to a touch just before it
         if (inputData[0][e.button] & 1)
             inputData[0][e.button] = (inputData[0][e.button]&2) | 4;
 
@@ -626,6 +683,7 @@ function inputInit()
     function onMouseMove(e)
     {
         mouseInWindow = true;
+        inputIsTouchMouseEvent(e) || (inputTouchLast = false);
         const mousePosScreenLast = mousePosScreen;
         mousePosScreen = mouseEventToScreen(vec2(e.x,e.y));
 
@@ -649,7 +707,21 @@ function inputInit()
         const target = /** @type {HTMLElement} */ (e.target);
         if (target?.closest?.('input,textarea,select,[contenteditable]'))
             return;
-        if (!e.ctrlKey)
+        // a page without focus, an iframe before its first click, lets the wheel scroll the page around it, and
+        // the game reads none of it, as it reads no keys or buttons then
+        if (!document.hasFocus())
+            return;
+        if (e.ctrlKey)
+        {
+            // a trackpad pinch, or Ctrl with the wheel: the game's pinch while touchPinchWheel is on, as two fingers
+            // on a screen are, by how far it moved, 1 for every 50 pixels; off, it is the browser's zoom
+            if (!touchPinchWheel) return;
+            // a notch of a mouse wheel held with Ctrl is one, as a plain notch is: in lines or pages it is a wheel,
+            // since a trackpad sends pixels, and in pixels at most one
+            const delta = e.deltaMode ? sign(e.deltaY) : clamp(e.deltaY / 50, -1, 1);
+            touchPinch += delta, mouseWheel += delta, inputWheelPinch += delta;
+        }
+        else
             mouseWheel += sign(e.deltaY);
         if (inputPreventDefault && e.cancelable && document.hasFocus())
             e.preventDefault(); // prevent page scrolling
@@ -682,29 +754,56 @@ function inputInit()
             // fix stalled audio requiring user interaction, with touch input off too since the page's sound needs it
             if (soundEnable && !headlessMode && audioContext && !audioIsRunning())
                 audioResume();
+            // a touch anywhere is the player back on the screen, so a touch gamepad always shown shows again
+            e.type === 'touchstart' && (touchGamepadHandedOver = false);
+            // the game's fingers are the ones it saw start; an end of one it never saw, a tap on a panel's canvas, is
+            // left alone, not cancelled, so the panel gets its click
+            const changed = [...e.changedTouches], ending = e.type === 'touchend' || e.type === 'touchcancel';
+            e.type === 'touchstart' && changed.forEach((t)=> inputTouchIds.add(t.identifier));
+            const known = changed.some((t)=> inputTouchIds.has(t.identifier));
+            // a finger no longer on the screen is gone, the ones this event lifts and any lifted unseen
+            const down = new Set([...e.touches].map((t)=> t.identifier));
+            for (const id of [...inputTouchIds])
+                down.has(id) || inputTouchIds.delete(id);
+            for (const id of [...touchGamepadGameTouches])
+                down.has(id) || touchGamepadGameTouches.delete(id);
+            if (ending && !known) return true;
 
-            if (!touchInputEnable)
+            // the touch gamepad hides under an open level editor, and touch is the editor's mouse then
+            const gamepadOwns = touchGamepadEnable && !touchGamepadPassthrough && !levelEditor.isOpen;
+            // a finger, whoever takes it, and when, so the mouse events a browser makes from a tap are known for
+            // what they are with touch input off too, as Firefox and Safari say nothing of where they came from
+            inputTouchLast = true;
+            inputLastTouchTime = performance.now();
+            if (!touchInputEnable || gamepadOwns)
             {
-                // turned off mid touch, the finger that drove the mouse lets go of it
+                // off, or the touch gamepad owns touch: turned so mid touch, the finger that drove the mouse lets
+                // go of it, and the next touch to drive it presses
                 if (inputWasTouching && (inputData[0][0] & 1))
                     inputData[0][0] = inputData[0][0] & 2 | 4;
                 inputWasTouching = 0;
-                return;
+                inputPinch = undefined; // a pinch made meanwhile is not the game's when it gets touch back
+                if (!touchInputEnable) return;
             }
-            inputLastTouchTime = performance.now();
 
             // when the touch gamepad is enabled it owns touch input: suppress the
             // touch->mouse passthrough entirely unless touchGamepadPassthrough is set
             // (its own zones drive gameplay via pointer events)
-            if (!touchGamepadEnable || touchGamepadPassthrough)
+            if (!gamepadOwns)
             {
-                // touches that landed on a virtual gamepad zone are owned by the gamepad
-                // (handled by its own pointer listeners) and must not drive the game mouse
-                const isGamepadTouch = (t)=>
+                // touches that landed on a control of the virtual gamepad are owned by the gamepad
+                // (handled by its own pointer listeners) and must not drive the game mouse; one in a
+                // zone's box but on none of its controls is the game's, decided as it lands
+                const inZone = (t)=>
                     touchGamepadSideZones.includes(t.target) || t.target === touchGamepadZoneC;
+                if (e.type === 'touchstart') // each landing decided again, an id a lost touchend left forgotten
+                    for (const t of changed)
+                        inZone(t) && !touchGamepadTakes(t) ? touchGamepadGameTouches.add(t.identifier) :
+                            touchGamepadGameTouches.delete(t.identifier);
+                const isGamepadTouch = (t)=> inZone(t) && !touchGamepadGameTouches.has(t.identifier);
                 const gameTouches = [];
                 for (const t of e.touches)
-                    if (!isGamepadTouch(t)) gameTouches.push(t);
+                    if (!isGamepadTouch(t) && inputTouchIds.has(t.identifier)) gameTouches.push(t);
 
                 // check if touching and pass to mouse events
                 const touching = gameTouches.length;
@@ -725,7 +824,8 @@ function inputInit()
                     {
                         const [a, b] = gameTouches, key = a.identifier + ' ' + b.identifier;
                         const distance = hypot(a.clientX - b.clientX, a.clientY - b.clientY);
-                        if (inputPinch && inputPinch.key === key)
+                        const going = inputPinch && inputPinch.key === key;
+                        if (going)
                         {
                             const delta = (inputPinch.distance - distance) / 50;
                             touchPinch += delta;
@@ -733,7 +833,9 @@ function inputInit()
                                 mouseWheel += delta;
                         }
                         inputPinch = {key, distance}; // other fingers start it over, with no jump
-                        if (pinching)
+                        // between the fingers from the pinch's next event on, so the press its second finger lets
+                        // go of is let go where the first finger was, and a piece dragged drops there
+                        if (pinching && going)
                             pos = vec2((a.clientX + b.clientX) / 2, (a.clientY + b.clientY) / 2);
                     }
                     else
@@ -742,11 +844,14 @@ function inputInit()
                     // set event pos and pass it along
                     const mousePosScreenLast = mousePosScreen;
                     mousePosScreen = mouseEventToScreen(pos);
+                    // a finger that drives the mouse puts it on the page, though the mouse left it, so a tap reaches
+                    // the UI; one the touch gamepad takes, its zones with passthrough on too, moves no mouse
+                    mouseInWindow = true;
                     if (pinching)
                     {
                         // a pinch is not a press or a drag, the finger that pressed lets go
                         if (inputData[0][button] & 1)
-                            inputData[0][button] = inputData[0][button] & 2 | 4;
+                            inputData[0][button] = inputData[0][button] & 2 | 4, inputPinchReleased = true;
                     }
                     else if (inputWasTouching && touch.identifier === inputTouchIdentifier)
                         mouseDeltaScreen = mouseDeltaScreen.add(mousePosScreen.subtract(mousePosScreenLast));
@@ -788,15 +893,21 @@ function inputInit()
         const rect = mainCanvas.getBoundingClientRect();
         return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
     }
+}
 
-    // convert a mouse or touch event position to screen space
-    function mouseEventToScreen(mousePos)
-    {
-        const rect = mainCanvas.getBoundingClientRect();
-        const px = percent(mousePos.x, rect.left, rect.right);
-        const py = percent(mousePos.y, rect.top, rect.bottom);
-        return vec2(px*mainCanvasSize.x, py*mainCanvasSize.y);
-    }
+// convert a point of the window, a mouse or touch event's, to screen space
+function mouseEventToScreen(mousePos, clamped=true)
+{
+    // kept on the canvas, or past it for a place that is not the mouse's, as a touch gamepad button in a letterbox bar
+    const rect = mainCanvas.getBoundingClientRect(), along = (v, a, b)=> clamped ? percent(v, a, b) : (v - a) / (b - a);
+    const px = along(mousePos.x, rect.left, rect.right);
+    const py = along(mousePos.y, rect.top, rect.bottom);
+    const pos = vec2(px*mainCanvasSize.x, py*mainCanvasSize.y);
+    // bent once, as it comes in, but not while a level editor is open, which draws over the bent picture flat
+    const bent = mouseScreenTransform && !levelEditor.isOpen ? mouseScreenTransform(pos) : pos;
+    // then in pixels as the draws take them, a pixel's index, which they draw at its middle, half a pixel on, so
+    // mousePos is under the pointer, a canvas pixel being many css pixels with canvasFixedSize scaled up
+    return vec2(bent.x - .5, bent.y - .5);
 }
 
 function inputUpdate()
@@ -806,7 +917,7 @@ function inputUpdate()
 
     // clear input when lost focus (prevent stuck keys)
     if (!(touchInputEnable && isTouchDevice) && !document.hasFocus())
-        inputClear();
+        inputClearDevices(debug && gamepadsEnable);
 
     // update mouse world space position and delta
     mousePos = screenToWorld(mousePosScreen);
@@ -836,7 +947,7 @@ function inputUpdate()
         // keyboard: any non-mouse key down
         let keyboardActive = false;
         for (const k in inputData[0])
-            if (isNaN(+k) && (inputData[0][k] & 1))
+            if (isNaN(+k) && keyIsDown(k)) // as the game reads it, so not while the input is captured
             {
                 keyboardActive = true;
                 break;
@@ -858,20 +969,51 @@ function inputUpdate()
     function gamepadsUpdate()
     {
         const deadZoneMin=.3, deadZoneMax=.8;
+        // a round dead zone: how far the stick is pushed, from its edge to full, in the direction it points, so a
+        // diagonal reads as soon as a straight push does and the direction is not pulled toward the axes; y up
         const applyDeadZones = (v)=>
         {
-            const deadZone = (v)=>
-                v > deadZoneMin ? percent(v, deadZoneMin, deadZoneMax) :
-                v < -deadZoneMin ? -percent(-v, deadZoneMin, deadZoneMax) : 0;
-            return vec2(deadZone(v.x), deadZone(-v.y)).clampLength();
+            const length = v.length();
+            return length > deadZoneMin ? vec2(v.x, -v.y).scale(percent(length, deadZoneMin, deadZoneMax) / length) :
+                vec2();
         };
 
-        // the touch gamepad owns gamepad 0 once touched, until a real gamepad is used: that one takes over and the
-        // touch gamepad hides until the screen is touched again
+        // the touch gamepad owns gamepad 0 once touched, or from the start with a display time of 0, until a real
+        // gamepad is used: that one takes over and the touch gamepad hides until the screen is touched again
+        if (touchGamepadEnable && isTouchDevice && !touchGamepadDisplayTime && !touchGamepadHandedOver &&
+            !touchGamepadTimer.isSet())
+            touchGamepadTimer.set();
         if (touchGamepadEnable && isTouchDevice && touchGamepadTimer.isSet() && gamepadsEnable && inputRealGamepadUsed())
-            touchGamepadTimer.unset();
+        {
+            // the real gamepad takes over: the fingers on the touch gamepad let go of it, and a button they held
+            // is released by the real gamepad's poll below, as one it saw held
+            touchGamepadTimer.unset(), touchGamepadHandedOver = true, touchGamepadOwning = false;
+            touchGamepadPointerRole.clear();
+            touchGamepadButtons.length = touchGamepadButtonsPressed.length = touchGamepadSticks.length = 0;
+            touchGamepadStickRelease(0), touchGamepadStickRelease(1);
+            touchGamepadHeldAtHandover = touchGamepadButtonsLast.flatMap((held, i)=> held ? [i] : []);
+            touchGamepadButtonsLast.length = 0;
+        }
         if (touchGamepadEnable && isTouchDevice && touchGamepadTimer.isSet())
         {
+            // taking over from the real gamepads, whichever slots they are in: their held buttons are let go, as
+            // they are not read while the touch gamepad has it; gamepad 0's are its own, read below
+            if (!touchGamepadOwning)
+            {
+                touchGamepadOwning = true;
+                gamepadLettingGo[0] = undefined; // a let-go of slot 0 from when it was off is over, the slot is its own
+                for (let k = 2; k < inputData.length; ++k)
+                for (const j in inputData[k] ?? [])
+                    inputData[k][j] = inputData[k][j] & 1 ? 4 : 0;
+                // and their sticks and dpads centered, as nothing reads them meanwhile, with new vectors, as the
+                // polls make, so one the game kept from an earlier frame keeps its value
+                for (let k = 1; k < gamepadStickData.length; ++k)
+                    gamepadStickData[k] &&= gamepadStickData[k].map(()=> vec2());
+                for (let k = 1; k < gamepadDpadData.length; ++k)
+                    gamepadDpadData[k] &&= vec2();
+                gamepadButtonsLast.length = 0;
+            }
+
             // read virtual analog stick
             gamepadPrimary = 0; // touch gamepad uses index 0
             const sticks = gamepadStickData[0] ?? (gamepadStickData[0] = []);
@@ -889,8 +1031,10 @@ function inputUpdate()
                     sticks[out] = applyDeadZones(touchStick);
                 else if (touchStick.lengthSquared() > .3)
                 {
-                    const x = clamp(round(touchStick.x), -1, 1);
-                    const y = clamp(round(touchStick.y), -1, 1);
+                    // snapped to the nearest of 8 directions by its angle, so a diagonal reads at the same
+                    // push as a straight one, where each axis rounded alone needed a longer push
+                    const a = round(atan2(touchStick.y, touchStick.x) / (PI/4)) * PI/4;
+                    const x = round(cos(a)), y = round(sin(a));
                     sticks[out] = vec2(x, -y).clampLength(); // clamp to circle
                     if (!out) dpad.set(x, -y); // the primary (stick 0) also drives the dpad vector
                 }
@@ -899,12 +1043,17 @@ function inputUpdate()
             // read virtual gamepad buttons
             // a press latched since the last poll counts even when the finger already lifted,
             // then it reads pressed and released at once, like a quick key tap
+            // every button the real gamepad left is read too, so one held as touch took over is let go
             const data = inputData[1] ?? (inputData[1] = []);
-            for (let i=12; i--;)
+            for (let i=max(12, data.length); i--;)
             {
-                const wasDown = gamepadIsDown(i,0), isDown = touchGamepadButtons[i];
-                const pressed = touchGamepadButtonsPressed[i] || isDown && !wasDown;
-                data[i] = isDown ? pressed ? 3 : 1 : pressed ? 6 : wasDown ? 4 : 0;
+                // the first poll after taking over goes by what the data holds, the real gamepad's buttons
+                const wasHeld = touchGamepadButtonsLast[i] ?? !!(data[i] & 1);
+                const isDown = !!touchGamepadButtons[i], tapped = !!touchGamepadButtonsPressed[i];
+                touchGamepadButtonsLast[i] = isDown;
+                // one held that inputClearKey or inputClear let go stays up until it is let go, and only one
+                // that read down is released
+                data[i] = isDown ? tapped || !wasHeld ? 3 : data[i] & 1 : tapped ? 6 : wasHeld && data[i] & 1 ? 4 : 0;
 
                 // haptic tap when a face button or start button is first pressed
                 // skip stick touches (10, 11) so movement doesn't buzz
@@ -918,6 +1067,16 @@ function inputUpdate()
             // real gamepads are not read while the touch gamepad is in use
             return;
         }
+        if (touchGamepadOwning)
+        {
+            // the touch gamepad was turned off since the last poll, from a page's own button: slot 0 is the real
+            // pads' again from this poll, so what a real pad 0 holds is read, not let go when the overlay hides
+            touchGamepadOwning = false;
+            gamepadSlotLetGo(0); // what the touch gamepad held is let go, read by the game this frame
+            gamepadLettingGo[0] && (gamepadLettingGo[0] = 1); // made in this poll, kept through the pad loop below
+            gamepadStickData[0] = gamepadDpadData[0] = undefined;
+            touchGamepadButtonsLast.length = 0; // turned on again, it takes over from the real pads afresh
+        }
 
         // only poll gamepads when focused or in debug mode;
         // what the last poll saw is forgotten meanwhile, a button let go while away is not released on return
@@ -929,14 +1088,17 @@ function inputUpdate()
         // like the one Firefox returns after the highest numbered gamepad disconnects
         const maxGamepads = 8;
         const gamepads = gamepadsEnable ? inputGetGamepads() : []; // disabled lets go of them like unplugged
+        const primaryBefore = gamepadPrimary, hadInputBefore = [...gamepadHadInput];
         for (let i=0; i<maxGamepads; ++i)
         {
             // get or create gamepad data
             const gamepad = gamepads[i];
             if (!gamepad)
             {
-                // clear gamepad data if not connected
-                inputData[i+1] = undefined;
+                // a pad gone with buttons held, unplugged or gamepads turned off, lets them go this poll, so a
+                // release a game waits for comes, and its slot clears on the next
+                gamepadLettingGo[i] === 1 ? gamepadLettingGo[i] = true : // let go this poll, cleared on the next
+                gamepadLettingGo[i] ? inputData[i+1] = gamepadLettingGo[i] = undefined : gamepadSlotLetGo(i);
                 gamepadStickData[i] = undefined;
                 gamepadDpadData[i] = undefined;
                 gamepadHadInput[i] = undefined;
@@ -945,6 +1107,9 @@ function inputUpdate()
                 continue;
             }
 
+            // what the touch gamepad let go of this poll stays released for the game, a real pad 0 not holding it
+            const letGo = gamepadLettingGo[i] === 1 && inputData[i+1]?.slice();
+            gamepadLettingGo[i] = undefined; // here again, a blip, so its next loss lets its buttons go too
             const data = inputData[i+1] ?? (inputData[i+1] = []);
             const buttonsLast = gamepadButtonsLast[i] ?? (gamepadButtonsLast[i] = []);
             const sticks = gamepadStickData[i] ?? (gamepadStickData[i] = []);
@@ -985,13 +1150,16 @@ function inputUpdate()
                 const button = gamepad.buttons[j];
                 const wasDown = buttonsLast[j];
                 buttonsLast[j] = button.pressed;
-                data[j] = button.pressed ? wasDown ? 1 : 3 : wasDown ? 4 : 0;
+                // one held that inputClearKey or inputClear let go stays up until it is let go, as a key does
+                // and only one that read down is released, so the clear gives no release the game never saw pressed
+                data[j] = button.pressed ? wasDown ? data[j] & 1 : 3 : wasDown && data[j] & 1 ? 4 : 0;
 
                 // check for any input on this gamepad, analog must be full press
                 if (button.pressed && (!button.value || button.value > .9))
                     hadInput = true;
             }
 
+            letGo && letGo.forEach((v, j)=> v === 4 && !(data[j] & 1) && (data[j] = 4));
             // a different gamepad in the same slot with fewer buttons or sticks holds none of the last one's
             data.length = buttonsLast.length = gamepad.buttons.length;
             sticks.length = gamepad.axes.length >> 1;
@@ -1019,6 +1187,18 @@ function inputUpdate()
                 sticks[0] = vec2();
         }
 
+        // a primary pad lost as another took over in the same poll lets its held buttons go on the one the game
+        // reads now, as the touch gamepad's are, unless that pad was in use already, another player's
+        if (gamepadPrimary !== primaryBefore && gamepadLettingGo[primaryBefore] && !hadInputBefore[gamepadPrimary])
+            inputData[primaryBefore + 1].forEach((v, k)=> v === 4 && touchGamepadHeldAtHandover.push(k));
+
+        // the touch buttons held when a real gamepad took over are released on the pad the game reads now, which
+        // may be in another slot or have fewer buttons, unless that pad holds the button itself
+        const primary = inputData[gamepadPrimary + 1];
+        for (const i of primary ? touchGamepadHeldAtHandover : [])
+            primary[i] & 1 || (primary[i] = 4);
+        touchGamepadHeldAtHandover = [];
+
         // disable touch gamepad if using real gamepad
         touchGamepadEnable && isUsingGamepad && touchGamepadTimer.unset();
     }
@@ -1032,7 +1212,8 @@ function inputUpdatePost()
     for (const deviceInputData of inputData)
     for (const i in deviceInputData)
         deviceInputData[i] &= 1;
-    mouseWheel = touchPinch = 0;
+    mouseWheel = touchPinch = inputWheelPinch = 0;
+    inputPinchReleased = false;
     mouseDelta = vec2();
     mouseDeltaScreen = vec2();
 }
@@ -1091,7 +1272,14 @@ function touchGamepadInit()
     touchGamepadSideZones[1] = makeZone(); // right
     touchGamepadZoneC = makeZone(); // center/start, appended last so it sits above the sides
 
-    addEventListener('resize', ()=> touchGamepadNeedRelayout = true);
+    // a resize lays the zones out again, and a floating stick no finger holds goes back to its side's place, as its
+    // last place is in the old stage's pixels, off a rotated one
+    addEventListener('resize', ()=>
+    {
+        touchGamepadNeedRelayout = true;
+        touchGamepadStickAnchors.forEach((a, side)=> touchGamepadStickPointerId[side] === undefined ?
+            touchGamepadStickAnchors[side] = undefined : touchGamepadStickStale[side] = 1); // held: forgot on release
+    });
     document.body.appendChild(overlay);
     touchGamepadNeedRelayout = true;
 }
@@ -1161,8 +1349,11 @@ function touchGamepadRelayout()
         for (const zone of touchGamepadSideZones) zone.style.display = 'none';
         if (touchGamepadCenterButtonSize)
         {
-            // any touch presses start
-            setZone(touchGamepadZoneC, 'inset:0');
+            // any touch presses start, or with passthrough only one on the start button, so the game's paused
+            // menu gets the rest
+            const c = touchGamepadCenterButtonSize;
+            setZone(touchGamepadZoneC, touchGamepadPassthrough ?
+                `left:50%;top:50%;width:${2*c}px;height:${2*c}px;transform:translate(-50%,-50%)` : 'inset:0');
             touchGamepadZoneC.style.display = '';
         }
         else
@@ -1174,7 +1365,6 @@ function touchGamepadRelayout()
         for (let side = 0; side < 2; side++)
         {
             const zone = touchGamepadSideZones[side], edge = side ? 'right' : 'left';
-            zone.style.display = touchGamepadSideHasControl(side) ? '' : 'none';
             if (touchGamepadFloating && touchGamepadSideStick(side))
             {
                 // bottom 60% grabs the stick; the top 40% passes through. A side with no
@@ -1184,11 +1374,13 @@ function touchGamepadRelayout()
             }
             else // fixed, and face buttons which never float: a compact box hugging the corner control
                 setZone(zone, `${edge}:0;bottom:0;width:${3*S}px;height:${3*S}px`);
+            // after the zone's place, which sets its whole style, so a side with no control takes no touch
+            zone.style.display = touchGamepadSideHasControl(side) ? '' : 'none';
         }
-        touchGamepadZoneC.style.display = touchGamepadCenterButtonSize ? '' : 'none';
         const c = touchGamepadCenterButtonSize;
         setZone(touchGamepadZoneC,
             `left:50%;top:50%;width:${2*c}px;height:${2*c}px;transform:translate(-50%,-50%)`);
+        touchGamepadZoneC.style.display = c ? '' : 'none';
     }
 
     touchGamepadBuildSvg(W, H);
@@ -1306,23 +1498,23 @@ function touchGamepadRender()
 {
     if (!touchGamepadOverlay || headlessMode) return;
 
-    // hide and bail if disabled at runtime (overlay stays in the DOM for reuse)
+    // hide and bail if disabled at runtime or under an open level editor (overlay stays in the DOM for reuse)
     // display:none also takes the input zones out of hit-testing so touches are
-    // not silently captured away from the game while disabled
-    if (!touchGamepadEnable || !isTouchDevice)
+    // not silently captured away from the game or the editor
+    if (!touchGamepadEnable || !isTouchDevice || levelEditor.isOpen)
     {
         if (touchGamepadOverlay.style.display !== 'none')
         {
             // just disabled: hide the overlay and release any held controls, and the gamepad slot they
             // fed, which nothing else rewrites while real gamepads are off
             touchGamepadOverlay.style.display = 'none';
+            // the fingers let go of it; what they held is released by the next poll, which sees them lifted under
+            // an open editor, and lets go of slot 0 when turned off, a real pad that took slot 0 over keeping its own
             touchGamepadPointerRole.clear();
             touchGamepadButtons.length = 0;
             touchGamepadButtonsPressed.length = 0;
             touchGamepadSticks.length = 0;
-            touchGamepadStickPointerId.length = 0;
-            inputData[1] = undefined;
-            gamepadStickData[0] = gamepadDpadData[0] = undefined;
+            touchGamepadStickRelease(0), touchGamepadStickRelease(1);
         }
         return;
     }
@@ -1332,7 +1524,7 @@ function touchGamepadRender()
     const dbg = debug && debugGamepads;
     const layout = [touchGamepadButtonCount, touchGamepadLeftButtonCount, touchGamepadLeftStick,
         touchGamepadRightStick, touchGamepadAnalog, touchGamepadSize, touchGamepadFloating,
-        touchGamepadCenterButtonSize, paused, dbg].join();
+        touchGamepadCenterButtonSize, touchGamepadPassthrough, paused, dbg].join();
     if (layout !== touchGamepadLastLayout)
     {
         touchGamepadLastLayout = layout;
@@ -1367,6 +1559,47 @@ function touchGamepadRender()
             els.face[i].setAttribute('fill', touchGamepadButtons[i] ? '#fff' : '#000');
 }
 
+/** Where a touch gamepad button is on screen, its size and how visible it is
+ *  @typedef {Object} TouchGamepadButtonPos
+ *  @property {Vector2} pos - Its center in screen space, as mousePosScreen
+ *  @property {number} size - Its diameter in screen pixels
+ *  @property {number} alpha - How visible the gamepad is now, 0 when it has faded out, up to touchGamepadAlpha, 1 in the
+ *    debug gamepad view
+ *  @memberof Input */
+
+/** Returns where a button of the touch gamepad is on screen, to draw an icon of the game's own over it
+ *  - Undefined when the touch gamepad is not showing that button: off, not a touch device, or no such button, or
+ *    when its center is off the canvas, as in a letterbox bar with canvasFixedSize; one partly off it has its size
+ *  - Buttons 0 to 3 are the right side's, 4 to 7 the left side's when it has buttons instead of a stick
+ *  - Follows the layout, touchGamepadSize, the screen's safe area and setMouseScreenTransform
+ *  @param {number} button
+ *  @return {TouchGamepadButtonPos|undefined}
+ *  @example
+ *  // in gameRenderPost, an icon centered in the action button that fades with it
+ *  const b = touchGamepadButtonPos(0);
+ *  if (b && b.alpha)
+ *  {
+ *      const color = hsl(0, 0, 1, b.alpha / touchGamepadAlpha); // fades with the buttons
+ *      drawTile(b.pos, vec2(b.size * .6), actionIcon, color, 0, false, undefined, glEnable, true);
+ *  }
+ *  @memberof Input */
+function touchGamepadButtonPos(button)
+{
+    ASSERT(isNumber(button), 'button must be a number');
+    const circle = touchGamepadEnable && touchGamepadOverlay && touchGamepadSvgEls?.face[button];
+    if (!circle || touchGamepadOverlay.style.display === 'none') return;
+
+    // the circle drawn for it, in the stage's CSS pixels, the stage inset by the safe area
+    const r = touchGamepadStageRect(), rr = +circle.getAttribute('r');
+    const x = r.left + +circle.getAttribute('cx'), y = r.top + +circle.getAttribute('cy');
+    // not kept on the canvas, so one past its edge is its whole size, and one wholly off it, in a letterbox bar,
+    // is not on the screen the game draws
+    const pos = mouseEventToScreen(vec2(x, y), false), edge = mouseEventToScreen(vec2(x + rr, y), false);
+    if (pos.x < -.5 || pos.y < -.5 || pos.x > mainCanvasSize.x - .5 || pos.y > mainCanvasSize.y - .5) return;
+    const alpha = +touchGamepadOverlay.style.opacity || 0;
+    return {pos, size: 2*pos.distance(edge), alpha};
+}
+
 // convert a pointer event to stage-local CSS pixels
 function touchGamepadEventPos(e)
 {
@@ -1378,7 +1611,10 @@ function touchGamepadEventPos(e)
 // (stick 0 press = button 10, stick 1 press = button 11, following the output index)
 function touchGamepadApplyStick(side, p)
 {
-    const delta = p.subtract(touchGamepadStickAnchors[side]);
+    // a fixed stick reads against where its base is drawn now, a page resized while it is held too
+    const r = touchGamepadStageRect(), anchor = touchGamepadFloating ? touchGamepadStickAnchors[side] :
+        touchGamepadSideCenter(side, r.width, r.height);
+    const delta = p.subtract(anchor);
     touchGamepadSticks[side] = delta.scale(2/touchGamepadSize).clampLength();
     touchGamepadButtons[touchGamepadStickButton(side)] = 1;
 }
@@ -1443,6 +1679,15 @@ function touchGamepadStartBlockedAt(p, W, H)
             return true;
     return false;
 }
+// if the touch gamepad takes a finger that landed in one of its zones: one on a control, or while paused any on the
+// start zone; a finger in a zone's box but on none of its controls is not the gamepad's
+function touchGamepadTakes(t)
+{
+    if (paused) return t.target === touchGamepadZoneC;
+    const r = touchGamepadStageRect();
+    return !!touchGamepadControlAt(vec2(t.clientX - r.left, t.clientY - r.top), r.width, r.height);
+}
+
 function touchGamepadStartBlockSide(side)
 { return touchGamepadSideHasControl(side) && !(touchGamepadFloating && touchGamepadSideStick(side)); }
 
@@ -1451,8 +1696,13 @@ function touchGamepadPointerDown(e, zone)
     // a mouse on a touchscreen laptop clicks the game, the zones are there even while the gamepad is hidden
     if (!touchGamepadEnable || e.pointerType === 'mouse') return;
     e.preventDefault();
-    zone.setPointerCapture(e.pointerId);
+    // the browser refuses a capture while the pointer is locked, or for a pointer it no longer counts as active,
+    // as Chrome's device mode can; the zone still takes the touch, it only stops following a finger that slides off
+    try { zone.setPointerCapture(e.pointerId); } catch { }
+    // with passthrough a finger on none of the controls is the game's, a tap on its UI, which wakes no gamepad
+    if (touchGamepadPassthrough && !touchGamepadTakes(e)) return;
     touchGamepadTimer.set();
+    touchGamepadHandedOver = false;
 
     // resume audio on first interaction
     if (soundEnable && !headlessMode && audioContext && !audioIsRunning())
@@ -1513,6 +1763,16 @@ function touchGamepadPointerMove(e)
     // face buttons & start are held until release (no slide-between this pass)
 }
 
+// a stick let go of, by its finger lifting or by a blur, a hidden page, a real gamepad or an editor taking over: one
+// held through a resize goes back to its side's place, its anchor in the old stage's pixels
+function touchGamepadStickRelease(side)
+{
+    touchGamepadStickPointerId[side] = undefined;
+    // a stick held through a resize forgets its old anchor, and the layout is made again, which draws its ring home
+    touchGamepadStickStale[side] && (touchGamepadStickAnchors[side] = undefined, touchGamepadStickStale[side] = 0,
+        touchGamepadNeedRelayout = true);
+}
+
 function touchGamepadPointerUp(e)
 {
     const role = touchGamepadPointerRole.get(e.pointerId);
@@ -1521,7 +1781,7 @@ function touchGamepadPointerUp(e)
     if (role === 'stick0' || role === 'stick1')
     {
         const side = role === 'stick1' ? 1 : 0;
-        touchGamepadStickPointerId[side] = undefined;
+        touchGamepadStickRelease(side);
         touchGamepadSticks[side] = vec2();
         delete touchGamepadButtons[touchGamepadStickButton(side)];
     }
@@ -1529,5 +1789,5 @@ function touchGamepadPointerUp(e)
         delete touchGamepadButtons[9];
     else // 'face<n>'
         delete touchGamepadButtons[+role.slice(4)];
-    touchGamepadTimer.set();
+    touchGamepadTimer.set(); // a finger lifted after a real gamepad took over has no role, and returned above
 }

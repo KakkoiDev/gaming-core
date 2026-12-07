@@ -4,8 +4,8 @@ In a scaffolded starter read actions from input.js: [input-actions](input-action
 
 Local reference paths:
 
-- [input.js](../starters/input.js) (gaming-core action layer, 1.27.0)
-- [shorts input.js](../vendor/littlejs/examples/shorts/input.js) (1.27.2 reference)
+- [input.js](../starters/input.js) (gaming-core action layer, 1.31.0)
+- [shorts input.js](../vendor/littlejs/examples/shorts/input.js) (1.31.4 reference)
 - [topDown.js](../vendor/littlejs/examples/shorts/topDown.js)
 - [game.js](../vendor/littlejs/examples/platformer/game.js)
 

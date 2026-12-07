@@ -18,6 +18,9 @@
  *  @type {PostProcessPlugin}
  *  @memberof PostProcess */
 let postProcess;
+// its hooks are added once: one made again in a release build, as in a scene's enter, takes the old one's place and
+// its hooks drive it
+let postProcessPluginAdded = false;
 
 /////////////////////////////////////////////////////////////////////////
 /**
@@ -45,7 +48,16 @@ class PostProcessPlugin
         ASSERT(engineInitialized || headlessMode, 'create the plugin after engineInit, e.g. in gameInit');
         ASSERT(!postProcess, 'Post process already initialized');
         ASSERT(!(includeMainCanvas && feedbackTexture), 'Post process cannot both include main canvas and use feedback texture');
+        // one made again in a release build takes the old one's place, which gives back what it made on the GPU
+        postProcess?.setShaderCode(postProcess.shaderCode);
         postProcess = this;
+
+        // the options it was made with, read by the hooks from the one in place, as they are added once
+        /** @property {boolean} - Combine mainCanvas onto glCanvas, may be changed while it runs */
+        this.includeMainCanvas = includeMainCanvas;
+        /** @property {boolean} - Pass the shader's own output from the previous frame as iChannel1, may be turned on
+         *  while it runs, the feedback texture made then */
+        this.feedback = feedbackTexture;
 
         /** @property {string} - The shadertoy style mainImage code it shades with, see setShaderCode */
         this.shaderCode = postProcessShaderCode(shaderCode);
@@ -54,14 +66,21 @@ class PostProcessPlugin
          *  and the feedback texture holds the last frame drawn with it on */
         this.enabled = true;
 
-        /** @property {Object<string, number|Array<number>>} - The game's own values for the shader, a uniform each
-         *  by its name, a number a float and a list of 2 to 4 numbers a vector, set every frame as they are; an
-         *  effect setting can be one of these names, so it changes every frame without making the shader again, all
-         *  but glow's size, which sets how many samples it takes; adding or removing a name makes the shader again,
-         *  and the shader is first made at the first render, so values set right after the plugin are in it; a name
-         *  is a GLSL name not starting with an underscore, which the effects keep for their own, nor i and a capital
-         *  or gl_, and not c, uv or p, the names mainImage works on
-         *  @type {Object<string, number|Array<number>>} */
+        /** @property {boolean} - Read the frame with hard edged sampling, so an effect that samples between pixels,
+         *  a blur, glow, the CRT curve or chromatic aberration, steps from pixel to pixel as pixel art does; off, the
+         *  default, it reads smoothly between them, whatever tilesPixelated is; a frame read at its own pixels, as a
+         *  pass-through or a vignette does, looks the same either way */
+        this.pixelated = false;
+
+        /** @property {Object<string, PostProcessValue>} - The game's own values for the shader, a uniform each
+         *  by its name, a number a float and a list of 2 to 4 numbers a vector, as a Color is its four channels, a
+         *  vector its axes and a typed array its numbers, the forms Shader.setUniform takes, set every frame as they
+         *  are; an effect setting can be one of these names, so it changes every frame without making the shader
+         *  again, all but glow's size, which sets how many samples it takes; adding or removing a name makes the
+         *  shader again, and the shader is first made at the first render, so values set right after the plugin are
+         *  in it; a name is a GLSL name not starting with an underscore, which the effects keep for their own, nor i
+         *  and a capital or gl_, and not c, uv or p, the names mainImage works on
+         *  @type {Object<string, PostProcessValue>} */
         this.values = {};
         // the names of the values the shader was made with
         this.valueNames = '';
@@ -82,21 +101,16 @@ class PostProcessPlugin
         // the shader is made at the first render, so values the game sets after this, which its code may name, are
         // declared in it
         !headlessMode && !glEnable && console.warn('PostProcessPlugin: WebGL not enabled!');
-        engineAddPlugin(undefined, postProcessRender, postProcessContextLost, postProcessContextRestored);
+        postProcessPluginAdded || engineAddPlugin(undefined, postProcessRender, postProcessContextLost,
+            postProcessContextRestored);
+        postProcessPluginAdded = true;
 
         function initPostProcess()
         {
             if (headlessMode || !glEnable) return;
 
-            // create resources, the feedback starting black, as if the frame before the first were empty
-            if (feedbackTexture)
-            {
-                postProcess.feedbackTexture = glCreateTexture();
-                glContext.bindTexture(glContext.TEXTURE_2D, postProcess.feedbackTexture);
-                glContext.texImage2D(glContext.TEXTURE_2D, 0, glContext.RGBA, 1, 1, 0, glContext.RGBA,
-                    glContext.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
-                glContext.bindTexture(glContext.TEXTURE_2D, glActiveTexture);
-            }
+            // create resources
+            postProcess.feedback && postProcessFeedbackMake();
             postProcess.texture = glCreateTexture();
             postProcess.shader = glCreateProgram(
                 '#version 300 es\n' +            // specify GLSL ES version
@@ -140,6 +154,8 @@ class PostProcessPlugin
         function postProcessRender()
         {
             if (headlessMode || !glEnable || !postProcess.enabled) return;
+            ASSERT(!(postProcess.includeMainCanvas && postProcess.feedback),
+                'Post process cannot both include main canvas and use feedback texture'); // as made, or changed after
 
             // clear out the buffer, before anything here binds its own
             glFlush();
@@ -169,10 +185,25 @@ class PostProcessPlugin
             glContext.pixelStorei(glContext.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
             glContext.disable(glContext.BLEND);
 
+            // feedback turned on after it was made: its texture is made now, before unit 0 holds the frame, which
+            // making it would rebind
+            postProcess.feedback && !postProcess.feedbackTexture && postProcessFeedbackMake();
+            // turned off, it lets go of its texture, so turned on again it starts black, not from a frame long gone
+            if (!postProcess.feedback && postProcess.feedbackTexture)
+                glContext.deleteTexture(postProcess.feedbackTexture), postProcess.feedbackTexture = undefined;
+
             // setup texture
             glContext.activeTexture(glContext.TEXTURE0);
             glContext.bindTexture(glContext.TEXTURE_2D, postProcess.texture);
-            if (includeMainCanvas)
+            // smooth or hard edged as pixelated says now, the frame and the feedback alike
+            const filter = postProcess.pixelated ? glContext.NEAREST : glContext.LINEAR;
+            const setFilter = ()=>
+            {
+                glContext.texParameteri(glContext.TEXTURE_2D, glContext.TEXTURE_MAG_FILTER, filter);
+                glContext.texParameteri(glContext.TEXTURE_2D, glContext.TEXTURE_MIN_FILTER, filter);
+            };
+            setFilter();
+            if (postProcess.includeMainCanvas)
             {
                 // copy main canvas to work canvas at the backing store size,
                 // mainCanvasSize is css pixels so it would lose resolution
@@ -201,12 +232,11 @@ class PostProcessPlugin
                 glContext.copyTexImage2D(glContext.TEXTURE_2D, 0, glContext.RGBA, 0, 0, glCanvas.width, glCanvas.height, 0);
             }
 
-            // the previous frame's output, on the second texture unit
-            if (feedbackTexture)
-            {
-                glContext.activeTexture(glContext.TEXTURE1);
-                glContext.bindTexture(glContext.TEXTURE_2D, postProcess.feedbackTexture);
-            }
+            // the previous frame's output, on the second texture unit, nothing there without feedback, where a
+            // texture something else left would be read
+            glContext.activeTexture(glContext.TEXTURE1);
+            glContext.bindTexture(glContext.TEXTURE_2D, postProcess.feedback ? postProcess.feedbackTexture : null);
+            postProcess.feedback && setFilter();
 
             // the 3D depth, when render3D draws it, on the third texture unit, with what sceneDepth needs to read it
             const depth = typeof render3D != 'undefined' && render3D?.depthTexture ? render3D : undefined;
@@ -224,10 +254,11 @@ class PostProcessPlugin
             glContext.uniform1i(uniformLocation('iChannel1'), 1);
             glContext.uniform1i(uniformLocation('iChannel2'), 2);
             glContext.uniform1f(uniformLocation('iTime'), time);
-            glContext.uniform3f(uniformLocation('iResolution'), mainCanvas.width, mainCanvas.height, 1);
+            // the buffer's size, which a browser that clamped it made smaller than the main canvas
+            glContext.uniform3f(uniformLocation('iResolution'), glCanvas.width, glCanvas.height, 1);
             for (const name in postProcess.values)
             {
-                const value = postProcess.values[name], location = uniformLocation(name);
+                const value = postProcessValueList(postProcess.values[name]), location = uniformLocation(name);
                 if (isArray(value))
                     [, , glContext.uniform2fv, glContext.uniform3fv, glContext.uniform4fv][value.length]?.call(glContext, location, value);
                 else
@@ -235,7 +266,7 @@ class PostProcessPlugin
             }
             glContext.drawArrays(glContext.TRIANGLE_STRIP, 0, 4);
 
-            if (feedbackTexture)
+            if (postProcess.feedback)
             {
                 // keep this frame's output for the next one, in the feedback texture still bound to the second
                 // unit, then hand the first texture unit back to the engine
@@ -281,17 +312,47 @@ class PostProcessPlugin
 
 ///////////////////////////////////////////////////////////////////////////////
 
+/** A value of postProcess.values: a number, a list of 2 to 4 numbers, a Color, a vector or a typed array
+ *  @typedef {number|Array<number>|Color|Vector2|Vector3|Float32Array} PostProcessValue
+ *  @memberof PostProcess */
+
+// a value as the shader takes it, a number or a list: a Color its four channels, a vector its axes, a typed array its
+// numbers
+function postProcessValueList(value)
+{
+    if (value instanceof Color) return [value.r, value.g, value.b, value.a];
+    if (value instanceof Vector2) return [value.x, value.y];
+    if (ArrayBuffer.isView(value)) return [.../** @type {Float32Array} */ (value)];
+    const v = /** @type {Vector3} */ (value);
+    if (v && typeof v === 'object' && isNumber(v.x) && isNumber(v.y) && isNumber(v.z)) return [v.x, v.y, v.z];
+    return value;
+}
+
 // what the shader declares of the game's values, each name and its length, so a value that changes either makes the
 // shader again
-const postProcessValueKey = (values)=> Object.entries(values).map(([name, v])=> name + ':' + (isArray(v) ? v.length : 1)).join();
+const postProcessValueKey = (values)=> Object.entries(values).map(([name, v])=>
+{
+    const value = postProcessValueList(v);
+    return name + ':' + (isArray(value) ? value.length : 1);
+}).join();
 
 // the code the pass shades with: none passes the frame through, and code with no mainImage of its own, an effect like
 // postProcessVignette() given alone, is a piece that postProcessEffects joins into one
-function postProcessShaderCode(shaderCode)
+function postProcessShaderCode(/** @type {string|undefined} */ shaderCode)
 {
     ASSERT(!shaderCode || typeof shaderCode === 'string', 'shader code must be a string');
     return !shaderCode ? postProcessEffects() :
         shaderCode.includes('mainImage') ? shaderCode : postProcessEffects(shaderCode);
+}
+
+// the feedback texture of the post process in place, starting black, as if the frame before the first were empty
+function postProcessFeedbackMake()
+{
+    postProcess.feedbackTexture = glCreateTexture();
+    glContext.bindTexture(glContext.TEXTURE_2D, postProcess.feedbackTexture);
+    glContext.texImage2D(glContext.TEXTURE_2D, 0, glContext.RGBA, 1, 1, 0, glContext.RGBA,
+        glContext.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
+    glContext.bindTexture(glContext.TEXTURE_2D, glActiveTexture);
 }
 
 // the fragment shader of the post process pass around its mainImage snippet: the frame on iChannel0, the last output
@@ -303,9 +364,10 @@ function postProcessFragmentSource(shaderCode, values={})
     let declared = '';
     for (const name in values)
     {
-        const value = values[name], length = isArray(value) ? value.length : 1;
+        const value = postProcessValueList(values[name]), length = isArray(value) ? value.length : 1;
         ASSERT(postProcessNameCheck(name), 'a postProcess value needs a name GLSL takes that the shader does not use', name);
-        ASSERT(!isArray(value) || length >= 2 && length <= 4, 'a postProcess value is a number or 2 to 4 of them', name);
+        ASSERT(isArray(value) ? length >= 2 && length <= 4 : isNumber(value) || typeof value === 'boolean',
+            'a postProcess value is a number, 2 to 4 of them, a Color or a vector', name);
         declared += `uniform ${length > 1 ? 'vec' + length : 'float'} ${name};`;
     }
     return '#version 300 es\n' +        // specify GLSL ES version
@@ -368,6 +430,10 @@ function postProcessBloom(threshold=.6, strength=1, size=6, includeMainCanvas=fa
 // order into one shader; a piece works on c, the pixel's color, and uv, where it is on the screen from 0 to 1, with p
 // its pixel; one that bends uv or samples the frame, the curve, chromatic and glow, goes before the ones that shade
 
+// whether the pixel is on the picture: past the curve's edge uv is off it, where the curve left black, and an effect
+// that reads the picture again leaves the pixel alone, or a read there takes the picture's edge, stretched out
+const postProcessOnPicture = 'all(lessThanEqual(abs(uv - .5), vec2(.5)))';
+
 // a number as GLSL writes it, a float with a point
 // an effect setting: a number written into the code, or the name of a postProcess value, read from it each frame
 const postProcessNumber = (n)=> typeof n === 'string' ?
@@ -376,25 +442,10 @@ const postProcessNumber = (n)=> typeof n === 'string' ?
         n && abs(n) < .01 ? String(n) : n.toFixed(4)); // a small one keeps its digits, as 1.5e-7 or 0.00015
 
 // a GLSL name for a value or a setting, which no part of the shader uses already: not the engine's own, i and a
-// capital, nor those of mainImage or an effect's own locals, which start with an underscore, nor a GLSL word
-const postProcessGLSLWords = new Set(('c uv p sceneDepth mainImage main ' +
-    // keywords and reserved words
-    'attribute const uniform varying layout centroid flat smooth noperspective patch sample break continue do for ' +
-    'while switch case default if else subroutine in out inout float double int void bool true false invariant ' +
-    'precise discard return lowp mediump highp precision struct common partition active asm class union enum ' +
-    'typedef template this resource goto inline noinline public static extern external interface long short half ' +
-    'fixed unsigned superp input output filter sizeof cast namespace using coherent volatile restrict readonly ' +
-    'writeonly atomic_uint uint mat2 mat3 mat4 vec2 vec3 vec4 ivec2 ivec3 ivec4 bvec2 bvec3 bvec4 uvec2 uvec3 uvec4 ' +
-    // built in functions
-    'radians degrees sin cos tan asin acos atan sinh cosh tanh asinh acosh atanh pow exp log exp2 log2 sqrt ' +
-    'inversesqrt abs sign floor trunc round roundEven ceil fract mod modf min max clamp mix step smoothstep isnan ' +
-    'isinf length distance dot cross normalize faceforward reflect refract matrixCompMult outerProduct transpose ' +
-    'determinant inverse lessThan lessThanEqual greaterThan greaterThanEqual equal notEqual any all not textureSize ' +
-    'texture textureProj textureLod textureOffset texelFetch texelFetchOffset textureProjOffset textureLodOffset ' +
-    'textureProjLod textureProjLodOffset textureGrad textureGradOffset textureProjGrad textureProjGradOffset dFdx ' +
-    'dFdy fwidth').split(' '));
+// capital, nor those of mainImage or an effect's own locals, which start with an underscore; a GLSL word is named
+// by the compile error
 const postProcessNameCheck = (name)=> /^[A-Za-z][A-Za-z0-9_]*$/.test(name) && !name.includes('__') &&
-    !/^(i[A-Z]|gl_|webgl_|GL_|mat[2-4]|[dfh]vec[2-4]|[iu]?(sampler|image)([123]D|Cube|Buffer|External))/.test(name) && !postProcessGLSLWords.has(name);
+    !/^(i[A-Z]|gl_|webgl_|GL_|(c|uv|p|sceneDepth|mainImage|main)$)/.test(name);
 
 /**
  * Join effects into one post process shader, in the order given, for PostProcessPlugin or setShaderCode
@@ -453,7 +504,10 @@ function postProcessGlow(threshold=.6, strength=1, size=6)
         }`;
     }
     return `        // glow
-        vec3 _glow = vec3(0);${code}
+        vec3 _glow = vec3(0);
+        if (${postProcessOnPicture})
+        {${code}
+        }
         c.rgb += _glow * ${typeof strength === 'string' ? postProcessNumber(strength) + ' / ' + taps + '.' :
             (strength / taps).toFixed(6)};`; // a number as before, a value's name divided in the shader
 }
@@ -515,8 +569,36 @@ function postProcessCurve(strength=.1)
 }
 
 /**
+ * The mouse bent as postProcessCurve bends the picture, for setMouseScreenTransform, so it points at what is drawn
+ * under it at any screen size
+ * - Only what is drawn into the curved picture lines up: the WebGL canvas, and the main canvas with
+ *   includeMainCanvas on, which takes what is drawn on it by the time the post process runs; a UI on the main
+ *   canvas, like UISystemPlugin's, needs includeMainCanvas and its plugin made before the PostProcessPlugin, since
+ *   plugins render in the order they were made
+ * @param {number} [strength] - The same strength given postProcessCurve
+ * @return {MouseScreenTransform}
+ * @example
+ * new UISystemPlugin; // first, so its UI is drawn by the time the main canvas is curved
+ * new PostProcessPlugin(postProcessEffects(postProcessCurve(.1)), true);
+ * setMouseScreenTransform(postProcessCurveMouse(.1));
+ * @memberof PostProcess
+ */
+function postProcessCurveMouse(strength=.1)
+{
+    ASSERT(isNumber(strength), 'postProcessCurveMouse takes the curve strength as a number', strength);
+    return (pos)=>
+    {
+        // as the shader does: the screen from -1 to 1, pushed out by how far from the middle it is
+        const d = vec2(pos.x / mainCanvasSize.x * 2 - 1, pos.y / mainCanvasSize.y * 2 - 1);
+        const k = 1 + strength * d.dot(d);
+        return vec2((d.x * k + 1) / 2 * mainCanvasSize.x, (d.y * k + 1) / 2 * mainCanvasSize.y);
+    };
+}
+
+/**
  * Split red and blue apart toward the edges, like a cheap lens; put it before what shades the picture
- * @param {number|string} [strength] - How far apart at the edge, as a part of the screen
+ * @param {number|string} [strength] - How far red and blue each move at the edge, as a part of the screen, so they
+ *   end up twice this apart
  * @return {string}
  * @memberof PostProcess
  */
@@ -524,8 +606,8 @@ function postProcessChromatic(strength=.005)
 {
     return `        // chromatic
         vec2 _d = (uv - .5) * ${postProcessNumber(strength)} * 2.;
-        c.r = texture(iChannel0, uv + _d).r;
-        c.b = texture(iChannel0, uv - _d).b;`;
+        if (${postProcessOnPicture})
+            c.r = texture(iChannel0, uv + _d).r, c.b = texture(iChannel0, uv - _d).b;`;
 }
 
 // a blur's widest is 32 pixels, past which its 24 taps sit far enough apart to show; a value's is the game's to keep
@@ -547,7 +629,7 @@ function postProcessDiscBlur(weight)
             _sum += texture(iChannel0, _puv).rgb * _w;
             _total += _w;
         }
-        c.rgb = _total > 0. ? _sum / _total : c.rgb;`;
+        c.rgb = _total > 0. && ${postProcessOnPicture} ? _sum / _total : c.rgb;`;
 }
 
 /**
@@ -610,7 +692,7 @@ function postProcessOutline(color=BLACK, thickness=1, threshold=.02)
         float _dx = abs(sceneDepth(uv + vec2(_o.x, 0)) + sceneDepth(uv - vec2(_o.x, 0)) - 2. * _d);
         float _dy = abs(sceneDepth(uv + vec2(0, _o.y)) + sceneDepth(uv - vec2(0, _o.y)) - 2. * _d);
         vec4 _line = vec4(${n(color.r)}, ${n(color.g)}, ${n(color.b)}, ${n(color.a)});
-        if (LJS_HAS_DEPTH)
+        if (LJS_HAS_DEPTH && ${postProcessOnPicture})
             c.rgb = mix(c.rgb, _line.rgb, _line.a * step(${n(threshold)}, max(_dx, _dy) / max(abs(_d), 1e-6)));`;
 }
 

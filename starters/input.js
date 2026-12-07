@@ -1,5 +1,5 @@
 /*
-    gaming-core input layer for LittleJS 1.27.0 (classic script, MIT, see LICENSE-gaming-core.txt)
+    gaming-core input layer for LittleJS 1.31.0 (classic script, MIT, see LICENSE-gaming-core.txt)
     Load order in index.html: dist/littlejs.js, then input.js, then game.js.
 
     One call per engine tick, at the top of gameUpdate:
@@ -218,7 +218,7 @@ const gcInputCore = {
 };
 
 ///////////////////////////////////////////////////////////////////////////////
-// Engine adapter: reads LittleJS 1.27.0 input globals
+// Engine adapter: reads LittleJS 1.31.0 input globals
 
 const gcInput = {
     options: {storageKey: '', stickDeadZone: .1, padStyle: 'position', fixed: ['pause', 'back']},

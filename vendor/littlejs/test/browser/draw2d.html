@@ -1,6 +1,13 @@
 <!DOCTYPE html><meta charset=utf-8>
 <title>LittleJS smoke: 2D draws</title>
-<script src=../../dist/littlejs.js></script>
+<!-- draw2d.html?build=release or ?build=min runs the same draws on that build, which no other page loads -->
+<script>
+{
+    const build = new URLSearchParams(location.search).get('build');
+    const file = build === 'release' ? 'littlejs.release.js' : build === 'min' ? 'littlejs.min.js' : 'littlejs.js';
+    document.write('<script src="../../dist/' + file + '"><\/script>');
+}
+</script>
 <script src=smoke.js></script>
 <pre id=result>PENDING</pre>
 <script>
@@ -33,6 +40,11 @@ smokeRun(async ()=>
             rgb(0, 0, 1));                                                     // bottom right, green plus blue
     }, ()=> {});
     check('WebGL is on', glEnable && !!glContext);
+    // the build asked for is the one that ran: a release build has no debug, a minified one no indented source
+    const build = new URLSearchParams(location.search).get('build');
+    const minified = !String(drawRect).includes('\n    ');
+    build && check('it is the ' + build + ' build', build === 'release' ? !debug && !minified : minified,
+        'debug ' + debug + ', minified ' + minified);
     engineStep();
     checkPixel('the clear color shows', .25, .25, [0, 0, 255, 255]);
     checkPixel('a rectangle draws in its color', .25, .75, [255, 0, 0, 255]);

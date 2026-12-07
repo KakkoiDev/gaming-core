@@ -146,14 +146,18 @@ The UI System, UI Layout and UI Tile Slice shorts each show one part.`,
 
 '3d': `
 A tour of the 3D plugin in one scene: an island to roll a ball around.
-Arrow keys roll the ball, space jumps, and the orbs are there to
-collect. F switches to a free camera to look around.
+Arrow keys roll the ball the way the camera faces, space jumps, and the
+orbs are there to collect. The camera swings around behind the ball,
+and dragging with the right mouse button turns it. F switches to a free
+camera to look around.
 
 ## What it shows
 - Terrain from a height map, with shadows, fog and a sky
 - Meshes built from shapes, a forest drawn with instancing, sprites and
   text in 3D
 - Point lights, particles, a trail, bloom and sound placed in 3D
+- A ThirdPersonCamera3D that swings behind the ball and pulls in at
+  the hills
 - The island as a 3D level, made once from noise: Esc then 0 opens the
   level editor, where T sculpts and paints the terrain and the Place list
   adds trees, sprites and orbs; the edits are autosaved, and Save writes
@@ -186,13 +190,13 @@ const exampleList =
     new ExampleInfo('Shapes', 'shapes.js', 'Draw geometric shapes and primitives', false, 'circle, ellipse, rectangle, polygon, lines'),
     new ExampleInfo('Colors', 'colors.js', 'Color manipulation and HSL', false, 'hue, saturation, blending, rectangle'),
     new ExampleInfo('Vectors', 'vectors.js', 'Vector2 math operations', false, 'math, add, rotate, lerp, normalize, reflect'),
-    new ExampleInfo('Text', 'text.js', 'Text with outlines, alignment, fonts, rows and screen placement', false, 'drawText, drawTextScreen, font, outline, align, beginner'),
+    new ExampleInfo('Text', 'text.js', 'Text with outlines, alignment, fonts, rows and screen placement', false, 'drawText, drawTextScreen, font, outline, align, beginner, icon, setTextIcon'),
     new ExampleInfo('Random', 'random.js', 'Random numbers, and a seeded generator that repeats', false, 'rand, randInt, randColor, RandomGenerator, seed, dice, beginner'),
     new ExampleInfo('Rendering'),
     new ExampleInfo('Texture', 'texture.js', 'Texture display and manipulation', false, 'sprites, loading, tiles'),
     new ExampleInfo('Texture Wrapped', 'textureWrapped.js', 'Textures tiled with wrap counts', false, 'background, pattern, repeat, tile, sprites'),
     new ExampleInfo('Sprite Atlas', 'spriteAtlas.js', 'Sprite atlas and tile rendering', false, 'sheet, frames, tiles'),
-    new ExampleInfo('Animation', 'animation.js', 'Sprite animation system', false, 'frames, loop, ping pong, tiles, sprites, SpriteAnimation, SpriteAnimator, clips'),
+    new ExampleInfo('Animation', 'animation.js', 'Sprite animation system', false, 'frames, loop, ping pong, tiles, sprites, SpriteAnimation, SpriteAnimator, clips, frame'),
     new ExampleInfo('Texture Sheet', 'textureSheet.js', 'Pack images into a texture sheet at runtime', false, 'loadSprite, atlas, packing, sprites, frames'),
     new ExampleInfo('Texture Atlas', 'textureAtlas.js', 'Import a pre-packed atlas with named frames', false, 'loadAtlas, packer, animation, sprites'),
     new ExampleInfo('Blending', 'blending.js', 'Additive blending and transparency', false, 'alpha, color, tiles, smooth'),
@@ -201,6 +205,7 @@ const exampleList =
     new ExampleInfo('Particle Effects', 'particleEffects.js', 'Every built-in particle effect, one line each', false, 'particles, effects, fire, smoke, explosion, sparks, magic, rain, snow, hue'),
     new ExampleInfo('Particle Options', 'particleOptions.js', 'One effect, and what each option does to it', false, 'particles, effects, options, scale, hue, saturation, tile, burst'),
     new ExampleInfo('Tile Layer', 'tileLayer.js', 'Tile layer rendering system', false, 'level, map, grid, particles'),
+    new ExampleInfo('Decals', 'decals.js', 'Paint trails and splats drawn into a canvas layer on the GPU', false, 'decals, paint, splat, canvas layer, CanvasLayer, drawRect, picture'),
     new ExampleInfo('Low Resolution Output', 'lowRes.js', 'Crisp low resolution rendering', false, 'pixelated, retro, canvasFixedSize, pixel art'),
     new ExampleInfo('Clock', 'clock.js', 'Animated analog clock', false, 'time, rotation, lines, rectangle'),
     new ExampleInfo('Starfield', 'starfield.js', 'Animated parallax starfield', false, 'space, movement, depth, rectangle'),
@@ -219,6 +224,7 @@ const exampleList =
     new ExampleInfo('Input', 'input.js', 'Keyboard, mouse, touch and gamepad input', false, 'input, control'),
     new ExampleInfo('Vibrate', 'vibrate.js', 'Device and gamepad vibration', false, 'haptic, rumble, gamepad, mobile, ui'),
     new ExampleInfo('Camera Mouse Drag', 'cameraDrag.js', 'Drag the camera around with the mouse', false, 'ui, input, control'),
+    new ExampleInfo('Camera Shake', 'cameraShake.js', 'Shake the view for a bump or a blast', false, 'camera, shake, trauma, screen shake, juice, explosion, cameraShake, direction'),
     new ExampleInfo('Timers', 'timers.js', 'Timer objects and UI', false, 'delay, interval, slider'),
     new ExampleInfo('Physics and collision'),
     new ExampleInfo('Physics', 'physics.js', 'Objects that fall, bounce, slide and float, and a sensor', false, 'gravity, restitution, friction, mass, gravityScale, collideWithObject, sensor, objects'),
@@ -245,6 +251,7 @@ const exampleList =
     new ExampleInfo('Post Effects', 'postEffects.js', 'The built in effects: TV, scanlines, vignette, glow and more', false, 'post process, tv, crt, scanlines, noise, vignette, curve, chromatic, bloom, glow, effect'),
     new ExampleInfo('Object Shaders', 'shaders.js', 'Custom shaders on sprites and draws', false, 'webgl, visual, effect, Shader, setShader'),
     new ExampleInfo('Light System', 'lightSystem.js', 'Soft additive 2D lights and a searchlight cone', false, 'webgl, visual, lighting, additive, color, glow, cone, coneAngle, spotlight, searchlight, flashlight, headlight'),
+    new ExampleInfo('Normal Maps', 'lightNormalMaps.js', 'Sprites that catch 2D lights with normal maps', false, 'webgl, lighting, normal map, bump, normalMap, height, sun, shading, depth'),
     new ExampleInfo('Light Shadows', 'lightShadows.js', 'Lights blocked by walls, tinted by glass and shone through a gel', false, 'webgl, visual, lighting, shadow, shadows, glass, castShadow, emissive, directional, sun, gel, cookie, gobo, projector'),
     new ExampleInfo('Tweakables', 'tweakables.js', 'Change values live from a debug panel', false, 'debug, tweak, slider, tuning, panel'),
     new ExampleInfo('Level Editor', 'levelEditor.js', 'Paint a level and place objects, then play it', false, 'debug, editor, tiled, tile layer, objects, level, map'),
@@ -254,6 +261,7 @@ const exampleList =
     new ExampleInfo('Box2D Car', 'box2dCar.js', 'Drivable car with Box2D physics', false, 'objects, vehicle, suspension, wheels'),
     new ExampleInfo('Box2D Pool', 'box2dPool.js', 'Pool table game with Box2D physics', false, 'objects, game'),
     new ExampleInfo('Box2D Tile Layer', 'box2dTileLayer.js', 'Tile layer with Box2D physics', false, 'objects, level, map, grid'),
+    new ExampleInfo('Box2D Platformer', 'box2dPlatformer.js', 'One way ledges and conveyor belts with Box2D physics', false, 'objects, platformer, one way, conveyor, preSolve, surfaceSpeed'),
     new ExampleInfo('Mini games'),
     new ExampleInfo('Pong Game', 'pongGame.js', 'Classic paddle ball bouncing', false, 'objects, collision'),
     new ExampleInfo('Flappy Game', 'flappyGame.js', 'Flappy bird style game', false, 'objects, obstacles'),
@@ -273,15 +281,18 @@ const exampleList =
     new ExampleInfo('3D Shapes', 'render3dShapes.js', 'The shape builders, lit and shadowed', false, 'mesh, sphere, lathe, shading, specular'),
     new ExampleInfo('3D Mesh Operations', 'render3dMeshOps.js', 'Bevels, CSG cuts, mirror and spin', false, 'mesh, bevel, chamfer, csg, subtract, union, intersect, mirror, spin'),
     new ExampleInfo('3D Billboards', 'render3dBillboards.js', 'Tile sprites that always face the camera', false, 'billboard, sprite, soft shadow'),
-    new ExampleInfo('3D Height Map', 'render3dHeightMap.js', 'Terrain from height and color images', false, 'terrain, heightmap, raycast'),
+    new ExampleInfo('3D Height Map', 'render3dHeightMap.js', 'Terrain from height and color images', false, 'terrain, heightmap, raycast, fog, setFog'),
     new ExampleInfo('3D Sync 2D', 'render3dSync2D.js', 'A 2D platformer with 2D physics, drawn in 3D', false, 'sync2D, 2D physics, platformer, tile collision, crates'),
     new ExampleInfo('3D Voxels', 'render3dVoxels.js', 'Walk, jump, dig and build in a voxel world', false, 'voxel, blocks, minecraft, first person, jump, VoxelMap'),
     new ExampleInfo('3D Collision', 'render3dCollision.js', 'Solid objects, bouncing and picking', false, 'solid, sphere, box, cylinder, picking'),
-    new ExampleInfo('3D First Person', 'render3dFirstPerson.js', 'Walk a maze with mouse look, WASD and a flashlight', false, 'first person, camera, maze, flashlight, spotlight, shadows, night'),
+    new ExampleInfo('3D Mesh Collider', 'render3dMeshCollider.js', 'Walk a level made of one mesh: ramps, stairs and walls', false, 'MeshCollider, collision, level, capsule, ramp, stairs, slope, groundAngle'),
+    new ExampleInfo('3D First Person', 'render3dFirstPerson.js', 'Walk a maze with mouse look, WASD and a flashlight', false, 'first person, camera, maze, flashlight, spotlight, shadows, night, fog, setFog, FirstPersonCamera3D, gamepad'),
+    new ExampleInfo('3D Third Person', 'render3dThirdPerson.js', 'Run a ball around with a camera that swings behind it', false, 'third person, camera, follow, orbit, platformer, walls, ThirdPersonCamera3D'),
     new ExampleInfo('3D Lens Flare', 'render3dLensFlare.js', 'The sun flares across the screen and hides behind pillars', false, 'lens flare, sun, glow, ghosts, occlusion'),
     new ExampleInfo('3D Lights', 'render3dLights.js', 'Colored point lights and a directional fill', false, 'light, point light, Light3D, DirectionalLight3D'),
     new ExampleInfo('3D Particles', 'render3dParticles.js', 'Fire, smoke, sparks and a fountain', false, 'particles, emitter, additive'),
-    new ExampleInfo('3D Water', 'render3dWater.js', 'Rain on a pool, waves from a cellular automaton', false, 'water, waves, ripple, rain, cellular automaton, dynamicDraw, trails, particles'),
+    new ExampleInfo('3D Lit Billboards', 'render3dLitBillboards.js', 'A cloud of sprites lit by a light drifting through it', false, 'billboard, sprite, lighting, cloud, smoke, round, roundLighting, Light3D'),
+    new ExampleInfo('3D Water', 'render3dWater.js', 'Rain on a pool, waves from a cellular automaton', false, 'water, waves, ripple, rain, cellular automaton, dynamicDraw, trails, particles, fog, setFog'),
     new ExampleInfo('3D Ambient Occlusion', 'render3dAmbientOcclusion.js', 'Creases darkened from the depth texture', false, 'ambient occlusion, ssao, depth, depthTexture, post process, sceneDepth'),
     new ExampleInfo('3D Materials', 'render3dMaterials.js', 'Normal maps, reflections and glowing windows', false, 'material, normal map, bump, shininess, reflection, fresnel, emissive map, normalMapFromHeight'),
     new ExampleInfo('3D Reflections', 'render3dReflections.js', 'A chrome ball reflecting the scene, under a sky painted in code', false, 'reflection, environment map, cube map, capture, CubeCamera, sky box, skybox, chrome, mirror, roughness, makeCubeMap'),
@@ -295,6 +306,7 @@ const exampleList =
     new ExampleInfo('3D Glow', 'render3dGlow.js', 'Bloom from the post processing plugin', false, 'bloom, post processing, light'),
     new ExampleInfo('3D Instancing', 'render3dInstancing.js', 'Thousands of cubes in one draw call', false, 'instancing, batch, performance, InstancedMesh3D'),
     new ExampleInfo('3D Shaders', 'render3dShaders.js', 'Custom surface and lighting shaders', false, 'shader, Shader, lighting, toon'),
+    new ExampleInfo('3D Grass', 'render3dGrass.js', 'A field of grass swaying in the wind, bent by a vertex shader', false, 'grass, wind, vertex shader, mainVertex, uniform, setUniform, instanceData, setDataAt, InstancedMesh3D'),
     new ExampleInfo('3D Level Editor', 'render3dLevelEditor.js', 'Place boxes, lights and coins, then walk around', false, 'debug, editor, level, level3DLoad, level3DAddType, handles, snap, free camera'),
     new ExampleInfo('3D Prefab Maker', 'render3dPrefab.js', 'Build a prefab in the level editor and save it for a game to place', false, 'debug, editor, prefab, level3DAddPrefab, level3DLoadPrefab, reuse'),
     new ExampleInfo('3D Dodge Game', 'render3dDodgeGame.js', 'Dodge boxes tumbling in from every side', false, 'chase camera, shadows, sound'),
@@ -308,7 +320,7 @@ const exampleList =
     new ExampleInfo('Box2D Plugin', 'box2d', 'Full Box2D physics demo', true, 'objects, bodies, joints', fullExampleInfo['box2d']),
     new ExampleInfo('HTML Menus', 'htmlMenu', 'HTML UI integration', true, 'web, browser, overlay, button, slider, textbox', fullExampleInfo['htmlMenu']),
     new ExampleInfo('UI System Plugin Demo', 'uiSystem', 'Complete UI system demo', true, 'menu, overlay, button, slider, checkbox', fullExampleInfo['uiSystem']),
-    new ExampleInfo('3D Plugin', '3d', 'An island with shadows, lights and bloom', true, 'terrain, heightmap, shadows, lights', fullExampleInfo['3d']),
+    new ExampleInfo('3D Plugin', '3d', 'An island with shadows, lights and bloom', true, 'terrain, heightmap, shadows, lights, fog', fullExampleInfo['3d']),
     new ExampleInfo('Three.js 3D Demo', 'threejs', '3D platformer rendered with Three.js', true, 'camera, mesh, physics', fullExampleInfo['threejs']),
 ];
 
@@ -439,6 +451,8 @@ async function loadFile(filename, largeExample, fallbackInfo='')
         {
             codeMirror.setOption('mode', 'javascript');
             codeMirror.setValue(text);
+            codeMirror.off('change', codeInput); // a full example turned live edit off, on once
+            codeMirror.on('change', codeInput);
         }
         else
             textareaCode.value = text;
@@ -451,6 +465,9 @@ async function loadFile(filename, largeExample, fallbackInfo='')
             return;
         setExampleInfo(fallbackInfo);
         setErrorMessage(error.message);
+        // the editor still has the last example's code, which Use strict or Live edit would run under this name
+        codeIsJS = false;
+        clearTimeout(inputTimeout);
     }
 }
 
@@ -736,6 +753,8 @@ function showSharedCode(code)
     {
         codeMirror.setOption('mode', 'javascript');
         codeMirror.setValue(code);
+        codeMirror.off('change', codeInput); // a full example turned live edit off, on once
+        codeMirror.on('change', codeInput);
     }
     else
         textareaCode.value = code;
@@ -779,7 +798,8 @@ function codeInput()
 
 function restartCode()
 {
-    // manually restart/run the code regardless of live edit setting
+    // manually restart/run the code regardless of live edit setting; a full example's code view holds no code
+    if (!codeIsJS) return;
     const code = codeMirror ? codeMirror.getValue() : textareaCode.value;
     setCode(code);
 }
@@ -787,6 +807,7 @@ function restartCode()
 function setFrameControlsEnabled(enabled=true)
 {
     buttonPause.disabled = !enabled;
+    enabled || (buttonPause.textContent = 'Pause'); // a short paused before a full example, which is not paused
     buttonRestart.disabled = !enabled;
     buttonFullscreen.disabled = !enabled;
     checkboxWebGL.disabled = !enabled;

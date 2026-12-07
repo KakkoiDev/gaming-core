@@ -120,6 +120,8 @@ function isBlack(c) { return c.r <= 0 && c.g <= 0 && c.b <= 0 && c.a <= 0; }
 function tile(index=0, size=tileDefaultSize, texture=0, padding=tileDefaultPadding, bleed=tileDefaultBleed)
 {
     ASSERT(isVector2(index) || typeof index === 'number', 'index must be a vec2 or number');
+    ASSERT(typeof index !== 'number' || Number.isInteger(index), 'tile: index must be whole, a fraction slides the ' +
+        'sprite, use |0', index);
     ASSERT(isVector2(size) || typeof size === 'number', 'size must be a vec2 or number');
     ASSERT(isNumber(texture) || texture instanceof TextureInfo, 'texture must be a number or TextureInfo');
     ASSERT(isNumber(padding), 'padding must be a number');
@@ -149,7 +151,8 @@ function tile(index=0, size=tileDefaultSize, texture=0, padding=tileDefaultPaddi
     let x, y;
     if (typeof index === 'number')
     {
-        const cols = textureInfo.size.x / sizePaddedX |0;
+        // at least one, so the first tile of a texture no wider than it is its corner, not NaN
+        const cols = max(1, textureInfo.size.x / sizePaddedX |0);
         x = index % cols;
         y = index / cols |0;
     }
@@ -159,6 +162,7 @@ function tile(index=0, size=tileDefaultSize, texture=0, padding=tileDefaultPaddi
         y = index.y;
     }
     const pos = new Vector2(x*sizePaddedX + padding, y*sizePaddedY + padding);
+    ASSERT(x >= 0 && y >= 0, 'tile: the index must not be negative', index);
     return new TileInfo(pos, size, textureInfo, padding, bleed);
 }
 
@@ -204,17 +208,30 @@ class TileInfo
     { return new TileInfo(this.pos.add(offset), this.size, this.textureInfo, this.padding, this.bleed, this.columns); }
 
     /** Returns a copy of this tile offset by a number of animation frames
-    *  Frames wrap down to the next row if columns is set
+    *  - Frames step along the row and carry on at the start of the next row of the texture, counted as tile() counts,
+    *    for a tile on the texture's grid as tile() makes them
+    *  - With columns set they wrap down by that many frames from this one instead
     *  @param {number} frame - Offset to apply in animation frames
     *  @return {TileInfo}
     */
     frame(frame)
     {
-        ASSERT(typeof frame === 'number', 'TileInfo.frame: frame must be a number', frame);
+        ASSERT(Number.isInteger(frame) && frame >= 0, 'TileInfo.frame: frame must be a whole number, 0 or more, a ' +
+            'fraction slides the sprite, use |0', frame);
         const w = this.size.x + this.padding*2;
         const h = this.size.y + this.padding*2;
-        const x = (this.columns ? frame % this.columns : frame) * w;
-        const y = (this.columns ? frame / this.columns | 0 : 0) * h;
+        let x = (this.columns ? frame % this.columns : frame) * w;
+        let y = (this.columns ? frame / this.columns | 0 : 0) * h;
+        const across = this.textureInfo?.size.x / w | 0; // tiles across the texture, as tile() counts them
+        const onGrid = (this.pos.x - this.padding) % w === 0; // where tile() puts one, not a packed sheet's
+        const column = this.pos.x / w | 0, count = column + frame;
+        if (!this.columns && onGrid && column < across && count >= across)
+        {
+            // past the last column tile() counts: on along the texture's grid, rows down, as tile() counts its index,
+            // even where a last column whose right padding was trimmed would still fit
+            x = (count % across - column) * w;
+            y = (count / across | 0) * h;
+        }
         ASSERT(!this.textureInfo || this.pos.x + x + this.size.x <= this.textureInfo.size.x, 'frame extends beyond texture width!');
         ASSERT(!this.textureInfo || this.pos.y + y + this.size.y <= this.textureInfo.size.y, 'frame extends beyond texture height!');
         return this.offset(new Vector2(x, y));
@@ -303,6 +320,54 @@ class TextureInfo
         glRegisterTextureInfo(this);
     }
 
+    /** Put new pixels into part of the texture without uploading all of it, for a texture that changes as the game
+     *  runs, like an atlas decoded every frame where only a few tiles changed; what was batched with the old pixels
+     *  is drawn first
+     *  - x and y are image pixels from the top left, as a tile's pos is, and the rectangle must be inside the image
+     *  - With WebGL only the texture changes, so a lost context brings back the image as it was: keep the image up to
+     *    date too, or put the pixels in again from a plugin's glContextRestored
+     *  - Without WebGL the image is what is drawn, so it must be a canvas, and the pixels are written into it
+     *  - Call it outside the 3D pass, which may still hold draws that read the old pixels
+     *  @param {Uint8Array|Uint8ClampedArray|ImageData|HTMLImageElement|HTMLCanvasElement|OffscreenCanvas|ImageBitmap} pixels -
+     *    RGBA bytes, width * height * 4 of them, or an image put in at its own size
+     *  @param {number} [x]
+     *  @param {number} [y]
+     *  @param {number} [width] - Width of a byte array's rectangle, the whole image by default
+     *  @param {number} [height] - Height of a byte array's rectangle, the whole image by default */
+    updateData(pixels, x=0, y=0, width=this.size.x, height=this.size.y)
+    {
+        const isBytes = pixels instanceof Uint8Array || pixels instanceof Uint8ClampedArray;
+        if (!isBytes) // an image goes in at its own size, not the size it is laid out at
+        {
+            const image = /** @type {HTMLImageElement} */ (pixels); // naturalWidth is an img's own, undefined on the rest
+            width = image.naturalWidth || pixels.width, height = image.naturalHeight || pixels.height;
+        }
+        ASSERT(isBytes || !ArrayBuffer.isView(pixels) && width > 0 && height > 0,
+            'updateData needs RGBA bytes, a Uint8Array or Uint8ClampedArray, or an image');
+        ASSERT(!isBytes || pixels.length >= width * height * 4, 'updateData needs width * height * 4 bytes');
+        ASSERT(x >= 0 && y >= 0 && x + width <= this.size.x && y + height <= this.size.y,
+            'updateData rectangle must be inside the texture');
+        if (headlessMode) return;
+        if (glEnable && this.glTexture)
+            return glSetTextureSubData(this.glTexture, pixels, x, y, width, height);
+
+        // without WebGL the canvas itself is drawn
+        const image = this.image, context = image && 'getContext' in image ? image.getContext('2d') : undefined;
+        ASSERT(!!context, 'updateData without WebGL needs a canvas image');
+        if (!context) return;
+        if (isBytes || pixels instanceof ImageData)
+        {
+            const data = isBytes ? new ImageData(new Uint8ClampedArray(pixels.buffer, pixels.byteOffset,
+                width * height * 4), width, height) : pixels;
+            context.putImageData(data, x, y);
+        }
+        else
+        {
+            context.clearRect(x, y, width, height); // replaced, not drawn over
+            context.drawImage(pixels, x, y);
+        }
+    }
+
     /** Destroys the WebGL texture */
     destroyWebGLTexture() { glUnregisterTextureInfo(this); }
 
@@ -319,11 +384,14 @@ class TextureInfo
         glSetTextureWrap(this.glTexture, wrap);
     }
 
-    /** Make this texture hard edged or smooth on its own, whatever tilesPixelated says for the rest; it is made again
-     *  with the new filtering
+    /** Make this texture hard edged or smooth on its own, whatever tilesPixelated says for the rest; a change makes it
+     *  again from its image with the new filtering, since a smooth one is stored premultiplied with mipmaps, so
+     *  pixels put in with updateData are lost unless the image has them too, as after a lost context
      *  @param {boolean} [pixelated] - undefined follows tilesPixelated again */
     setPixelated(pixelated)
     {
+        // the same setting keeps the texture as it is; undefined remakes it, to follow tilesPixelated as it is now
+        if (pixelated !== undefined && pixelated === this.pixelated) return;
         this.pixelated = pixelated;
         if (!this.glTexture) return;
         this.destroyWebGLTexture();
@@ -344,11 +412,14 @@ class TextureInfo
  * - Read tileInfo each frame for the frame to draw, from an object's update or before a drawTile
  * - loop, play and pingPong each start over from the first frame; stop holds the current one
  * - play(onEnd) calls onEnd once the play ends, on the first read after it, since there is no update to call it
- * - Frames follow each other along the row, as tileInfo.frame counts them
+ * - Frames follow each other along the row and on into the next row of the sheet, as tileInfo.frame counts them
+ * - Each frame can show for a time of its own, a list of seconds, as Aseprite times them; atlasAnimation makes one
+ * - At a negative speed it plays backward from the last frame, in every mode
  * - SpriteAnimator switches between a character's animations by name
  * @example
  * const walk = new SpriteAnimation(tile(0, 16), 4, .1); // four frames, a tenth of a second each
  * const attack = new SpriteAnimation(tile(4, 16), 3, .05).play(); // once, then holds the last frame
+ * const swing = new SpriteAnimation(tile(8, 16), 3, [.3, .05, .2]); // a long wind up, a quick hit
  * // in update: this.tileInfo = (attack.isDone ? walk : attack).tileInfo;
  * @memberof Draw
  */
@@ -357,20 +428,23 @@ class SpriteAnimation
     /** Create an animation over a run of frames, looping from the start
      *  @param {TileInfo} tileInfo - The first frame
      *  @param {number} frameCount - How many frames, one or more
-     *  @param {number} [frameTime] - Seconds each frame shows for */
+     *  @param {number|Array<number>} [frameTime] - Seconds each frame shows for, or a list of them, one a frame */
     constructor(tileInfo, frameCount, frameTime=.1)
     {
         ASSERT(tileInfo instanceof TileInfo, 'the first frame must be a TileInfo');
-        ASSERT(frameCount >= 1 && frameTime > 0, 'an animation needs at least one frame and a positive frame time');
-        /** @property {TileInfo} - The first frame, the others follow it along the row */
+        ASSERT(frameCount >= 1 && (isArray(frameTime) ? frameTime.length === frameCount && frameTime.every((t)=> t > 0) :
+            frameTime > 0), 'an animation needs at least one frame and a positive frame time, or one for each frame');
+        /** @property {TileInfo} - The first frame, the others follow it as tileInfo.frame counts them */
         this.firstTile = tileInfo;
         /** @property {number} - How many frames */
         this.frameCount = frameCount;
-        /** @property {number} - Seconds each frame shows for */
+        /** @property {number|Array<number>} - Seconds each frame shows for, or a list of them, one a frame
+         *  @type {number|Array<number>} */
         this.frameTime = frameTime;
         /** @property {number} - Rate multiplier, 2 plays twice as fast; set it before starting */
         this.speed = 1;
-        /** @property {string} - How it runs: 'loop', 'once' or 'pingPong', set by loop, play and pingPong */
+        /** @property {'loop'|'once'|'pingPong'} - How it runs, set by loop, play and pingPong
+         *  @type {'loop'|'once'|'pingPong'} */
         this.mode = 'loop';
         /** @property {number} - Engine time it started at */
         this.startTime = time;
@@ -405,7 +479,7 @@ class SpriteAnimation
     stop() { this.heldFrame = this.frame; return this; }
 
     /** Start over from the first frame in a mode, with no end callback
-     *  @param {string} [mode] - 'loop', 'once' or 'pingPong', the current mode when left out
+     *  @param {'loop'|'once'|'pingPong'} [mode] - The current mode when left out
      *  @return {SpriteAnimation} */
     restart(mode=this.mode)
     {
@@ -418,7 +492,37 @@ class SpriteAnimation
 
     /** How many frames have gone by since the start, fractional
      *  @return {number} */
-    get elapsedFrames() { return (time - this.startTime) * this.speed / this.frameTime; }
+    get elapsedFrames()
+    {
+        const t = (time - this.startTime) * this.speed, times = this.frameTime;
+        let f;
+        if (!isArray(times))
+            f = t / times;
+        else
+        {
+            // frames of their own times: whole runs of the mode, then the steps of this one gone by, each as long as
+            // the frame it shows, so pingPong's way back and a backward play time each frame as it shows
+            const n = this.frameCount, steps = this.mode == 'pingPong' ? max(2 * n - 2, 1) : n;
+            const s = this.speed < 0 ? -1 : 1, step = (k)=> times[spriteAnimationFrame(this, s * k)];
+            let run = 0, k = 0;
+            for (let i = 0; i < steps; ++i) run += step(i);
+            const runs = floor(abs(t) / run);
+            let rest = abs(t) - runs * run;
+            while (k < steps - 1 && rest >= step(k)) rest -= step(k++);
+            f = s * (runs * steps + k + rest / step(k));
+        }
+        // time steps by 1/60, so a whole number of frames can come out a hair under it, snapped so each lasts the same
+        const r = round(f);
+        return abs(f - r) < 1e-6 ? r : f;
+    }
+
+    /** Seconds to show each frame once, at a speed of 1
+     *  @return {number} */
+    get duration()
+    {
+        const times = this.frameTime;
+        return isArray(times) ? times.reduce((a, b)=> a + b, 0) : times * this.frameCount;
+    }
 
     /** The frame showing now, 0 to frameCount-1
      *  @return {number} */
@@ -427,13 +531,9 @@ class SpriteAnimation
         this.isDone; // a read after a play ends calls onEnd, which may start it over
         if (this.heldFrame !== undefined)
             return this.heldFrame;
-        const n = this.frameCount, f = floor(this.elapsedFrames);
-        if (this.mode == 'once') // backward it counts down from the last frame, showing it from the start
-            return clamp(this.speed < 0 ? n - 1 + ceil(this.elapsedFrames) : f, 0, n - 1);
-        if (this.mode == 'loop')
-            return mod(f, n);
-        const period = max(2 * n - 2, 1), k = mod(f, period); // there and back, the ends once each
-        return k < n ? k : period - k;
+        // backward a frame shows from when the count reaches it until the next, as forward, so the first shows
+        // for as long as the rest
+        return spriteAnimationFrame(this, this.speed < 0 ? ceil(this.elapsedFrames) : floor(this.elapsedFrames));
     }
 
     /** The tile of the frame showing now
@@ -453,6 +553,18 @@ class SpriteAnimation
         }
         return done;
     }
+}
+
+// the frame an animation shows a whole number of frames in, counted down from the last frame at a negative speed
+function spriteAnimationFrame(animation, f)
+{
+    const n = animation.frameCount, start = animation.speed < 0 ? n - 1 : 0;
+    if (animation.mode == 'once')
+        return clamp(start + f, 0, n - 1);
+    if (animation.mode == 'loop')
+        return mod(start + f, n);
+    const period = max(2 * n - 2, 1), k = mod(start + f, period); // there and back, the ends once each
+    return k < n ? k : period - k;
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -486,14 +598,29 @@ class SpriteAnimator
     }
 
     /** Show a clip, starting it over in its own mode unless it is showing and has not ended
+     *  - On the update a play ends, before anything read it, set calls that play's onEnd and leaves what it did, so
+     *    a game setting the clip every update follows its onEnd; to start the same clip again then, on a press,
+     *    read isDone first, which calls the onEnd, after which set starts it over, or call clip.play(onEnd)
      *  @param {string} name - The clip's name
      *  @param {function():void} [onEnd] - Called once when a play clip ends, as with SpriteAnimation.play
      *  @return {SpriteAnimator} */
     set(name, onEnd)
     {
         ASSERT(this.clips[name], 'no clip named ' + name);
-        if (name == this.name && !this.clip.isDone)
-            return this;
+        if (name == this.name)
+        {
+            // showing and not ended, it plays on, with the onEnd given now when there is one
+            const clip = this.clip, hadEnd = !!clip.onEnd;
+            if (!clip.isDone)
+            {
+                onEnd && (clip.onEnd = onEnd);
+                return this;
+            }
+            // it just ended and that check called its onEnd: what the onEnd did stands, a switch to another clip, a
+            // flag the next set reads, or this clip started again with a callback of its own, as a combo's next hit
+            if (hadEnd)
+                return this;
+        }
         this.name = name;
         this.clip.restart();
         this.clip.onEnd = onEnd;
@@ -530,6 +657,11 @@ class SpriteAnimator
 }
 
 ///////////////////////////////////////////////////////////////////////////////
+/** A value a Shader's snippet reads as a uniform: a number, a boolean, a Vector2, a Vector3, a Color, a Matrix4, or a
+ *  list of 2, 3, 4, 9 or 16 numbers
+ *  @typedef {number|boolean|Vector2|Color|ArrayLike<number>|{x: number, y: number, z: number}|{m: Float32Array}} ShaderUniform
+ *  @memberof Draw */
+
 /**
  * Shader - A custom fragment shader for objects and draws, 2D or 3D
  * - Write a mainImage function in the post processing style, the renderer wraps it with its own program
@@ -543,16 +675,40 @@ class SpriteAnimator
  *   premultiplied too. premultipliedTexture is true there, so a snippet that changes the alpha, or makes a see
  *   through color of its own, scales the rgb with it: `if (premultipliedTexture) c.rgb *= k;`
  * - Compiled once per renderer by the first draw that needs it; a bad snippet throws with the GLSL log in debug
- * - Make each Shader once, at init, and share it; every one made lives for the session with its programs
+ * - Make each Shader once, at init, and share it; every one made keeps its programs until dispose()
  * - Names in both renderers: iChannel0 the texture, iTime, iResolution, premultipliedTexture, and localUV, 0 to 1
  *   across the sprite or the mesh's own uv
  * - Names in 3D only: worldPos, worldNormal, cameraPos, sunDirection, sunColor, ambientColor, ambientGroundColor,
- *   lightCount, lights[i], lightColors[i] and shadow()
+ *   lightCount, lights[i], lightColors[i], lightCones[i] (a spotlight's cone: k = clamp(dot(c.xyz, toPixel) - c.w,
+ *   0., 1.) is 1 inside it and 0 past its edge, toPixel the unit way from the light, and 1 everywhere for a light
+ *   with no cone; the light is faded by k*k*(3.-2.*k), smoothstep, as the engine lights it) and shadow(), the
+ *   sun's shadow or render3D.shadowLight's when it is set, and viewProjection, the camera's matrix from the world
+ *   to the screen, for a snippet that sets its own depth: vec4 c = viewProjection * vec4(p, 1.); gl_FragDepth =
+ *   c.z / c.w * .5 + .5 puts it at world point p; only on the screen, the shadow map and sceneDepth draw the mesh
+ *   where it is
  * - In 3D the snippet may also define void mainNormal(inout vec3 n), given the normal facing the camera after the
  *   normal map, in world space, to bend it per pixel for waves or ripples; the lighting, specular, reflection and
  *   fog then all use it, as they use a normal map
- * - In 3D the shadow map is drawn without the Shader, cut only by the texture's alpha, so a snippet that removes
- *   parts of a surface still shadows with the whole of it
+ * - In 3D the shadow map is drawn without the Shader's fragment code, cut only by the texture's alpha, so a snippet
+ *   that removes parts of a surface still shadows with the whole of it
+ * - In 3D a second snippet, the vertex code, may define void mainVertex(inout vec3 pos, inout vec3 normal), given
+ *   each vertex's place and normal in world space, an instance's own in a batch, to move it for wind, waves or a
+ *   wobble; it runs in the shadow map and the camera's depth too, so a moved vertex casts and hides where it is
+ *   drawn. Its names: iTime, iResolution, cameraPos, iChannel0 (texture or texelFetch in the vertex stage), localUV,
+ *   modelMatrix, instanceData (the four numbers an InstancedMesh3D's setDataAt gives, the fragment code may read it
+ *   too) and vertexColor, the vertex color times the tint, which it may change. The culling sphere is the mesh's
+ *   own, so one that moves vertices far may be culled at the screen's edge: set mesh.radius larger after its first
+ *   draw, which measures it (kept until the mesh changes), or turn off render3D.frustumCulling
+ * - A Shader of vertex code alone, new Shader('', vertexCode), keeps the 3D plugin's own look; in 2D a Shader's
+ *   vertex code is not used
+ * - Values of the game's own, uniforms, are given by name when it is made and read by name in the snippets, which
+ *   need not declare them: new Shader(code, '', {glow: 1, tint: RED}), then shader.setUniform('glow', 2) as often as
+ *   needed, with no recompile; each is declared in the snippets that use it, so one may share a name with an input
+ *   of the engine's in the other stage, and is sent to a program only when it changed; a name the engine's shader
+ *   uses already, like lightColor, or tint in vertex code, a name of i and a capital, kept for the engine's, as
+ *   iTime, or a common GLSL built-in function or reserved word, as step, distance, sample or filter, which would
+ *   not compile, is refused by an assert in debug builds; a matrix list
+ *   is column by column; in 3D set a value outside the 3D pass, it holds for the frame
  * @example
  * const fade = new Shader(`
  * void mainImage(out vec4 c, vec2 uv)
@@ -567,20 +723,75 @@ class SpriteAnimator
  */
 class Shader
 {
-    /** Create a shader from a fragment snippet that defines void mainImage(out vec4 c, vec2 uv)
-     *  @param {string} fragmentCode */
-    constructor(fragmentCode)
+    /** Create a shader from a fragment snippet that defines void mainImage(out vec4 c, vec2 uv), and in 3D a vertex
+     *  snippet that defines void mainVertex(inout vec3 pos, inout vec3 normal)
+     *  @param {string} [fragmentCode] - Left out or empty with vertex code, the 3D plugin's own look
+     *  @param {string} [vertexCode] - 3D only
+     *  @param {Object<string, ShaderUniform>} [uniforms] - Values the snippets read by name, declared for them: a
+     *    number is a float, a boolean a bool, a Vector2 a vec2, a Vector3 a vec3, a Color a vec4, and a list of 2, 3,
+     *    4, 9 or 16 numbers, or a Matrix4, a vec2, vec3, vec4, mat3 or mat4; change one with setUniform */
+    constructor(fragmentCode='', vertexCode='', uniforms={})
     {
-        ASSERT(isStringLike(fragmentCode) && String(fragmentCode).includes('mainImage'), 'a Shader needs fragment code that defines mainImage');
-        /** @property {string} - The mainImage snippet */
+        ASSERT(isStringLike(fragmentCode) && isStringLike(vertexCode), 'a Shader takes its snippets as strings');
+        ASSERT(String(fragmentCode).includes('mainImage') || !fragmentCode && String(vertexCode).includes('mainVertex'),
+            'a Shader needs fragment code that defines mainImage, or vertex code alone');
+        ASSERT(!vertexCode || String(vertexCode).includes('mainVertex'), 'a Shader\'s vertex code defines mainVertex');
+        /** @property {string} - The mainImage snippet, empty for a 3D Shader of vertex code alone */
         this.fragmentCode = String(fragmentCode);
+        /** @property {string} - The mainVertex snippet, 3D only, empty for none */
+        this.vertexCode = String(vertexCode);
         /** @property {WebGLProgram|undefined} - The 2D program, compiled by the first draw that needs it, read only
          *  @type {WebGLProgram|undefined} */
         this.program = undefined;
         /** @property {WebGLProgram|undefined} - The 3D program, compiled by the 3D plugin the same way, read only
          *  @type {WebGLProgram|undefined} */
         this.program3D = undefined;
+        /** @property {WebGLProgram|undefined} - The 3D depth program a Shader with vertex code draws the shadow map
+         *  and the camera's depth with, so a vertex it moves casts and hides where it is drawn, read only
+         *  @type {WebGLProgram|undefined} */
+        this.shadowProgram3D = undefined;
+        /** @property {boolean} - In 2D, write what mainImage gives as it is, with the draw's alpha, leaving out the
+         *  draw's color and additive color, for data rather than a picture, as the light system's normal pass does;
+         *  its output is taken as straight color, not premultiplied, whatever the texture; set it before the shader
+         *  first draws, its program is built then */
+        this.noTint = false;
+        // each uniform's GLSL type, fixed by its first value, and its value as the numbers sent, which setUniform
+        // changes and the version counts, so a program is sent them only when they changed since it last was
+        /** @type {Object<string, string>} */
+        this.uniformTypes = {};
+        /** @type {Object<string, number|Float32Array>} */
+        this.uniformValues = {};
+        this.uniformsVersion = 0;
+        for (const name in uniforms)
+        {
+            debug && debugShaderUniformName(name, fragmentCode, vertexCode); // a legal name, not the engine's
+            const type = this.uniformTypes[name] = glUniformType(uniforms[name]);
+            ASSERT(!!type, 'a Shader uniform is a number, boolean, vector, Color, matrix or list of 2, 3, 4, 9 or 16 numbers',
+                name, uniforms[name]);
+            this.uniformValues[name] = glUniformData(uniforms[name], type);
+        }
         glShaderObjects.push(this); // a lost context drops the programs of every one
+    }
+
+    /** Change a uniform's value: in 2D what was drawn with the shader before it keeps the old value, in 3D the
+     *  value holds for the frame, so set it outside the 3D pass
+     *  @param {string} name - One of those the shader was made with
+     *  @param {ShaderUniform} value - Of the same kind it was made with */
+    setUniform(name, value)
+    {
+        const type = this.uniformTypes[name];
+        ASSERT(!!type, 'setUniform: the Shader was not made with this uniform', name);
+        ASSERT(glUniformType(value) === type, 'setUniform: a uniform keeps the kind it was made with', name, value);
+        if (!type) return;
+        // the same value again, as one set every frame that has not changed, needs no flush and no send
+        const data = glUniformData(value, type), old = this.uniformValues[name];
+        if (typeof data === 'number' ? old === data :
+            typeof old !== 'number' && old?.length === data.length && data.every((v, i)=> old[i] === v))
+            return;
+        // what was batched with the old value is drawn first
+        glContext && !headlessMode && glBatchShader === this && glFlush();
+        this.uniformValues[name] = data;
+        ++this.uniformsVersion;
     }
 
     /** Let go of this shader: its compiled programs are freed and it leaves the engine's list of shaders, which
@@ -815,6 +1026,7 @@ function drawTextureWrapped(pos, size, wrapCount, texture=0, color=WHITE,
             if (glSkipScreenSpace) return;
             [pos, size, angle] = screenToWorldTransform(pos, size, angle);
         }
+        ASSERT(!!textureInfo.glTexture, 'texture has no WebGL texture, draw it with useWebGL false');
         glSetTexture(textureInfo.glTexture);
         glDraw(pos.x, pos.y, size.x, size.y, angle,
             0, 0, wrapCount.x, wrapCount.y,
@@ -841,6 +1053,7 @@ function drawTextureWrapped(pos, size, wrapCount, texture=0, color=WHITE,
     // in that case globalAlpha must NOT also apply color.a
     const alphaBaked = !noTint && additiveColor && !isBlack(additiveColor);
     let source = textureInfo.image;
+    if (!source?.width || !source.height) return; // a failed image, which a tint can not be baked from either
     if (!noTint)
     {
         // a bake is a pass over every pixel, so it is kept for the image until its tint changes; a canvas, which has
@@ -861,28 +1074,34 @@ function drawTextureWrapped(pos, size, wrapCount, texture=0, color=WHITE,
 
     context = context || drawContext;
     context.save();
-    // smooth or pixelated as the texture says, as WebGL draws it
-    textureInfo.pixelated === undefined || (context.imageSmoothingEnabled = !textureInfo.pixelated);
-    context.translate(pos.x + .5, pos.y + .5);
-    context.rotate(angle);
-    context.globalAlpha = alphaBaked ? 1 : color.a;
+    try
+    {
+        // smooth or pixelated as the texture says, as WebGL draws it
+        textureInfo.pixelated === undefined || (context.imageSmoothingEnabled = !textureInfo.pixelated);
+        context.translate(pos.x + .5, pos.y + .5);
+        context.rotate(angle);
+        context.globalAlpha = alphaBaked ? 1 : color.a;
 
-    const pattern = context.createPattern(source, 'repeat');
-    // map pattern-source pixels into user space so the rect contains
-    // wrapCount.x × wrapCount.y repeats
-    const m = new DOMMatrix()
-        .translate(-size.x/2, -size.y/2)
-        .scale(size.x / (wrapCount.x * source.width),
-               size.y / (wrapCount.y * source.height));
-    pattern.setTransform(m);
-    context.fillStyle = pattern;
-    context.fillRect(-size.x/2, -size.y/2, size.x, size.y);
-    context.globalAlpha = 1;
-    context.restore();
+        // null for an image that failed to load, which draws nothing
+        const pattern = context.createPattern(source, 'repeat');
+        if (!pattern) return;
+        // map pattern-source pixels into user space so the rect contains
+        // wrapCount.x × wrapCount.y repeats
+        const m = new DOMMatrix()
+            .translate(-size.x/2, -size.y/2)
+            .scale(size.x / (wrapCount.x * source.width),
+                   size.y / (wrapCount.y * source.height));
+        pattern.setTransform(m);
+        context.fillStyle = pattern;
+        context.fillRect(-size.x/2, -size.y/2, size.x, size.y);
+    }
+    finally { context.restore(); } // puts back the alpha, the smoothing and the transform
 }
 
 /** Draw connected lines between a series of points
- *  @param {Array<Vector2>} points
+ *  - WebGL draws one batch of at most about 41,000 vertices, so about 20,000 points; a longer list asserts in debug
+ *    builds and draws nothing in release, so draw it in parts, Canvas2D has no such cap
+ *  @param {Array<Vector2>} points - In its own space, y up, in screen space too, where drawLine's ends go down
  *  @param {number}  [width]
  *  @param {Color}   [color=WHITE]
  *  @param {boolean} [wrap] - Should the last point connect to the first?
@@ -953,6 +1172,8 @@ function drawLineList(points, width=.1, color=WHITE, wrap=false, pos=vec2(), ang
  *  @memberof Draw */
 function drawLine(posA, posB, width=.1, color=WHITE, pos=vec2(), angle=0, useWebGL=glEnable, screenSpace=drawScreenSpace, context)
 {
+    // the width comes before the color, a color there is a mistake the debug lines' order invites
+    ASSERT(isNumber(width), 'drawLine: width must be a number, it comes before the color', width);
     const halfDelta = vec2((posB.x - posA.x)/2, (posB.y - posA.y)/2);
     const size = vec2(width, halfDelta.length()*2);
     const middle = posA.add(halfDelta);
@@ -978,7 +1199,8 @@ function drawLine(posA, posB, width=.1, color=WHITE, pos=vec2(), angle=0, useWeb
 function drawRegularPoly(pos, size=vec2(1), sides=3, color=WHITE, lineWidth=0, lineColor=BLACK, angle=0, useWebGL=glEnable, screenSpace=drawScreenSpace, context)
 {
     ASSERT(isVector2(size), 'size must be a vec2');
-    ASSERT(isNumber(sides), 'sides must be a number');
+    ASSERT(isNumber(sides) && sides < Infinity, 'sides must be a number, and not Infinity');
+    sides = min(sides, 1e4); // more could not be seen, and Infinity would loop until memory ran out
 
     // build regular polygon points, into vectors kept for the next, as drawPoly is done with them when it returns
     const points = drawRegularPolyPoints, pool = drawRegularPolyPool;
@@ -999,7 +1221,9 @@ const drawRegularPolyPoints = [], drawRegularPolyPool = [];
 /** Draw colored polygon using passed in points
  *  - WebGL fills a polygon whose edges do not cross, concave or not; a self crossing one, like a star through its
  *    outer points, fills wrong there, so draw it as its simple outline or in parts
- *  @param {Array<Vector2>} points - Array of Vector2 points
+ *  - WebGL draws one batch of at most about 41,000 vertices: about 41,000 points convex, 8,000 concave; more asserts
+ *    in debug builds and draws nothing in release, so draw it in parts, Canvas2D has no such cap
+ *  @param {Array<Vector2>} points - In its own space, y up, in screen space too, where drawLine's ends go down
  *  @param {Color}   [color=WHITE]
  *  @param {number}  [lineWidth]
  *  @param {Color}   [lineColor=BLACK]
@@ -1088,7 +1312,7 @@ function drawEllipse(pos, size=vec2(1), color=WHITE, angle=0, lineWidth=0, lineC
 
     if (useWebGL && glEnable)
     {
-        const sides = glCircleSides;
+        const sides = clamp(round(glCircleSides), 3, 1e4); // the global set by hand too
         if (lineWidth > 0)
         {
             // draw as a regular polygon, the outline is made from the points at their size
@@ -1152,6 +1376,9 @@ function drawCircle(pos, size=1, color=WHITE, lineWidth=0, lineColor=BLACK, useW
 }
 
 let drawEllipseGradientOffset = 0;
+// the points and colors of drawEllipseGradient, and the rim's points, kept from call to call
+const drawEllipseGradientPoints = [], drawEllipseGradientColors = [], drawEllipseGradientRim = [];
+
 /** Draw an ellipse filled with a radial gradient from the center to the rim
  *  - Best when batched with other untextured polys
  *  - If drawing mostly textured sprites, bake the gradient into a texture and use drawTile instead
@@ -1187,27 +1414,29 @@ function drawEllipseGradient(pos, size=vec2(1), colorInner=WHITE, colorOuter=CLE
         // so back-to-back gradients at the same position have their hole
         // (from gpu edge-rule on the boundary line-degen) at different rim
         // verts and don't visibly stack
-        const sides = glCircleSides;
+        const sides = clamp(round(glCircleSides), 3, 1e4);
         const radiusX = size.x/2, radiusY = size.y/2;
         const innerInt = colorInner.rgbaInt();
         const outerInt = colorOuter.rgbaInt();
         const offset = drawEllipseGradientOffset++;
         const c = cos(-angle), s = sin(-angle);
-        const rim = (a) =>
+        // the rim's first point, then the center and the rim by turns, going round; in arrays kept from call to call,
+        // since the batch copies them at once
+        const n = sides*2 + 1, points = drawEllipseGradientPoints, colors = drawEllipseGradientColors;
+        points.length = colors.length = n;
+        for (let k = 0; k < n; ++k)
         {
+            if (k & 1)
+            {
+                points[k] = pos;
+                colors[k] = innerInt;
+                continue;
+            }
+            const i = k ? sides - k/2 : 0, a = ((i+offset)%sides)/sides*PI*2;
             const lx = sin(a)*radiusX, ly = cos(a)*radiusY;
-            return vec2(pos.x + lx*c - ly*s, pos.y + lx*s + ly*c);
-        };
-        const startA = (offset%sides)/sides*PI*2;
-        const points = [rim(startA)];
-        const colors = [outerInt];
-        for (let i=sides; i-- > 0;)
-        {
-            const a = ((i+offset)%sides)/sides*PI*2;
-            points.push(pos);
-            colors.push(innerInt);
-            points.push(rim(a));
-            colors.push(outerInt);
+            const p = points[k] = drawEllipseGradientRim[k] ||= vec2();
+            p.x = pos.x + lx*c - ly*s, p.y = pos.y + lx*s + ly*c;
+            colors[k] = outerInt;
         }
         glDrawColoredPoints(points, colors);
     }
@@ -1250,6 +1479,7 @@ function drawCircleGradient(pos, size=1, colorInner=WHITE, colorOuter=CLEAR_WHIT
 /**
  * @callback Canvas2DDrawFunction - A function that draws to a 2D canvas context
  * @param {CanvasRenderingContext2D|OffscreenCanvasRenderingContext2D} context
+ * @return {void}
  * @memberof Draw
  */
 
@@ -1281,11 +1511,14 @@ function drawCanvas2D(pos, size, angle=0, mirror=false, drawFunction, screenSpac
         angle -= cameraAngle;
     }
     context.save();
-    context.translate(pos.x+.5, pos.y+.5);
-    context.rotate(angle);
-    context.scale(mirror ? -size.x : size.x, -size.y);
-    drawFunction(context);
-    context.restore();
+    try
+    {
+        context.translate(pos.x+.5, pos.y+.5);
+        context.rotate(angle);
+        context.scale(mirror ? -size.x : size.x, -size.y);
+        drawFunction(context);
+    }
+    finally { context.restore(); } // a callback that throws leaves no transform or clip behind
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -1332,10 +1565,11 @@ function drawFontCheck(context, fontText, font, fontStyle)
     const key = fontStyle + '|' + font;
     if (drawFontsChecked.has(key)) return;
     drawFontsChecked.add(key);
-    const sentinel = '1px littlejs-font-check'; // no font a game draws with
+    const sentinel = '1px littlejs-font-check', was = context.font; // no font a game draws with
     context.font = sentinel;
     context.font = fontText;
     if (context.font === sentinel)
+        context.font = was, // the font it had, as a draw without the check keeps it
         console.warn(`the canvas does not take the font ${font}, so text draws as 10px sans-serif; ` +
             `a family name with spaces or digits goes in quotes, as "'Press Start 2P'"`);
 }
@@ -1392,6 +1626,7 @@ function textBaseLetter(code)
 
 /** Draw text in screen space
  *  Automatically splits new lines into rows
+ *  - An icon registered with setTextIcon is drawn where its name is written between colons, ':coin:'
  *  @param {string|number}  text
  *  @param {Vector2} pos
  *  @param {number}  size
@@ -1423,24 +1658,123 @@ function drawTextScreen(text, pos, size, color=WHITE, lineWidth=0, lineColor=BLA
     const lines = textLines(text); // a Windows line ending too
     // save before style mutations so caller's context state is preserved
     context.save();
-    context.fillStyle = color.toString();
-    context.strokeStyle = lineColor.toString();
-    context.lineWidth = lineWidth;
-    context.textAlign = textAlign;
-    const fontText = fontStyle + ' ' + size + 'px '+ font;
-    debug && drawFontCheck(context, fontText, font, fontStyle);
-    context.font = fontText;
-    context.textBaseline = 'middle';
-    context.translate(pos.x + .5, pos.y + .5); // a screen position is the center of a pixel, as for every other draw
-    context.rotate(angle);
-    let yOffset = -(lines.length-1) * size/2; // center vertically
-    lines.forEach(line=>
+    try
     {
-        lineWidth && context.strokeText(line, 0, yOffset, maxWidth);
-        context.fillText(line, 0, yOffset, maxWidth);
-        yOffset += size;
-    });
-    context.restore();
+        context.fillStyle = color.toString();
+        context.strokeStyle = lineColor.toString();
+        context.lineWidth = lineWidth;
+        context.textAlign = textAlign;
+        const fontText = fontStyle + ' ' + size + 'px '+ font;
+        debug && drawFontCheck(context, fontText, font, fontStyle);
+        context.font = fontText;
+        context.textBaseline = 'middle';
+        context.translate(pos.x + .5, pos.y + .5); // a screen position is the center of a pixel, as for every other draw
+        context.rotate(angle);
+        let yOffset = -(lines.length-1) * size/2; // center vertically
+        lines.forEach(line=>
+        {
+            // only a line with a registered icon in it takes the icon path, every other draws as it always has
+            const runs = textIcons.size && !textIconsOff && line.includes(':') ? textIconRuns(line) : undefined;
+            if (runs)
+                drawTextIconLine(context, runs, yOffset, size, color, lineWidth, textAlign, maxWidth);
+            else
+            {
+                lineWidth && context.strokeText(line, 0, yOffset, maxWidth);
+                context.fillText(line, 0, yOffset, maxWidth);
+            }
+            yOffset += size;
+        });
+    }
+    finally { context.restore(); }
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// Icons in text
+
+// the icons text can show by name, see setTextIcon
+const textIcons = new Map;
+
+// set while uiSystem draws a text's shadow, so its icons are drawn as shapes in the shadow's color
+let textIconsSilhouette = false;
+// set while uiSystem draws text a player typed, which shows as it was typed
+let textIconsOff = false;
+
+/** Register a tile to show in text: written between colons in any text drawTextScreen draws, drawText and the UI
+ *  system's text included, it is drawn in its place, as tall as the text, 'Gold: :coin: 25'
+ *  - Only a registered name is replaced, so other text with colons, like a time of 5:30, stays as it is
+ *  - ImageFont text shows them too, each as tall as a character
+ *  @param {string} name - Letters, digits, _ and -
+ *  @param {TileInfo} [tileInfo] - Left out to take the name off
+ *  @example
+ *  setTextIcon('coin', tile(5));
+ *  drawTextScreen('Gold: :coin: 25', vec2(100, 50), 40);
+ *  @memberof Draw */
+function setTextIcon(name, tileInfo)
+{
+    ASSERT(isStringLike(name) && /^[A-Za-z0-9_-]+$/.test(name), 'setTextIcon: a name is letters, digits, _ and -', name);
+    ASSERT(!tileInfo || tileInfo instanceof TileInfo, 'setTextIcon: tileInfo must be a TileInfo', tileInfo);
+    tileInfo ? textIcons.set(name, tileInfo) : textIcons.delete(name);
+}
+
+// a line split into its text and its icons, in order, or undefined when no registered icon is in it
+function textIconRuns(line)
+{
+    const runs = [], pattern = /:([A-Za-z0-9_-]+):/g;
+    let last = 0, found = false, match;
+    while ((match = pattern.exec(line)))
+    {
+        const icon = textIcons.get(match[1]);
+        if (!icon)
+        {
+            pattern.lastIndex = match.index + 1; // the closing colon may open a name that is registered
+            continue;
+        }
+        match.index > last && runs.push(line.slice(last, match.index));
+        runs.push(icon);
+        last = pattern.lastIndex;
+        found = true;
+    }
+    if (!found) return;
+    last < line.length && runs.push(line.slice(last));
+    return runs;
+}
+
+// draw a line of text and icons, each icon as tall as the text and as wide as its tile's shape, the whole line placed
+// by the alignment and squeezed across to maxWidth as the text alone would be; icons fade with the text's alpha
+const textIconTint = new Color, textIconAdd = new Color(0, 0, 0, 0);
+function drawTextIconLine(context, runs, y, size, color, lineWidth, textAlign, maxWidth)
+{
+    const widths = runs.map(run=> typeof run == 'string' ? context.measureText(run).width :
+        run.size.y ? size * run.size.x / run.size.y : 0); // an image that failed to load takes no room
+    const total = widths.reduce((a, b)=> a + b, 0);
+    context.save();
+    try
+    {
+        context.textAlign = 'left';
+        if (maxWidth && total > maxWidth)
+            context.scale(maxWidth / total, 1); // about the line's anchor, so the alignment holds
+        // white, or for a shadow black with the shadow's color added on, either faded with the text
+        textIconTint.set(textIconsSilhouette ? 0 : 1, textIconsSilhouette ? 0 : 1, textIconsSilhouette ? 0 : 1, color.a);
+        textIconAdd.set(textIconsSilhouette ? color.r : 0, textIconsSilhouette ? color.g : 0, textIconsSilhouette ? color.b : 0, 0);
+        let x = textAlign === 'left' ? 0 : textAlign === 'right' ? -total : -total / 2;
+        runs.forEach((run, i)=>
+        {
+            if (typeof run == 'string')
+            {
+                lineWidth && context.strokeText(run, x, y);
+                context.fillText(run, x, y);
+            }
+            else if (run.textureInfo?.image && run.textureInfo.size.x)
+            {
+                const pixelated = run.textureInfo.pixelated ?? tilesPixelated;
+                context.imageSmoothingEnabled = !pixelated;
+                drawImageColor(context, run.textureInfo.image, run.pos.x, run.pos.y, run.size.x, run.size.y,
+                    x, y - size / 2, widths[i], size, textIconTint, textIconAdd, run.bleed);
+            }
+            x += widths[i];
+        });
+    }
+    finally { context.restore(); }
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -1654,6 +1988,89 @@ function cameraFit(center, size, worldMargin, screenInset)
     }
 }
 
+///////////////////////////////////////////////////////////////////////////////
+// Camera shake
+
+// how much shake is left, 0 to 1, cameraShake adds to it and it fades by cameraShakeDecay a second; it turns the view,
+// and is never less than either axis, since every shake adds to it the most it adds to one
+let cameraShakeTrauma = 0;
+// how much shake is left on each axis, the part of it that moves the view along x and along y
+let cameraShakeAxes = vec2();
+// noise steps a second, how fast the shaken view wanders
+const CAMERA_SHAKE_FREQUENCY = 15;
+// the game's own cameraPos and cameraAngle, kept while a frame draws shaken, and the shaken ones set in their place
+let cameraShakeSavedPos, cameraShakeSavedAngle = 0, cameraShakeShakenPos, cameraShakeShakenAngle = 0;
+
+/** Shake the camera, for a hit or an explosion: adds to the shake, which fades on its own by cameraShakeDecay
+ *  - The view moves by smooth noise scaled by the shake squared, so a small one is gentle and a big one is wild,
+ *    up to cameraShakeDistance and cameraShakeAngle
+ *  - It moves only what is drawn, in 2D and in 3D: cameraPos and cameraAngle are the game's own between frames;
+ *    move the camera in an update, not while a frame draws, where cameraPos is the shaken one: a new cameraPos set
+ *    there is kept, shake and all, and one changed in place is put back after the frame
+ *  - It holds while the game is paused or at a time scale of 0
+ *  - A direction puts the shake more on one axis, vec2(0, 1) for a heavy landing; each axis fades on its own, so a
+ *    shake on one does not change the other's, and the turn adds the most each shake puts on one axis, so it is never
+ *    less than either
+ *  @param {number} [amount] - How much to add, the shake is at most 1
+ *  @param {Vector2} [direction] - How much of it goes to each axis, 0 to 1
+ *  @example
+ *  cameraShake(.6, vec2(.2, 1)); // a heavy landing, mostly up and down
+ *  @memberof Draw */
+function cameraShake(amount=.5, direction=vec2(1))
+{
+    ASSERT(isNumber(amount) && amount >= 0, 'cameraShake: amount must be a number, 0 or more', amount);
+    ASSERT(isVector2(direction), 'cameraShake: direction must be a vec2', direction);
+    // the shake is at most 1, and Infinity times an axis of 0 would be NaN; in a release build NaN is no shake, and an
+    // axis that is not finite none, as one NaN would stop every shake after it
+    amount = amount === amount ? clamp(amount, 0, 1) : 0;
+    const axis = (v)=> isFinite(v) ? abs(v) : 0, x = axis(direction?.x), y = axis(direction?.y);
+    cameraShakeAxes = vec2(min(1, cameraShakeAxes.x + amount * x), min(1, cameraShakeAxes.y + amount * y));
+    cameraShakeTrauma = min(1, cameraShakeTrauma + amount * max(x, y));
+}
+
+// how far the shake moves and turns the view now, nothing at all when there is no shake
+function cameraShakeOffset()
+{
+    if (!cameraShakeTrauma)
+        return {pos: vec2(), angle: 0};
+    const t = time * CAMERA_SHAKE_FREQUENCY, axes = cameraShakeAxes;
+    const wander = (seed)=> noise1D(t + seed) * 2 - 1;
+    const pos = vec2(wander(0) * axes.x ** 2, wander(100) * axes.y ** 2).scale(cameraShakeDistance);
+    return {pos, angle: wander(200) * cameraShakeTrauma ** 2 * cameraShakeAngle};
+}
+
+// fade the shake, called by the engine each update after gameUpdatePost
+function cameraShakeUpdate()
+{
+    if (!cameraShakeTrauma || paused || engineFrozenTick) return; // held while paused or at time scale 0, a hit stop
+    const fade = cameraShakeDecay * timeDelta, axes = cameraShakeAxes;
+    cameraShakeTrauma = max(0, cameraShakeTrauma - fade);
+    cameraShakeAxes = vec2(max(0, axes.x - fade), max(0, axes.y - fade));
+}
+
+// shake the view for the draw, called by the engine before a frame renders
+function cameraShakeBegin()
+{
+    cameraShakeSavedPos = undefined;
+    if (!cameraShakeTrauma) return;
+    const offset = cameraShakeOffset();
+    cameraShakeSavedPos = cameraPos, cameraShakeSavedAngle = cameraAngle;
+    cameraPos = cameraShakeShakenPos = cameraPos.add(offset.pos);
+    cameraAngle = cameraShakeShakenAngle = cameraAngle + offset.angle;
+}
+
+// give the game its own cameraPos and cameraAngle back, called by the engine after a frame renders; one the game set
+// while the frame drew is its own already, and is kept
+function cameraShakeEnd()
+{
+    if (!cameraShakeSavedPos) return;
+    if (cameraPos === cameraShakeShakenPos)
+        cameraPos = cameraShakeSavedPos;
+    if (cameraAngle === cameraShakeShakenAngle)
+        cameraAngle = cameraShakeSavedAngle;
+    cameraShakeSavedPos = cameraShakeShakenPos = undefined;
+}
+
 /** Check if a box, point, or circle is on screen with a circle test
  *  If size is a Vector2, uses the length as diameter
  *  This can be used to cull offscreen objects from render or update
@@ -1720,6 +2137,9 @@ function setBackgroundCanvas(canvas) { backgroundCanvas = canvas; }
 
 /** Combines LittleJS canvases onto the main canvas
  *  This is necessary for things like screenshots and video
+ *  - Call it right after a frame is drawn, after engineStep or from a plugin's render added last: from gameUpdate or
+ *    a UI onClick the canvas is already cleared for the next frame, and from gameRenderPost the post process, the
+ *    lights and the UI are not drawn yet
  *  @memberof Draw */
 function combineCanvases()
 {
@@ -1931,8 +2351,8 @@ class ImageFont
         // world text, only drawn through screen space, so it still casts in a pass that skips screen space draws
         const skip = glSkipScreenSpace;
         glSkipScreenSpace = false;
-        this.drawTextScreen(text, worldToScreen(pos), size, center, color, useWebGL, context);
-        glSkipScreenSpace = skip;
+        try { this.drawTextScreen(text, worldToScreen(pos), size, center, color, useWebGL, context); }
+        finally { glSkipScreenSpace = skip; }
     }
 
     /** Draw text in screen space using the image font
@@ -1951,6 +2371,7 @@ class ImageFont
         ASSERT(isVector2(size) || typeof size === 'number', 'size must be a vec2 or number');
         ASSERT(typeof center === 'boolean', 'center must be a boolean, the color comes after it, unlike drawText');
         ASSERT(isColor(color), 'color must be a color');
+        if (headlessMode && !context) return; // nothing to draw on, as the other draws, and the font has no texture
 
         // if size is a number, make it a vector
         const glyphSize = typeof size === 'number' ? new Vector2(size, size) : size;
@@ -1964,6 +2385,13 @@ class ImageFont
         const centerOffsetY = center ? (lines.length-1) * glyphSize.y / 2 : 0;
         lines.forEach((line, j)=>
         {
+            // only a line with a registered icon in it takes the icon path, every other draws as it always has
+            const runs = textIcons.size && !textIconsOff && line.includes(':') ? textIconRuns(line) : undefined;
+            if (runs)
+            {
+                imageFontIconLine(this, runs, pos, j, glyphSize, centerOffsetY, center, color, useWebGL, context);
+                return;
+            }
             const characters = textCharacters(line);
             const centerOffset = center ? (characters.length-1) * glyphSize.x / 2 : 0;
             for (let i=characters.length; i--;)
@@ -2001,6 +2429,44 @@ class ImageFont
         const glyph = ((t.pos.y - padding) / h |0) * columns + ((t.pos.x - padding) / w |0) + index;
         return pos.set(glyph % columns * w + padding, (glyph / columns |0) * h + padding);
     }
+}
+
+// a line of glyphs and icons, each icon as tall as a glyph and as wide as its tile's shape, in its own colors faded
+// with the text's alpha, the line centered by its whole width; each edge snapped as a glyph's is
+function imageFontIconLine(font, runs, pos, j, glyphSize, centerOffsetY, center, color, useWebGL, context)
+{
+    const items = [], widths = [];
+    for (const run of runs)
+    {
+        if (typeof run == 'string')
+        {
+            const characters = textCharacters(run);
+            for (let i = 0; i < characters.length; ++i)
+                items.push(textCharacterCode(characters, i)), widths.push(glyphSize.x);
+        }
+        else // an image that failed to load takes no room
+            items.push(run), widths.push(run.size.y ? glyphSize.y * run.size.x / run.size.y : 0);
+    }
+    const total = widths.reduce((a, b)=> a + b, 0);
+    const tileInfo = font.tileInfo.frame(0), drawPos = new Vector2, size = new Vector2;
+    const iconColor = new Color(1, 1, 1, color.a);
+    let x = pos.x - (center ? total / 2 : glyphSize.x / 2);
+    const y = ceil(pos.y + j * glyphSize.y - centerOffsetY - glyphSize.y/2) + glyphSize.y/2 - .5;
+    items.forEach((item, i)=>
+    {
+        const w = widths[i];
+        drawPos.set(ceil(x) + w/2 - .5, y);
+        x += w;
+        if (!w) return;
+        if (typeof item == 'number')
+        {
+            font.getGlyphPos(item < 32 || item > 127 ? 95 : item - 32, tileInfo.pos);
+            drawTile(drawPos, glyphSize, tileInfo, color, 0, false, undefined, useWebGL, true, context);
+        }
+        else
+            drawTile(drawPos, size.set(w, glyphSize.y), item, iconColor, 0, false, undefined, useWebGL, true,
+                context);
+    });
 }
 
 // how strong a light's glow is at a distance from its middle, 0 there to 1 at the edge: a bell, full in the middle
@@ -2042,7 +2508,7 @@ async function imageFontInit()
     });
     
     const tilePos=vec2(), tileSize=vec2(8), padding=1, bleed=0;
-    const textureInfo = new TextureInfo(image);
+    const textureInfo = new TextureInfo(image, true, false, true); // pixel art, hard edged in a smooth game too
     const tileInfo = new TileInfo(tilePos, tileSize, textureInfo, padding, bleed);
     engineImageFont = new ImageFont(tileInfo);
 }

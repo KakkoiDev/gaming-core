@@ -32,7 +32,7 @@ const engineName = 'LittleJS';
  *  @type {string}
  *  @default
  *  @memberof Engine */
-const engineVersion = '1.27.2';
+const engineVersion = '1.31.4';
 
 /** Frames per second to update
  *  @type {number}
@@ -83,6 +83,10 @@ let timeReal = 0;
  *  @memberof Engine */
 let paused = false;
 
+// the game is held still: paused, or a level editor is open, which a game that unpauses itself on a key, from
+// gameUpdatePost as pausing is done, can not undo while the designer paints
+const enginePausedNow = ()=> paused || levelEditor.isOpen;
+
 /** Get if game is paused
  *  @return {boolean}
  *  @memberof Engine */
@@ -93,7 +97,18 @@ function getPaused() { return paused; }
  *  @memberof Engine */
 function setPaused(isPaused=true) { paused = isPaused; }
 
-/** Frames drawn per second, smoothed over the last few seconds, in release builds too
+// the update running now is frozen, paused or at a time scale of 0, so what follows game time holds
+let engineFrozenTick = false;
+
+/** Get if the game is held still in this update: paused, at a time scale of 0, or with a level editor open, which
+ *  holds the game whatever it sets paused to; a plugin's update that moves the game, a physics step or a camera,
+ *  returns while it is true
+ *  @return {boolean}
+ *  @memberof Engine */
+function engineIsFrozen() { return paused || engineFrozenTick; }
+
+/** Display frames per second, the browser's animation frames whether or not one drew, smoothed over about a
+ *  third of a second, in release builds too
  *  @type {number}
  *  @memberof Engine */
 let averageFPS = 0;
@@ -171,6 +186,7 @@ function engineFrameFit(unitMS)
 let timeFixedStart = 0, frameFixedStart = 0;
 let windowWidthLast = 0, windowHeightLast = 0, windowPixelRatioLast = 0;
 let engineUpdateInternal; // assigned by engineInit so engineStep can drive it
+let engineUpdating = false; // an update is running, engineStep is refused inside one
 let engineFrameScheduled = false; // a frame of the loop is asked for and has not run yet
 let engineFrameErrorLast; // the last error a release build's loop went on past, as text
 
@@ -196,6 +212,17 @@ let engineCollideGridMin = 64;
 // cells, and each solid's place in the list, which the contacts are taken in; solids too big for cells are near
 // everything
 let engineCollideGrid;
+
+// true while engineObjectsUpdate runs every object's physics, so a 3D grid made for that pass is not used by an
+// updatePhysics a game calls by hand at another time, with objects moved since
+let engineObjectsPhysicsRunning = false;
+// called with each object once its updatePhysics is done, by a plugin that keeps solids of its own in a grid, as
+// the 3D plugin does, so a solid an override moved after the engine's physics is found where it is
+let engineObjectsPhysicsDone;
+// a plugin's own objects that move before the rest each update, as a solid with no mass that moves does: the 3D
+// level shapes moved by their velocity, so what stands on one sees it where it is now, whatever the list order
+/** @type {(()=> Iterable<EngineObject>)|undefined} */
+let engineObjectsMovesFirst;
 
 // where each object that collides with solids was before this frame's moves, kept only when a one way solid is among
 // them, so a one way test goes by where both were whichever of the two updates first
@@ -331,39 +358,44 @@ let showEngineVersion = true;
 const pluginList = [];
 class EnginePlugin
 {
-    constructor(update, render, glContextLost, glContextRestored, preRender)
+    constructor(update, render, glContextLost, glContextRestored, preRender, updatePost)
     {
         this.update = update;
         this.render = render;
         this.glContextLost = glContextLost;
         this.glContextRestored = glContextRestored;
         this.preRender = preRender;
+        this.updatePost = updatePost;
     }
 }
 
 /**
  * @callback PluginCallback - Update or render function for a plugin
+ * @return {void}
  * @memberof Engine
  */
 
 /** Add a new update function for a plugin
- *  - update runs on every fixed tick, paused and timeScale 0 included; a plugin that simulates should skip those
+ *  - update runs on every fixed tick, or once a display frame with setEngineVariableStep, paused, timeScale 0 and
+ *    an open level editor included; a plugin that simulates should skip those, as engineIsFrozen() says
  *  @param {PluginCallback} [update]
  *  @param {PluginCallback} [render]
  *  @param {PluginCallback} [glContextLost]
  *  @param {PluginCallback} [glContextRestored]
  *  @param {PluginCallback} [preRender] - Called after the canvas is cleared and before gameRender
+ *  @param {PluginCallback} [updatePost] - Called after the objects update each tick, before gameUpdatePost, paused
+ *    included, for what follows an object, like a camera
  *  @memberof Engine */
-function engineAddPlugin(update, render, glContextLost, glContextRestored, preRender)
+function engineAddPlugin(update, render, glContextLost, glContextRestored, preRender, updatePost)
 {
     // make sure plugin functions are unique
     ASSERT(!pluginList.find(p=>
         p.update === update && p.render === render &&
         p.glContextLost === glContextLost &&
         p.glContextRestored === glContextRestored &&
-        p.preRender === preRender), 'engineAddPlugin: this plugin was already added');
+        p.preRender === preRender && p.updatePost === updatePost), 'engineAddPlugin: this plugin was already added');
 
-    const plugin = new EnginePlugin(update, render, glContextLost, glContextRestored, preRender);
+    const plugin = new EnginePlugin(update, render, glContextLost, glContextRestored, preRender, updatePost);
     pluginList.push(plugin);
 }
 
@@ -373,8 +405,9 @@ function engineAddPlugin(update, render, glContextLost, glContextRestored, preRe
 /** Add something the game loads to what startup waits for: while engineInit and gameInit run, the game loop starts
  *  once it is done, and the loading screen counts it; images from loadTexture and sounds from files are added on
  *  their own, and a load that fails counts as done; after startup it does nothing
- *  @param {Promise<any>} promise
- *  @return {Promise<any>} - The same promise
+ *  @template T
+ *  @param {Promise<T>} promise
+ *  @return {Promise<T>} - The same promise
  *  @example
  *  async function gameInit() { level = await engineAddLoad(fetchJSON('level.json')); }
  *  @memberof Engine */
@@ -419,7 +452,8 @@ function engineLoadingScreenDraw(elapsed)
     if (headlessMode || !loadingScreen || elapsed < .5) return;
     inputClear();
     engineUpdateCanvas();
-    loadingScreen(engineLoadsDone / engineLoads.length);
+    // the loads can be over by here, seen on Apple browsers and not explained, issue 186
+    engineLoads && loadingScreen(engineLoadsDone / engineLoads.length);
 }
 
 /**
@@ -430,14 +464,19 @@ function engineLoadingScreenDraw(elapsed)
 /**
  * @callback LoadingScreenCallback - Draws the loading screen on mainContext, each frame while the game loads
  * @param {number} progress - The part of the loads done, 0 to 1
+ * @return {void}
  * @memberof Engine
  */
 /**
  * @callback GameCallback - Update or render function for the game
+ * @return {void}
  * @memberof Engine
  */
 
 /** Startup LittleJS engine with your callback functions
+ *  - In a release build an error in a frame is logged, once until another comes, and the next frame goes on, so an
+ *    error now and then is passed over; a frame whose update fails draws nothing, its 2D canvas already cleared, so
+ *    the screen blinks, or stays blank when every frame fails, in Canvas2D, and the HUD blinks in WebGL
  *  @param {GameInitCallback} [gameInit] - Called once after the engine starts up, can be async for loading
  *  @param {GameCallback} [gameUpdate] - Called every frame before objects are updated (60fps), use for game logic
  *  @param {GameCallback} [gameUpdatePost] - Called after physics and objects are updated, even when paused, use for UI updates
@@ -445,10 +484,9 @@ function engineLoadingScreenDraw(elapsed)
  *  @param {GameCallback} [gameRenderPost] - Called after objects are rendered, use for drawing UI/overlays
  *  @param {Array<string>|string} [imageSources=[]] - List of image file paths to preload (e.g., ['player.png', 'tiles.png']), or one path
  *  @param {HTMLElement} [rootElement] - Root DOM element to attach canvas to, defaults to document.body; it is
- *                                       styled for a game (no scroll bars or selection, touch-action none),
- *                                       where its own inline style does not say otherwise
- *    It keeps its own inline styles and the canvas centers inside it, but the canvas is still sized from the window,
- *    so set canvasFixedSize or canvasMaxSize to fit a smaller element
+ *    styled for a game (no scroll bars or selection, touch-action none) where its own inline style does not say
+ *    otherwise, and the canvas centers inside it, but the canvas is still sized from the window, so set
+ *    canvasFixedSize or canvasMaxSize to fit a smaller element
  *  @example
  *  // Basic engine startup
  *  engineInit(
@@ -506,8 +544,8 @@ async function engineInit(gameInit, gameUpdate, gameUpdatePost, gameRender, game
         // update time keeping
         let frameTimeDeltaMS = frameTimeMS - frameTimeLastMS;
         // skip delta on the very first frame so timeReal doesn't jump
-        // by ~page-load-time when RAF starts handing real timestamps
-        if (!frameTimeLastMS) frameTimeDeltaMS = 0;
+        // by ~page-load-time when RAF starts handing real timestamps; engineStep's first is a whole frame from 0
+        if (!frameTimeLastMS && !manualStepAtStart) frameTimeDeltaMS = 0;
         frameTimeLastMS = frameTimeMS;
         // the first frame's rate seeds the average, so it does not start out climbing from 0; a gap of over a
         // second, a hidden tab coming back, is not a frame
@@ -517,10 +555,10 @@ async function engineInit(gameInit, gameUpdate, gameUpdatePost, gameRender, game
         if (!manualStepAtStart)
             frameTimeDeltaMS = engineSmoothDelta(frameTimeDeltaMS);
         audioUpdateVolume();
-        // the time keys work while the debug overlay is open, or always when debugKeysAlways is set
-        const debugKeys = debug && (debugOverlay || debugKeysAlways);
-        const debugSpeedUp   = debugKeys && keyIsDown('Equal'); // +
-        const debugSpeedDown = debugKeys && keyIsDown('Minus'); // -
+        // the time keys work as the other debug keys do, see debugKeysActive
+        const debugKeys = debug && debugKeysActive();
+        const debugSpeedUp   = debugKeys && (keyIsDown('Equal') || keyIsDown('NumpadAdd')); // +, the numpad's too
+        const debugSpeedDown = debugKeys && (keyIsDown('Minus') || keyIsDown('NumpadSubtract')); // -
         const debugScale = debugSpeedUp ? 10 : debugSpeedDown ? .1 : 1;
 
         // apply time deltas
@@ -536,7 +574,7 @@ async function engineInit(gameInit, gameUpdate, gameUpdatePost, gameRender, game
             if (frameTimeDeltaUnscaledMS > 0 || manualStepAtStart)
             {
                 // frozen stands still as in the fixed step, and timeDelta keeps the last update's
-                const frozenTick = paused || !combinedScale;
+                const frozenTick = enginePausedNow() || !combinedScale;
                 if (!frozenTick)
                 {
                     timeDelta = manualStepAtStart ? combinedScale / frameRate :
@@ -551,13 +589,16 @@ async function engineInit(gameInit, gameUpdate, gameUpdatePost, gameRender, game
         {
             // paused or a time scale of 0 is frozen: it ticks on unscaled time, so the update rate stays fixed instead
             // of following however fast the display refreshes, and gameUpdatePost and input still run to leave it
-            const frozen = paused || !combinedScale;
+            const frozen = enginePausedNow() || !combinedScale;
             frameTimeBufferMS += frozen ? frameTimeDeltaUnscaledMS : frameTimeDeltaMS;
-            frameTimeBufferMS = min(frameTimeBufferMS, 50 * (frozen ? 1 : max(1, combinedScale))); // clamp min framerate
+            // clamp min framerate, and the scale's catch up at 100 times, about 300 updates a frame, so a huge scale
+            // runs behind it rather than freezing the page on millions of updates
+            frameTimeBufferMS = min(frameTimeBufferMS, 50 * (frozen ? 1 : clamp(combinedScale, 1, 100)));
 
-            // apply time delta smoothing, improves smoothness of framerate in some browsers
+            // apply time delta smoothing, improves smoothness of framerate in some browsers; engineStep's frames are
+            // exact and wait for no refresh, held back they would leave a step under a time scale a tick short
             let deltaSmooth = 0;
-            if (frameTimeBufferMS < 0 && frameTimeBufferMS > -9)
+            if (!engineManualStep && frameTimeBufferMS < 0 && frameTimeBufferMS > -9)
             {
                 // force at least one update each frame since it is waiting for refresh
                 deltaSmooth = frameTimeBufferMS;
@@ -573,12 +614,15 @@ async function engineInit(gameInit, gameUpdate, gameUpdatePost, gameRender, game
                     try
                     {
                         // read again each tick, so a pause set by the game stops the rest of this frame's catch-up ticks
-                        const frozenTick = paused || !(timeScale * debugScale);
+                        const frozenTick = enginePausedNow() || !(timeScale * debugScale);
 
                         // increment frame and update time, frozen does not advance time
                         if (!frozenTick)
                             time = timeFixedStart + (frame++ - frameFixedStart) / frameRate;
                         engineTick(frozenTick);
+                        // frozen by the game mid catch-up, the rest of the frame's ticks are dropped, one frozen
+                        // tick is enough, where a big time scale would run a hundred more
+                        frozenTick && !frozen && (frameTimeBufferMS = min(frameTimeBufferMS, 1e3 / frameRate - 1e-9));
                     }
                     finally { frameTimeBufferMS -= 1e3 / frameRate; }
                 }
@@ -593,6 +637,7 @@ async function engineInit(gameInit, gameUpdate, gameUpdatePost, gameRender, game
         // one tick of the loop: update game and objects, when frozen update everything except them
         function engineTick(frozenTick)
         {
+            engineFrozenTick = frozenTick;
             wasUpdated = true;
             engineUpdateCanvas();
             inputUpdate();
@@ -610,10 +655,12 @@ async function engineInit(gameInit, gameUpdate, gameUpdatePost, gameRender, game
             }
             else
                 engineObjectsUpdate();
+            pluginList.forEach(plugin=>plugin.updatePost?.());
 
             // do post update
             debugUpdate();
             gameUpdatePost();
+            cameraShakeUpdate();
             inputUpdatePost();
         }
 
@@ -648,33 +695,44 @@ async function engineInit(gameInit, gameUpdate, gameUpdatePost, gameRender, game
             if (!wasUpdated)
                 engineUpdateCanvas();
 
-            // render the game and objects
-            enginePreRender();
-            gameRender();
-            engineObjectsSort();
-            for (const o of engineObjects)
+            // render the game and objects, the view shaken for the draw only
+            cameraShakeBegin();
+            try
             {
-                if (o.destroyed) continue;
-                setShader(o.shader); // each object draws with its own shader, or none
-                o.render();
-            }
-            setShader(); // back to the engine's for gameRenderPost
+                enginePreRender();
+                gameRender();
+                engineObjectsSort();
+                for (const o of engineObjects)
+                {
+                    if (o.destroyed) continue;
+                    setShader(o.shader); // each object draws with its own shader, or none
+                    o.render();
+                }
+                setShader(); // back to the engine's for gameRenderPost
 
-            // post rendering
-            gameRenderPost();
-            setShader(); // plugin, input and debug draws start from the engine's state
-            setAdditiveBlendMode(false);
-            pluginList.forEach(plugin=>plugin.render?.());
-            inputRender();
-            debugRender();
-            glFlush();
+                // post rendering
+                gameRenderPost();
+                setShader(); // plugin, input and debug draws start from the engine's state
+                setAdditiveBlendMode(false);
+                pluginList.forEach(plugin=>plugin.render?.());
+                editorRenderPost(); // over the plugins, so the light system does not darken the editor
+                inputRender();
+                debugRender();
+                glFlush();
+            }
+            finally { cameraShakeEnd(); } // the game's own camera back, even when a draw throws
             drawCount = 0;
             primitiveCount = 0;
         }
     }
 
     // skip setup if headless
-    if (headlessMode) return engineInitDone = startEngine([]);
+    if (headlessMode)
+    {
+        // the engine's font with no texture, so text drawn with it does nothing, as the other draws do
+        engineImageFont ||= new ImageFont(new TileInfo(vec2(), vec2(8)));
+        return engineInitDone = startEngine([]);
+    }
 
     // ensure body exists for minimal HTML where the script runs before <body> is parsed
     if (!document.body)
@@ -766,10 +824,17 @@ async function engineInit(gameInit, gameUpdate, gameUpdatePost, gameRender, game
         await engineWaitForLoads();
         engineLoads = undefined;
         await init;
-        engineUpdateInternal = engineUpdate; // engineStep only runs once the game is set up
+        // engineStep only runs once the game is set up, and not from inside an update, which would run the engine
+        // inside itself, a key held down calling it again each time till the stack runs out
+        engineUpdateInternal = (frameTimeMS)=>
+        {
+            engineUpdating = true;
+            try { engineUpdate(frameTimeMS); }
+            finally { engineUpdating = false; }
+        };
         if (engineManualStep) return;
-        if (debug) return engineUpdate(); // a debug build stops at an error, the first frame's as any
-        try { engineUpdate(); }
+        if (debug) return engineUpdateInternal(); // a debug build stops at an error, the first frame's as any
+        try { engineUpdateInternal(); }
         catch (error) { engineFrameFailed(error); } // a release build goes on past it, as on any later frame
     }
 }
@@ -790,8 +855,11 @@ function engineUpdateCanvas()
         // set canvas fixed size
         mainCanvasSize.set(canvasFixedSize.x, canvasFixedSize.y);
 
-        // fit to window using css width and height
-        const innerAspect = innerWidth / innerHeight;
+        // fit to what holds it using css width and height: the box its percentages fill, its offset parent, the
+        // root element given to engineInit when that is positioned, by its own shape, the window when it is the body
+        const parent = mainCanvas.offsetParent, own = parent && parent !== document.body &&
+            parent.clientWidth > 0 && parent.clientHeight > 0;
+        const innerAspect = own ? parent.clientWidth / parent.clientHeight : innerWidth / innerHeight;
         const fixedAspect = canvasFixedSize.x / canvasFixedSize.y;
         const w = innerAspect < fixedAspect ? '100%' : '';
         const h = innerAspect < fixedAspect ? '' : '100%';
@@ -849,7 +917,7 @@ function engineUpdateCanvas()
     }
     else
     {
-        // setting the size also resets the context state, match that, what a game may have left on it too
+        // setting the size also resets the context state, match the parts a game is likely to have left on it
         mainContext.setTransform(1, 0, 0, 1, 0, 0);
         mainContext.globalCompositeOperation = 'source-over';
         mainContext.globalAlpha = 1;
@@ -876,12 +944,18 @@ function engineUpdateCanvas()
 }
 
 // a release build goes on past an error in a frame, a frozen game is the worst a player can get; an error is logged
-// when it is not the last one again, one every frame would flood the console
+// when it is not the last one again, one every frame would flood the console; one every frame still leaves the
+// screen as it was, the frame that failed not drawn, which engineInit's doc says
 function engineFrameFailed(error)
 {
     const text = String(error);
     text === engineFrameErrorLast || console.error(error);
     engineFrameErrorLast = text;
+    // what the frame queued is let go of, and a layer redraw it left open is closed, the innermost first, so the next
+    // frame draws to the screen with its own camera
+    glBatchCount = 0;
+    for (let layer; layer = canvasLayerRedraws.pop();)
+        try { layer.redrawEnd(); } catch (e) {} // the frame's own error is the one that counts
     // the frame's input is cleared as its tick would have, or a key press that threw would be pressed again
     inputUpdatePost();
     engineScheduleFrame();
@@ -914,22 +988,28 @@ const engineStepMaxFrames = 36000;
 /** Advance the engine by a number of frames
  *  Requires setEngineManualStep(true), before engineInit or while running; it stops early if an update turns it off
  *  Respects paused exactly as the normal update loop does
+ *  Does nothing until the promise engineInit returns has resolved, which waits for the images, and the sounds
+ *  gameInit made, to load; a test hook steps from that promise's then
+ *  - Not from inside a frame, its update, render or a plugin's callbacks, which would run the engine inside itself: a
+ *    debug build asserts and a release build does nothing; call it after, from a timer or a promise
  *  @param {number} [frames] - frames of 1/60 of a second to advance, max 36000; timeScale sets how many fixed
  *  updates they run, as in the normal loop, one each at timeScale 1
  *  @example
  *  setHeadlessMode(true);
  *  setEngineManualStep(true);
  *  await engineInit(gameInit, gameUpdate, gameUpdatePost, gameRender, gameRenderPost);
- *  engineStep(600); // 600 updates of 1/60 second; the first is at time 0, so time is then 599/60
+ *  engineStep(600); // 600 updates of 1/60 second; the first is at time 0, so time is then 599/60, with
+ *                   // setEngineVariableStep(true) the first is at 1/60 and time is 600/60
  *  @memberof Engine */
 function engineStep(frames=1)
 {
     ASSERT(engineManualStep,
         'engineStep requires setEngineManualStep(true)');
     ASSERT(engineUpdateInternal, 'engineStep requires engineInit to complete');
+    ASSERT(!engineUpdating, 'engineStep can not be called from inside an update or a render, call it after, as from a timer');
     // runtime guard so release builds (where the asserts are stripped) can't
-    // start a second requestAnimationFrame chain or call an undefined update
-    if (!engineManualStep || !engineUpdateInternal) return;
+    // start a second requestAnimationFrame chain, call an undefined update, or run one inside another
+    if (!engineManualStep || !engineUpdateInternal || engineUpdating) return;
     ASSERT(Number.isInteger(frames) && frames >= 0 && frames <= engineStepMaxFrames,
         'engineStep requires a whole frame count from 0 to ' + engineStepMaxFrames);
     frames = min(frames, engineStepMaxFrames); // release has no asserts, don't freeze
@@ -953,8 +1033,12 @@ function engineObjectsUpdate()
     const fixed = [];
     engineObjectsCollide = [];
     engineObjectsCollideStaticLast = [];
+    // and a pos or angle the game set on a child since the last frame is kept before its parent moves, to move with it
     for (const o of engineObjects)
+    {
+        o.parent && engineObjectChildKeep(o);
         o.collideSolidObjects && (engineObjectsCollide.push(o), (o.mass ? engineObjectsCollideStaticLast : fixed).push(o));
+    }
     for (const o of fixed)
         engineObjectsCollideStaticLast.push(o);
     // written only when there is a grid: V8 keeps a variable that is never written as a constant, and writing it
@@ -967,27 +1051,35 @@ function engineObjectsUpdate()
 
     // update physics before object update, each solid put where it moved to in the grid, for the movers after it;
     // the grid is let go even when a callback throws, so an updatePhysics called before the next update checks all
-    // a one way solid with no mass moves first, nothing pushes it, so what lands on it or passes up through it sees it
-    // where it is now and where it was, whatever the render order
-    const oneWayFirst = (o)=> o.oneWay && !o.mass;
+    // a solid with no mass that moves, an elevator, and a one way one, moves first, nothing pushes it, so what lands
+    // on it, rides it or passes up through it sees it where it is now and where it was, whatever the render order
+    const first = new Set(engineObjectsCollide.filter((o)=> !o.mass && !o.parent &&
+        (o.oneWay || o.isSolid && (o.velocity.x || o.velocity.y))));
+    if (engineObjectsMovesFirst)
+        for (const o of engineObjectsMovesFirst())
+            o.parent || first.add(o);
+    engineObjectsPhysicsRunning = true;
     try
     {
-        if (engineObjectsOneWayStart)
+        if (first.size)
             for (const o of engineObjects)
-                if (!o.parent && !o.destroyed && oneWayFirst(o))
+                if (!o.parent && !o.destroyed && first.has(o))
                 {
                     o.updatePhysics();
                     engineCollideGrid?.built && engineCollideGridPlace(engineCollideGrid.built, o);
+                    engineObjectsPhysicsDone?.(o);
                 }
         for (const o of engineObjects)
-            if (!o.parent && !o.destroyed && !(engineObjectsOneWayStart && oneWayFirst(o)))
+            if (!o.parent && !o.destroyed && !first.has(o))
             {
                 o.updatePhysics();
                 engineCollideGrid?.built && engineCollideGridPlace(engineCollideGrid.built, o);
+                engineObjectsPhysicsDone?.(o);
             }
     }
     finally
     {
+        engineObjectsPhysicsRunning = false;
         engineCollideGrid && (engineCollideGrid = undefined);
         engineObjectsOneWayStart && (engineObjectsOneWayStart = undefined);
     }
@@ -1045,22 +1137,37 @@ function engineObjectsUpdate()
 // sorted and most frames change none
 function engineObjectsSort()
 {
+    // a renderOrder set to NaN after construction, as renderOrder = -pos.y can be, leaves the list unsorted
+    ASSERT(!engineObjects.length || isNumber(engineObjects[0].renderOrder), 'an object renderOrder is not a number',
+        engineObjects[0]);
     for (let i = engineObjects.length; --i > 0;)
+    {
+        ASSERT(isNumber(engineObjects[i].renderOrder), 'an object renderOrder is not a number', engineObjects[i]);
         if (engineObjects[i].renderOrder < engineObjects[i-1].renderOrder)
             return void engineObjects.sort((a,b)=> a.renderOrder - b.renderOrder);
+    }
 }
 
 /** Destroy and remove all objects
  *  - This can be used to clear out all objects when restarting a level
- *  - Objects with the persistent flag set are left alone, for things that outlive a level
+ *  - Objects with the persistent flag set are left alone, for things that outlive a level, but a child goes with a
+ *    parent that is not persistent, persistent or not: let go of it first to keep it
  *  - Objects can override their destroy function to do cleanup or stick around
+ *  - UI objects and tweens are not engine objects and stay; uiSystem.destroyObjects() and tweenStopAll() end them
  *  @param {boolean} [immediate] - true removes attached effects like particle emitters at once, false lets them finish first
  *  @memberof Engine */
 function engineObjectsDestroy(immediate=true)
 {
+    // a destroy that throws, a Box2D object whose endContact did, leaves the rest to go, its error thrown after
+    let error;
     for (const o of engineObjects)
-        o.parent || o.persistent || o.destroy(immediate);
+        try { o.parent || o.persistent || o.destroy(immediate); }
+        catch (e) { error ||= {e}; }
     engineObjects = engineObjects.filter(o=>!o.destroyed);
+    // and the solid lists, so a pause menu that clears the world does not hold what it cleared until play goes on
+    engineObjectsCollide = engineObjectsCollide.filter(o=>!o.destroyed);
+    engineObjectsCollideStaticLast = engineObjectsCollideStaticLast.filter(o=>!o.destroyed);
+    if (error) throw error.e;
 }
 
 /** Collects all object within a given area
@@ -1070,7 +1177,8 @@ function engineObjectsDestroy(immediate=true)
  *  @param {Vector2|number} [size] - Diameter of a circle if a number, full size of a rectangle if a Vector2,
  *                                   left out or 0 the objects that overlap the point at pos
  *  @param {Array<EngineObject>} [objects=engineObjects] - List of objects to check
- *  @param {boolean} [testCenters] - Test only each object's center, a little faster, and ignores object sizes
+ *  @param {boolean} [testCenters] - Test only each object's center, a little faster, and ignores object sizes; it
+ *    needs an area, with no size it finds nothing, as no center is inside a point
  *  @return {Array<EngineObject>} - List of collected objects
  *  @memberof Engine */
 function engineObjectsCollect(pos, size, objects=engineObjects, testCenters=false)
@@ -1108,6 +1216,7 @@ function engineObjectsCollect(pos, size, objects=engineObjects, testCenters=fals
 /**
  * @callback ObjectCallbackFunction - Function that processes an object
  * @param {EngineObject} object
+ *  @return {void}
  *  @memberof Engine
  */
 
@@ -1128,6 +1237,8 @@ function engineObjectsCallback(pos, size, callbackFunction, objects=engineObject
 
 /** Return a list of objects intersecting a ray, objects destroyed this frame left out
  *  - Only objects with collideRaycast set are hit, which setCollision turns on
+ *  - The hits are in the order of the list given, not by distance; sort them by distance from start for the
+ *    nearest, where engineObjectsRaycast3D gives them nearest first
  *  @param {Vector2} start
  *  @param {Vector2} end
  *  @param {Array<EngineObject>} [objects=engineObjects] - List of objects to check
